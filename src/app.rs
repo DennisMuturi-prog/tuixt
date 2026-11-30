@@ -126,9 +126,9 @@ impl App {
 
     fn draw(&self, frame: &mut Frame) {
         let area = frame.area();
-        if matches!(self.mode, Mode::TooSmall) || area.width < 11 || area.height < 11 {
-            let msg = Paragraph::new("Terminal too small, please resize")
-                .alignment(Alignment::Center);
+        if area.width < 11 || area.height < 11 {
+            let msg =
+                Paragraph::new("Terminal too small, please resize").alignment(Alignment::Center);
             frame.render_widget(msg, area);
             return;
         }
@@ -206,7 +206,6 @@ impl App {
                 Mode::Normal => Span::styled("Normal Mode", Style::default().fg(Color::Green)),
                 Mode::Editing => Span::styled("Editing Mode", Style::default().fg(Color::Yellow)),
                 Mode::Exiting => Span::styled("Exiting", Style::default().fg(Color::LightRed)),
-                Mode::TooSmall => Span::styled("Too Small", Style::default().fg(Color::Red)),
             }
             .to_owned(),
             // A white divider bar to separate the two sections
@@ -236,7 +235,6 @@ impl App {
                     Style::default().fg(Color::Red),
                 ),
                 Mode::Exiting => Span::styled("(q) to quit", Style::default().fg(Color::Red)),
-                Mode::TooSmall => Span::styled("Resize terminal", Style::default().fg(Color::Red)),
             }
         };
 
@@ -291,18 +289,11 @@ impl App {
         Ok(())
     }
 
-    
     fn handle_resize(&mut self, width: u16, height: u16) {
         if height < 11 || width < 11 {
-            if self.mode != Mode::TooSmall {
-                self.previous_mode = self.mode;
-                self.mode = Mode::TooSmall;
-            }
             return;
         }
-        if self.mode == Mode::TooSmall {
-            self.mode = self.previous_mode;
-        }
+
         let height = (height - 6) as usize;
         let width = (width - 5) as usize;
 
@@ -320,8 +311,7 @@ impl App {
             self.buffer_start_index = self.top_visible_line.hard_line_info.start_idx_in_global_buf;
             self.refresh_content_for_current_visible_window();
             while self.index >= self.buffer_start_index + self.buffer.len()
-                && self.top_visible_line.hard_line_info.hard_line_no
-                    + self.no_of_hard_lines_queried
+                && self.top_visible_line.hard_line_info.hard_line_no + self.no_of_hard_lines_queried
                     < total_lines
             {
                 self.request_more_lines();
@@ -347,8 +337,6 @@ impl App {
         }
     }
 
-    
-
     fn handle_key_event(&mut self, key: event::KeyEvent) -> io::Result<()> {
         if key.kind == event::KeyEventKind::Release {
             return Ok(());
@@ -364,6 +352,32 @@ impl App {
                 }
                 KeyCode::Char('s') if key.modifiers == KeyModifiers::CONTROL => {
                     self.save_file()?;
+                }
+                KeyCode::Left => {
+                    if self.line_column > 0 {
+                        self.move_left();
+                        self.col_hint = self.line_column;
+                        self.compute_new_horizontal_start_line();
+                    }
+                }
+                // i did this because my right arrow button is damaged,so am i using the page down to simulate it
+                KeyCode::Right | KeyCode::PageDown => {
+                    if self.line_column
+                        < (self.render_lines
+                            [self.top_visible_line.pos_into_render_lines + self.row_number]
+                            .width)
+                            - 1
+                    {
+                        self.move_right();
+                        self.col_hint = self.line_column;
+                        self.compute_new_horizontal_start_line();
+                    }
+                }
+                KeyCode::Up => {
+                    self.move_up();
+                }
+                KeyCode::Down => {
+                    self.move_down();
                 }
                 _ => {}
             },
@@ -533,12 +547,7 @@ impl App {
                             }
                         }
                     } else {
-                        let local_index = self.index - self.buffer_start_index - 1;
-                        let starting_of_this_char = self.buffer.floor_char_boundary(local_index);
-                        let byte_width = local_index - starting_of_this_char + 1;
-                        self.index -= byte_width;
-                        let char_to_be_pass = &self.buffer[starting_of_this_char..=local_index];
-                        self.line_column -= char_to_be_pass.width();
+                        self.move_left();
                     }
                     self.col_hint = self.line_column;
                     self.compute_new_horizontal_start_line();
@@ -668,13 +677,7 @@ impl App {
                             return Ok(());
                         }
                     } else {
-                        let content_len = self.piece_tree.get_tree_len();
-                        let local_index = self.index - self.buffer_start_index;
-                        let ending_of_this_char = self.buffer.ceil_char_boundary(local_index + 1);
-                        let byte_width = ending_of_this_char - local_index;
-                        self.index = min(content_len, self.index + byte_width);
-                        let char_to_be_pass = &self.buffer[local_index..ending_of_this_char];
-                        self.line_column += char_to_be_pass.width();
+                        self.move_right();
                     }
 
                     self.col_hint = self.line_column;
@@ -683,156 +686,169 @@ impl App {
                 }
 
                 KeyCode::Up => {
-                    if self.row_number == 0 {
-                        if self.top_visible_line.pos_into_render_lines == 0 {
-                            if (self.top_visible_line.hard_line_info.hard_line_no as i32 - 1) >= 0 {
-                                self.top_visible_line.hard_line_info.hard_line_no -= 1;
-                                self.no_of_hard_lines_queried += 1;
-                                self.buffer_start_index =
-                                    self.piece_tree.get_start_offset_of_a_line(
-                                        self.top_visible_line.hard_line_info.hard_line_no,
-                                    );
-                                self.top_visible_line.hard_line_info.start_idx_in_global_buf =
-                                    self.buffer_start_index;
-                                self.top_visible_line.hard_line_info.pos_into_render_lines = 0;
-                                self.refresh_content_for_current_visible_window();
-                                if matches!(self.render_lines[0].line_type, LineType::Start) {
-                                    for (i, line) in self.render_lines.iter().enumerate() {
-                                        if matches!(line.line_type, LineType::End) {
-                                            self.top_visible_line.pos_into_render_lines = i;
-                                            break;
-                                        }
-                                    }
-                                }
-                                self.compute_next_line_col();
-                                self.compute_index_from_row_and_col();
-                            }
-                        } else {
-                            self.top_visible_line.pos_into_render_lines -= 1;
-                            if matches!(
-                                self.render_lines[self.top_visible_line.pos_into_render_lines]
-                                    .line_type,
-                                LineType::Independent
-                            ) || matches!(
-                                self.render_lines[self.top_visible_line.pos_into_render_lines]
-                                    .line_type,
-                                LineType::End
-                            ) {
-                                self.top_visible_line.hard_line_info.hard_line_no -= 1;
-                                self.no_of_hard_lines_queried += 1;
-                                self.top_visible_line.hard_line_info.start_idx_in_global_buf =
-                                    self.piece_tree.get_start_offset_of_a_line(
-                                        self.top_visible_line.hard_line_info.hard_line_no,
-                                    );
-                                if matches!(
-                                    self.render_lines[self.top_visible_line.pos_into_render_lines]
-                                        .line_type,
-                                    LineType::End
-                                ) {
-                                    let mut i = self.top_visible_line.pos_into_render_lines;
-                                    loop {
-                                        match self.render_lines[i].line_type {
-                                            LineType::Independent => {
-                                                break;
-                                            }
-                                            LineType::Start => {
-                                                break;
-                                            }
-                                            LineType::Between => {
-                                                i -= 1;
-                                            }
-                                            LineType::End => {
-                                                i -= 1;
-                                            }
-                                            LineType::Empty => {
-                                                break;
-                                            }
-                                        }
-                                    }
-                                    self.top_visible_line.hard_line_info.pos_into_render_lines = i;
-                                } else {
-                                    self.top_visible_line.hard_line_info.pos_into_render_lines =
-                                        self.top_visible_line.pos_into_render_lines;
-                                }
-                            }
-                            self.compute_next_line_col();
-                            self.compute_index_from_row_and_col();
-                        }
-                    } else {
-                        self.row_number -= 1;
-                        self.compute_next_line_col();
-                        self.compute_index_from_row_and_col();
-                    }
+                    self.move_up();
                 }
                 KeyCode::Down => {
-                    if self.row_number + 1 >= self.window_height {
-                        if self.top_visible_line.pos_into_render_lines + self.window_height
-                            < self.render_lines.len()
-                        {
-                            self.top_visible_line.pos_into_render_lines += 1;
-                            if matches!(
-                                self.render_lines[self.top_visible_line.pos_into_render_lines]
-                                    .line_type,
-                                LineType::Independent
-                            ) || matches!(
-                                self.render_lines[self.top_visible_line.pos_into_render_lines]
-                                    .line_type,
-                                LineType::Start
-                            ) {
-                                self.top_visible_line.hard_line_info.hard_line_no += 1;
-                                self.no_of_hard_lines_queried =
-                                    self.no_of_hard_lines_queried.saturating_sub(1);
-                                self.top_visible_line.hard_line_info.start_idx_in_global_buf =
-                                    self.piece_tree.get_start_offset_of_a_line(
-                                        self.top_visible_line.hard_line_info.hard_line_no,
-                                    );
-                                self.top_visible_line.hard_line_info.pos_into_render_lines =
-                                    self.top_visible_line.pos_into_render_lines;
-                            }
-                            self.compute_next_line_col();
-                            self.compute_index_from_row_and_col();
-                        } else {
-                            let total_lines = self.piece_tree.get_line_feed_count() + 1;
-                            if self.top_visible_line.hard_line_info.hard_line_no
-                                + self.no_of_hard_lines_queried
-                                < total_lines
-                            {
-                                self.top_visible_line.pos_into_render_lines += 1;
-                                self.request_more_lines();
-                                if matches!(
-                                    self.render_lines[self.top_visible_line.pos_into_render_lines]
-                                        .line_type,
-                                    LineType::Independent
-                                ) || matches!(
-                                    self.render_lines[self.top_visible_line.pos_into_render_lines]
-                                        .line_type,
-                                    LineType::Start
-                                ) {
-                                    self.top_visible_line.hard_line_info.hard_line_no += 1;
-                                    self.no_of_hard_lines_queried =
-                                        self.no_of_hard_lines_queried.saturating_sub(1);
-                                    self.top_visible_line.hard_line_info.start_idx_in_global_buf =
-                                        self.piece_tree.get_start_offset_of_a_line(
-                                            self.top_visible_line.hard_line_info.hard_line_no,
-                                        );
-                                    self.top_visible_line.hard_line_info.pos_into_render_lines =
-                                        self.top_visible_line.pos_into_render_lines;
-                                }
-                                self.compute_next_line_col();
-                                self.compute_index_from_row_and_col();
-                            }
-                        }
-                    } else {
-                        self.row_number = min(self.row_number + 1, self.render_lines.len() - 1);
-                        self.compute_next_line_col();
-                        self.compute_index_from_row_and_col();
-                    }
+                    self.move_down();
                 }
                 _ => {}
             },
             _ => {}
         }
         Ok(())
+    }
+    fn move_left(&mut self) {
+        let local_index = self.index - self.buffer_start_index - 1;
+        let starting_of_this_char = self.buffer.floor_char_boundary(local_index);
+        let byte_width = local_index - starting_of_this_char + 1;
+        self.index -= byte_width;
+        let char_to_be_pass = &self.buffer[starting_of_this_char..=local_index];
+        self.line_column -= char_to_be_pass.width();
+    }
+    fn move_right(&mut self) {
+        let content_len = self.piece_tree.get_tree_len();
+        let local_index = self.index - self.buffer_start_index;
+        let ending_of_this_char = self.buffer.ceil_char_boundary(local_index + 1);
+        let byte_width = ending_of_this_char - local_index;
+        self.index = min(content_len, self.index + byte_width);
+        let char_to_be_pass = &self.buffer[local_index..ending_of_this_char];
+        self.line_column += char_to_be_pass.width();
+    }
+    fn move_up(&mut self) {
+        if self.row_number == 0 {
+            if self.top_visible_line.pos_into_render_lines == 0 {
+                if (self.top_visible_line.hard_line_info.hard_line_no as i32 - 1) >= 0 {
+                    self.top_visible_line.hard_line_info.hard_line_no -= 1;
+                    self.no_of_hard_lines_queried += 1;
+                    self.buffer_start_index = self.piece_tree.get_start_offset_of_a_line(
+                        self.top_visible_line.hard_line_info.hard_line_no,
+                    );
+                    self.top_visible_line.hard_line_info.start_idx_in_global_buf =
+                        self.buffer_start_index;
+                    self.top_visible_line.hard_line_info.pos_into_render_lines = 0;
+                    self.refresh_content_for_current_visible_window();
+                    if matches!(self.render_lines[0].line_type, LineType::Start) {
+                        for (i, line) in self.render_lines.iter().enumerate() {
+                            if matches!(line.line_type, LineType::End) {
+                                self.top_visible_line.pos_into_render_lines = i;
+                                break;
+                            }
+                        }
+                    }
+                    self.compute_next_line_col();
+                    self.compute_index_from_row_and_col();
+                }
+            } else {
+                self.top_visible_line.pos_into_render_lines -= 1;
+                if matches!(
+                    self.render_lines[self.top_visible_line.pos_into_render_lines].line_type,
+                    LineType::Independent
+                ) || matches!(
+                    self.render_lines[self.top_visible_line.pos_into_render_lines].line_type,
+                    LineType::End
+                ) {
+                    self.top_visible_line.hard_line_info.hard_line_no -= 1;
+                    self.no_of_hard_lines_queried += 1;
+                    self.top_visible_line.hard_line_info.start_idx_in_global_buf =
+                        self.piece_tree.get_start_offset_of_a_line(
+                            self.top_visible_line.hard_line_info.hard_line_no,
+                        );
+                    if matches!(
+                        self.render_lines[self.top_visible_line.pos_into_render_lines].line_type,
+                        LineType::End
+                    ) {
+                        let mut i = self.top_visible_line.pos_into_render_lines;
+                        loop {
+                            match self.render_lines[i].line_type {
+                                LineType::Independent => {
+                                    break;
+                                }
+                                LineType::Start => {
+                                    break;
+                                }
+                                LineType::Between => {
+                                    i -= 1;
+                                }
+                                LineType::End => {
+                                    i -= 1;
+                                }
+                                LineType::Empty => {
+                                    break;
+                                }
+                            }
+                        }
+                        self.top_visible_line.hard_line_info.pos_into_render_lines = i;
+                    } else {
+                        self.top_visible_line.hard_line_info.pos_into_render_lines =
+                            self.top_visible_line.pos_into_render_lines;
+                    }
+                }
+                self.compute_next_line_col();
+                self.compute_index_from_row_and_col();
+            }
+        } else {
+            self.row_number -= 1;
+            self.compute_next_line_col();
+            self.compute_index_from_row_and_col();
+        }
+    }
+    fn move_down(&mut self) {
+        if self.row_number + 1 >= self.window_height {
+            if self.top_visible_line.pos_into_render_lines + self.window_height
+                < self.render_lines.len()
+            {
+                self.top_visible_line.pos_into_render_lines += 1;
+                if matches!(
+                    self.render_lines[self.top_visible_line.pos_into_render_lines].line_type,
+                    LineType::Independent
+                ) || matches!(
+                    self.render_lines[self.top_visible_line.pos_into_render_lines].line_type,
+                    LineType::Start
+                ) {
+                    self.top_visible_line.hard_line_info.hard_line_no += 1;
+                    self.no_of_hard_lines_queried = self.no_of_hard_lines_queried.saturating_sub(1);
+                    self.top_visible_line.hard_line_info.start_idx_in_global_buf =
+                        self.piece_tree.get_start_offset_of_a_line(
+                            self.top_visible_line.hard_line_info.hard_line_no,
+                        );
+                    self.top_visible_line.hard_line_info.pos_into_render_lines =
+                        self.top_visible_line.pos_into_render_lines;
+                }
+                self.compute_next_line_col();
+                self.compute_index_from_row_and_col();
+            } else {
+                let total_lines = self.piece_tree.get_line_feed_count() + 1;
+                if self.top_visible_line.hard_line_info.hard_line_no + self.no_of_hard_lines_queried
+                    < total_lines
+                {
+                    self.top_visible_line.pos_into_render_lines += 1;
+                    self.request_more_lines();
+                    if matches!(
+                        self.render_lines[self.top_visible_line.pos_into_render_lines].line_type,
+                        LineType::Independent
+                    ) || matches!(
+                        self.render_lines[self.top_visible_line.pos_into_render_lines].line_type,
+                        LineType::Start
+                    ) {
+                        self.top_visible_line.hard_line_info.hard_line_no += 1;
+                        self.no_of_hard_lines_queried =
+                            self.no_of_hard_lines_queried.saturating_sub(1);
+                        self.top_visible_line.hard_line_info.start_idx_in_global_buf =
+                            self.piece_tree.get_start_offset_of_a_line(
+                                self.top_visible_line.hard_line_info.hard_line_no,
+                            );
+                        self.top_visible_line.hard_line_info.pos_into_render_lines =
+                            self.top_visible_line.pos_into_render_lines;
+                    }
+                    self.compute_next_line_col();
+                    self.compute_index_from_row_and_col();
+                }
+            }
+        } else {
+            self.row_number = min(self.row_number + 1, self.render_lines.len() - 1);
+            self.compute_next_line_col();
+            self.compute_index_from_row_and_col();
+        }
     }
     fn compute_next_line_col(&mut self) {
         let previous_line_column = self.line_column;
@@ -1767,7 +1783,6 @@ impl App {
             self.render_lines.push(txt_line);
         }
     }
-    
 }
 
 fn get_new_top_line(
@@ -1788,7 +1803,6 @@ enum Mode {
     Normal,
     Editing,
     Exiting,
-    TooSmall,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1916,5 +1930,3 @@ pub fn build_capture_styles(query: &Query) -> Vec<Style> {
         .map(|name| style_for_capture(name))
         .collect()
 }
-
-

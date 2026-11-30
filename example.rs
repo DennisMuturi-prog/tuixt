@@ -4,7 +4,7 @@
 /* Multi-line
    block comment (`@comment`) */
 
-#![allow(dead_code)] // Inner attribute (`@attribute`, `@punctuation.special`)
+#![allow(dead_code)] // Inner attribute (`@attribute`, `@punctuation.special` we love it)
 
 use std::collections::HashMap as Map; // `@keyword`, `@type`, `@operator`
 use std::fmt::{Debug, Display};
@@ -111,5 +111,7 @@ pub fn showcase_syntax() {
         let _val = *ptr;
     }
     println!("hello world");
+    let my_vec = vec![1,2,3];
+    println!("hi {}",my_vec);
     let _ = (float, ch, byte_str, escaped, raw, closure(3, 5), map);
 }
