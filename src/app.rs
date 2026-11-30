@@ -27,7 +27,6 @@ use crate::piece_tree::PieceTree;
 pub struct App {
     exit: bool,
     mode: Mode,
-    previous_mode: Mode,
     column_number: usize,
     row_number: usize,
     index: usize,
@@ -45,11 +44,11 @@ pub struct App {
     undo_states: Vec<UndoRedoState>,
     redo_states: Vec<UndoRedoState>,
     top_visible_line: TopVisibleLine,
-    parser: Parser,
-    syntax_tree: Tree,
-    highlights_query: Query,
+    parser: Option<Parser>,
+    syntax_tree: Option<Tree>,
+    highlights_query: Option<Query>,
     file_path: String,
-    highlight_styles: Vec<Style>,
+    highlight_styles: Option<Vec<Style>>,
 }
 
 #[derive(Default, Clone, Copy, PartialEq)]
@@ -72,16 +71,18 @@ impl App {
         window_width: usize,
         window_height: usize,
         wrap: bool,
-        mut parser: Parser,
+        mut parser: Option<Parser>,
         file_path: String,
-        highlights_query: Query,
-        highlight_styles: Vec<Style>,
+        highlights_query: Option<Query>,
+        highlight_styles: Option<Vec<Style>>,
     ) -> Self {
         let piece_tree = PieceTree::new(initial_content);
         let mut buffer = String::with_capacity(window_height * window_width);
         piece_tree.get_lines_text(0, window_height, &mut buffer);
         let lines = Vec::with_capacity(window_height);
-        let syntax_tree = parser.parse(initial_content, None).unwrap();
+        let syntax_tree = parser
+            .as_mut()
+            .and_then(|p| p.parse(initial_content, None));
         Self {
             piece_tree,
             buffer,
@@ -94,7 +95,6 @@ impl App {
             syntax_tree,
             exit: false,
             mode: Mode::Normal,
-            previous_mode: Mode::Normal,
             column_number: 0,
             row_number: 0,
             index: 0,
@@ -895,34 +895,38 @@ impl App {
         gutter
     }
     fn get_display_content(&self) -> Vec<Line<'_>> {
-        let (mut query_cursor, mut curr_idx) = self.get_query_cursor();
-        let mut binding = |node: TSNode<'_>| -> CursorTextIter {
-            let range_of_node = node.byte_range();
-            CursorTextIter {
-                piece_tree: &self.piece_tree,
-                current_pos: range_of_node.start,
-                end: range_of_node.end,
-            }
-        };
-        let mut captures = query_cursor.captures(
-            &self.highlights_query,
-            self.syntax_tree.root_node(),
-            &mut binding,
-        );
-        let mut styles_and_ranges =
-            Vec::with_capacity((self.window_height * self.window_width) / 5);
+        let mut curr_idx = self.visible_start_byte();
+        let mut styles_and_ranges = Vec::new();
+        if let (Some(highlights_query), Some(syntax_tree), Some(highlight_styles)) = (
+            self.highlights_query.as_ref(),
+            self.syntax_tree.as_ref(),
+            self.highlight_styles.as_ref(),
+        ) {
+            let mut query_cursor = self.get_query_cursor(curr_idx);
+            let mut binding = |node: TSNode<'_>| -> CursorTextIter {
+                let range_of_node = node.byte_range();
+                CursorTextIter {
+                    piece_tree: &self.piece_tree,
+                    current_pos: range_of_node.start,
+                    end: range_of_node.end,
+                }
+            };
+            let mut captures =
+                query_cursor.captures(highlights_query, syntax_tree.root_node(), &mut binding);
+            styles_and_ranges.reserve((self.window_height * self.window_width) / 5);
 
-        while let Some((mat, capture_index)) = captures.next() {
-            let capture = mat.captures()[*capture_index];
-            let highlight_style = self.highlight_styles[capture.index as usize];
-            let byte_range = capture.node.byte_range();
-            styles_and_ranges.push((highlight_style, byte_range));
+            while let Some((mat, capture_index)) = captures.next() {
+                let capture = mat.captures()[*capture_index];
+                let highlight_style = highlight_styles[capture.index as usize];
+                let byte_range = capture.node.byte_range();
+                styles_and_ranges.push((highlight_style, byte_range));
+            }
+            styles_and_ranges.sort_by(|a, b| {
+                a.1.start
+                    .cmp(&b.1.start)
+                    .then_with(|| b.1.end.cmp(&a.1.end))
+            });
         }
-        styles_and_ranges.sort_by(|a, b| {
-            a.1.start
-                .cmp(&b.1.start)
-                .then_with(|| b.1.end.cmp(&a.1.end))
-        });
         let mut visible_lines = Vec::with_capacity(self.render_lines.len());
         let mut i = 0;
         let mut active_styles: Vec<(Style, usize)> = Vec::new();
@@ -1027,7 +1031,12 @@ impl App {
         }
     }
     fn reparse_syntax_tree(&mut self, edit: ByteEdit) {
-        self.syntax_tree.edit(&InputEdit {
+        let (Some(parser), Some(syntax_tree)) =
+            (self.parser.as_mut(), self.syntax_tree.as_mut())
+        else {
+            return;
+        };
+        syntax_tree.edit(&InputEdit {
             start_byte: edit.start_byte,
             old_end_byte: edit.old_end_byte,
             new_end_byte: edit.new_end_byte,
@@ -1035,16 +1044,13 @@ impl App {
             old_end_position: Point::new(0, 0),
             new_end_position: Point::new(0, 0),
         });
-        self.syntax_tree = self
-            .parser
-            .parse_with_options(
-                &mut |byte_offset: usize, _position: Point| -> &[u8] {
-                    self.piece_tree.get_bytes_starting_at(byte_offset)
-                },
-                Some(&self.syntax_tree),
-                None,
-            )
-            .unwrap();
+        self.syntax_tree = parser.parse_with_options(
+            &mut |byte_offset: usize, _position: Point| -> &[u8] {
+                self.piece_tree.get_bytes_starting_at(byte_offset)
+            },
+            Some(syntax_tree),
+            None,
+        );
     }
     fn undo(&mut self) {
         self.piece_tree.undo();
@@ -1228,7 +1234,7 @@ impl App {
         }
     }
 
-    fn get_query_cursor(&self) -> (QueryCursor, usize) {
+    fn visible_start_byte(&self) -> usize {
         let sum_b4_visbiblity: usize = self
             .render_lines
             .iter()
@@ -1239,8 +1245,10 @@ impl App {
             )
             .map(|line| line.length)
             .sum();
-        let start =
-            self.top_visible_line.hard_line_info.start_idx_in_global_buf + sum_b4_visbiblity;
+        self.top_visible_line.hard_line_info.start_idx_in_global_buf + sum_b4_visbiblity
+    }
+
+    fn get_query_cursor(&self, start: usize) -> QueryCursor {
         let mut end = start;
         let mut no_of_hard_lines_crossed = 0;
         let mut i = self.top_visible_line.pos_into_render_lines;
@@ -1266,7 +1274,7 @@ impl App {
         }
         let mut cursor = QueryCursor::new();
         cursor.set_byte_range(start..end);
-        (cursor, start)
+        cursor
     }
 
     fn request_more_lines(&mut self) {
@@ -1515,6 +1523,10 @@ impl App {
         self.col_hint = self.line_column;
     }
     fn compute_new_horizontal_start_line(&mut self) {
+        if self.wrap {
+            self.column_number = self.line_column;
+            return;
+        }
         let end_of_line = self.start_of_line + self.window_width;
         if self.line_column < self.start_of_line {
             let gap = self.start_of_line - self.line_column;

@@ -45,14 +45,28 @@ fn main() -> io::Result<()> {
         return Ok(());
     }
     execute!(std::io::stdout(), EnableBracketedPaste)?;
-    let language=tree_sitter_rust::LANGUAGE.into();
-    let mut parser = Parser::new();
-    parser
-        .set_language(&language)
-        .expect("Error loading Rust grammar");
-    let highlights_query = Query::new(&language, tree_sitter_rust::HIGHLIGHTS_QUERY).unwrap(); 
-    let highlights_styles= build_capture_styles(&highlights_query);
-    let mut app = App::new(&file_contents, (initial_window_width-5) as usize, (initial_window_height-6) as usize, true, parser,file_path,highlights_query,highlights_styles);
+    let (parser, highlights_query, highlights_styles) = if file_path.ends_with(".rs") {
+        let language = tree_sitter_rust::LANGUAGE.into();
+        let mut parser = Parser::new();
+        parser
+            .set_language(&language)
+            .expect("Error loading Rust grammar");
+        let highlights_query = Query::new(&language, tree_sitter_rust::HIGHLIGHTS_QUERY).unwrap();
+        let highlights_styles = build_capture_styles(&highlights_query);
+        (Some(parser), Some(highlights_query), Some(highlights_styles))
+    } else {
+        (None, None, None)
+    };
+    let mut app = App::new(
+        &file_contents,
+        (initial_window_width - 5) as usize,
+        (initial_window_height - 6) as usize,
+        true,
+        parser,
+        file_path,
+        highlights_query,
+        highlights_styles,
+    );
     ratatui::run(|terminal| app.run(terminal))?;
     execute!(std::io::stdout(), DisableBracketedPaste)?;
     execute!(std::io::stdout(), SetCursorStyle::DefaultUserShape)
