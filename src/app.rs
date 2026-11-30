@@ -80,9 +80,7 @@ impl App {
         let mut buffer = String::with_capacity(window_height * window_width);
         piece_tree.get_lines_text(0, window_height, &mut buffer);
         let lines = Vec::with_capacity(window_height);
-        let syntax_tree = parser
-            .as_mut()
-            .and_then(|p| p.parse(initial_content, None));
+        let syntax_tree = parser.as_mut().and_then(|p| p.parse(initial_content, None));
         Self {
             piece_tree,
             buffer,
@@ -206,6 +204,7 @@ impl App {
                 Mode::Normal => Span::styled("Normal Mode", Style::default().fg(Color::Green)),
                 Mode::Editing => Span::styled("Editing Mode", Style::default().fg(Color::Yellow)),
                 Mode::Exiting => Span::styled("Exiting", Style::default().fg(Color::LightRed)),
+                Mode::Visual => Span::styled("Visual mode", Style::default().fg(Color::LightRed)),
             }
             .to_owned(),
             // A white divider bar to separate the two sections
@@ -235,6 +234,10 @@ impl App {
                     Style::default().fg(Color::Red),
                 ),
                 Mode::Exiting => Span::styled("(q) to quit", Style::default().fg(Color::Red)),
+                Mode::Visual => Span::styled(
+                    "(ESC) to go to normal mode",
+                    Style::default().fg(Color::Red),
+                ),
             }
         };
 
@@ -249,7 +252,7 @@ impl App {
             let popup_block = Block::default()
                 .title("Y/N")
                 .borders(Borders::NONE)
-                .style(Style::default().bg(Color::DarkGray));
+                .style(Style::default().bg(Color::Black));
 
             let exit_text = Text::styled(
                 "Would you save the file? (y/n)",
@@ -1036,8 +1039,7 @@ impl App {
         }
     }
     fn reparse_syntax_tree(&mut self, edit: ByteEdit) {
-        let (Some(parser), Some(syntax_tree)) =
-            (self.parser.as_mut(), self.syntax_tree.as_mut())
+        let (Some(parser), Some(syntax_tree)) = (self.parser.as_mut(), self.syntax_tree.as_mut())
         else {
             return;
         };
