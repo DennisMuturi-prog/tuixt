@@ -987,6 +987,11 @@ impl App {
         start_curr_idx: usize,
         end_idx: usize,
     ) -> Line<'a> {
+        if styles_and_ranges.is_empty() {
+            let local_start = start_curr_idx - self.buffer_start_index;
+            let local_end = end_idx - self.buffer_start_index;
+            return Line::from(&self.buffer[local_start..local_end]);
+        }
         let mut curr_idx = start_curr_idx;
         let mut spans: Vec<Span<'_>> = Vec::with_capacity(10);
 
@@ -1813,6 +1818,7 @@ fn get_new_top_line(
 enum Mode {
     #[default]
     Normal,
+    Visual,
     Editing,
     Exiting,
 }
