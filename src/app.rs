@@ -50,6 +50,8 @@ pub struct App {
     file_path: String,
     highlight_styles: Option<Vec<Style>>,
     start_of_visual_highlight: usize,
+    yank_buffer: String,
+    pending_operator: Option<PendingOperator>,
 }
 
 #[derive(Default, Clone, Copy, PartialEq)]
@@ -108,6 +110,8 @@ impl App {
             highlights_query,
             highlight_styles,
             start_of_visual_highlight: 0,
+            yank_buffer: String::new(),
+            pending_operator: None,
         }
     }
 
@@ -165,7 +169,7 @@ impl App {
         let text_content = Paragraph::new(self.get_display_content());
         frame.render_widget(text_content, text_section[1]);
         frame.render_widget(line_numbers, text_section[0]);
-        if matches!(self.mode, Mode::Editing | Mode::Normal) {
+        if matches!(self.mode, Mode::Insert | Mode::Normal | Mode::Visual) {
             frame.set_cursor_position(Position::new(
                 // Draw the cursor at the current position in the input field.
                 // This position is can be controlled via the left and right arrow key
@@ -204,7 +208,7 @@ impl App {
             // The first half of the text
             match self.mode {
                 Mode::Normal => Span::styled("Normal Mode", Style::default().fg(Color::Green)),
-                Mode::Editing => Span::styled("Editing Mode", Style::default().fg(Color::Yellow)),
+                Mode::Insert => Span::styled("Insert Mode", Style::default().fg(Color::Yellow)),
                 Mode::Exiting => Span::styled("Exiting", Style::default().fg(Color::LightRed)),
                 Mode::Visual => Span::styled("Visual mode", Style::default().fg(Color::LightRed)),
             }
@@ -228,16 +232,16 @@ impl App {
         let current_keys_hint = {
             match self.mode {
                 Mode::Normal => Span::styled(
-                    "(q) to quit / (e) to edit / (ctrl+s) to save",
+                    "(q) quit / (i) insert / (a) append / (v) visual / (ctrl+s) save",
                     Style::default().fg(Color::Red),
                 ),
-                Mode::Editing => Span::styled(
+                Mode::Insert => Span::styled(
                     "(ESC) to go to normal mode",
                     Style::default().fg(Color::Red),
                 ),
                 Mode::Exiting => Span::styled("(q) to quit", Style::default().fg(Color::Red)),
                 Mode::Visual => Span::styled(
-                    "(ESC) to go to normal mode",
+                    "(d) delete / (y) yank / (c) change / (ESC) normal",
                     Style::default().fg(Color::Red),
                 ),
             }
@@ -282,7 +286,7 @@ impl App {
         match event::read()? {
             Event::Key(key) => self.handle_key_event(key)?,
             Event::Paste(pasted_string) => {
-                if let Mode::Editing = self.mode {
+                if let Mode::Insert = self.mode {
                     self.insert(self.index, &pasted_string);
                 }
             }
@@ -342,47 +346,230 @@ impl App {
         }
     }
 
+    fn current_hard_line(&self) -> usize {
+        let mut no_of_hard_lines_passed = 0;
+        for render_line in self
+            .render_lines
+            .iter()
+            .skip(self.top_visible_line.pos_into_render_lines)
+            .take(self.row_number)
+        {
+            if matches!(
+                render_line.line_type,
+                LineType::Independent | LineType::End | LineType::Empty
+            ) {
+                no_of_hard_lines_passed += 1;
+            }
+        }
+        self.top_visible_line.hard_line_info.hard_line_no + no_of_hard_lines_passed
+    }
+
+    fn current_line_byte_range(&self) -> Range<usize> {
+        let line_no = self.current_hard_line();
+        let line_start = self.piece_tree.get_start_offset_of_a_line(line_no);
+        let total_lines = self.piece_tree.get_line_feed_count() + 1;
+        let line_end = if line_no + 1 < total_lines {
+            self.piece_tree.get_start_offset_of_a_line(line_no + 1)
+        } else {
+            self.piece_tree.get_tree_len()
+        };
+        line_start..line_end
+    }
+
+    fn yank_current_line(&mut self) {
+        let range = self.current_line_byte_range();
+        if !range.is_empty() {
+            self.yank_buffer.clear();
+            self.piece_tree
+                .get_sub_text(&mut self.yank_buffer, range.start, range.len());
+        }
+    }
+
+    fn delete_current_line(&mut self) {
+        let line_no = self.current_hard_line();
+        let mut range = self.current_line_byte_range();
+        let total_lines = self.piece_tree.get_line_feed_count() + 1;
+        if line_no + 1 == total_lines && line_no > 0 {
+            range.start = range.start.saturating_sub(1);
+            if range.start > 0
+                && self
+                    .piece_tree
+                    .get_bytes_starting_at(range.start - 1)
+                    .first()
+                    == Some(&b'\r')
+            {
+                range.start -= 1;
+            }
+        }
+        if !range.is_empty() {
+            self.yank_buffer.clear();
+            self.piece_tree
+                .get_sub_text(&mut self.yank_buffer, range.start, range.len());
+            self.delete(range.start, range.len());
+        }
+    }
+
+    fn move_to_col_on_current_line(&mut self, target_col: usize) {
+        let line_width = self.render_lines
+            [self.top_visible_line.pos_into_render_lines + self.row_number]
+            .width;
+        self.line_column = min(target_col, line_width.saturating_sub(1));
+        self.col_hint = target_col;
+        self.start_of_line = self.line_column.saturating_sub(self.window_width);
+        self.column_number = self.line_column - self.start_of_line;
+        self.compute_index_from_row_and_col();
+        self.compute_new_horizontal_start_line();
+    }
+
+    fn handle_normal_navigation(&mut self, key_code: KeyCode) {
+        match key_code {
+            KeyCode::Left | KeyCode::Char('h') => {
+                if self.line_column > 0 {
+                    self.move_left();
+                    self.col_hint = self.line_column;
+                    self.compute_new_horizontal_start_line();
+                }
+            }
+            // i did this because my right arrow button is damaged,so am i using the page down to simulate it
+            KeyCode::Right | KeyCode::PageDown | KeyCode::Char('l') => {
+                let line_width = self.render_lines
+                    [self.top_visible_line.pos_into_render_lines + self.row_number]
+                    .width;
+                if self.line_column + 1 < line_width {
+                    self.move_right();
+                    self.col_hint = self.line_column;
+                    self.compute_new_horizontal_start_line();
+                }
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.move_up();
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.move_down();
+            }
+            KeyCode::Char('0') | KeyCode::Home => {
+                self.move_to_col_on_current_line(0);
+            }
+            KeyCode::Char('$') | KeyCode::End => {
+                self.move_to_col_on_current_line(usize::MAX);
+            }
+            _ => {}
+        }
+    }
+
     fn handle_key_event(&mut self, key: event::KeyEvent) -> io::Result<()> {
         if key.kind == event::KeyEventKind::Release {
             return Ok(());
         }
         match self.mode {
-            Mode::Normal => match key.code {
-                KeyCode::Char('e') => {
-                    self.mode = Mode::Editing;
+            Mode::Normal => {
+                if let Some(op) = self.pending_operator.take() {
+                    match (op, key.code) {
+                        (PendingOperator::Delete, KeyCode::Char('d')) => {
+                            self.delete_current_line();
+                        }
+                        (PendingOperator::Yank, KeyCode::Char('y')) => {
+                            self.yank_current_line();
+                        }
+                        _ => {}
+                    }
+                    return Ok(());
+                }
+                match key.code {
+                    KeyCode::Char('i') => {
+                        self.mode = Mode::Insert;
+                        execute!(std::io::stdout(), SetCursorStyle::BlinkingBar)?;
+                    }
+                    KeyCode::Char('a') => {
+                        let line_width = self.render_lines
+                            [self.top_visible_line.pos_into_render_lines + self.row_number]
+                            .width;
+                        if self.line_column < line_width {
+                            self.move_right();
+                            self.col_hint = self.line_column;
+                            self.compute_new_horizontal_start_line();
+                        }
+                        self.mode = Mode::Insert;
+                        execute!(std::io::stdout(), SetCursorStyle::BlinkingBar)?;
+                    }
+                    KeyCode::Char('v') => {
+                        self.start_of_visual_highlight = self.index;
+                        self.mode = Mode::Visual;
+                    }
+                    KeyCode::Char('d') => {
+                        self.pending_operator = Some(PendingOperator::Delete);
+                    }
+                    KeyCode::Char('y') => {
+                        self.pending_operator = Some(PendingOperator::Yank);
+                    }
+                    KeyCode::Char('u') => {
+                        self.undo();
+                    }
+                    KeyCode::Char('p') => {
+                        if !self.yank_buffer.is_empty() {
+                            let yanked = self.yank_buffer.clone();
+                            self.insert(self.index, &yanked);
+                        }
+                    }
+                    KeyCode::Char('q') => {
+                        self.mode = Mode::Exiting;
+                    }
+                    KeyCode::Char('s') if key.modifiers == KeyModifiers::CONTROL => {
+                        self.save_file()?;
+                    }
+                    KeyCode::Left
+                    | KeyCode::Right
+                    | KeyCode::PageDown
+                    | KeyCode::Up
+                    | KeyCode::Down
+                    | KeyCode::Home
+                    | KeyCode::End
+                    | KeyCode::Char('h' | 'j' | 'k' | 'l' | '0' | '$') => {
+                        self.handle_normal_navigation(key.code);
+                    }
+                    _ => {}
+                }
+            }
+            Mode::Visual => match key.code {
+                KeyCode::Esc | KeyCode::Char('v') => {
+                    self.mode = Mode::Normal;
+                }
+                KeyCode::Char('d') | KeyCode::Char('x') | KeyCode::Backspace => {
+                    if let Some(range) = self.visual_selection_range()
+                        && !range.is_empty()
+                    {
+                        self.delete(range.start, range.len());
+                    }
+                    self.mode = Mode::Normal;
+                }
+                KeyCode::Char('c') => {
+                    if let Some(range) = self.visual_selection_range()
+                        && !range.is_empty()
+                    {
+                        self.delete(range.start, range.len());
+                    }
+                    self.mode = Mode::Insert;
                     execute!(std::io::stdout(), SetCursorStyle::BlinkingBar)?;
                 }
-                KeyCode::Char('q') => {
-                    self.mode = Mode::Exiting;
-                }
-                KeyCode::Char('s') if key.modifiers == KeyModifiers::CONTROL => {
-                    self.save_file()?;
-                }
-                KeyCode::Left => {
-                    if self.line_column > 0 {
-                        self.move_left();
-                        self.col_hint = self.line_column;
-                        self.compute_new_horizontal_start_line();
-                    }
-                }
-                // i did this because my right arrow button is damaged,so am i using the page down to simulate it
-                KeyCode::Right | KeyCode::PageDown => {
-                    if self.line_column
-                        < (self.render_lines
-                            [self.top_visible_line.pos_into_render_lines + self.row_number]
-                            .width)
-                            - 1
+                KeyCode::Char('y') => {
+                    if let Some(range) = self.visual_selection_range()
+                        && !range.is_empty()
                     {
-                        self.move_right();
-                        self.col_hint = self.line_column;
-                        self.compute_new_horizontal_start_line();
+                        self.yank_buffer.clear();
+                        self.piece_tree
+                            .get_sub_text(&mut self.yank_buffer, range.start, range.len());
                     }
+                    self.mode = Mode::Normal;
                 }
-                KeyCode::Up => {
-                    self.move_up();
-                }
-                KeyCode::Down => {
-                    self.move_down();
+                KeyCode::Left
+                | KeyCode::Right
+                | KeyCode::PageDown
+                | KeyCode::Up
+                | KeyCode::Down
+                | KeyCode::Home
+                | KeyCode::End
+                | KeyCode::Char('h' | 'j' | 'k' | 'l' | '0' | '$') => {
+                    self.handle_normal_navigation(key.code);
                 }
                 _ => {}
             },
@@ -398,7 +585,7 @@ impl App {
                 }
                 _ => {}
             },
-            Mode::Editing if key.kind == KeyEventKind::Press => match key.code {
+            Mode::Insert if key.kind == KeyEventKind::Press => match key.code {
                 KeyCode::Enter => {
                     self.insert(self.index, "\n");
                 }
@@ -411,6 +598,11 @@ impl App {
                     }
                 }
                 KeyCode::Esc => {
+                    if self.line_column > 0 {
+                        self.move_left();
+                        self.col_hint = self.line_column;
+                        self.compute_new_horizontal_start_line();
+                    }
                     self.mode = Mode::Normal;
                     execute!(std::io::stdout(), SetCursorStyle::SteadyBlock)?;
                 }
@@ -857,7 +1049,15 @@ impl App {
     }
     fn compute_next_line_col(&mut self) {
         let previous_line_column = self.line_column;
-        self.line_column = min(self.col_hint, self.render_lines[self.row_number].width);
+        let line_width = self.render_lines
+            [self.top_visible_line.pos_into_render_lines + self.row_number]
+            .width;
+        let max_col = if matches!(self.mode, Mode::Insert) {
+            line_width
+        } else {
+            line_width.saturating_sub(1)
+        };
+        self.line_column = min(self.col_hint, max_col);
         if self.line_column != previous_line_column {
             self.start_of_line = self.line_column.saturating_sub(self.window_width);
         }
@@ -984,88 +1184,69 @@ impl App {
         }
         visible_lines
     }
+    fn visual_selection_range(&self) -> Option<Range<usize>> {
+        if !matches!(self.mode, Mode::Visual) {
+            return None;
+        }
+        let sel_start = min(self.start_of_visual_highlight, self.index);
+        let sel_end_cursor = max(self.start_of_visual_highlight, self.index);
+        let bytes = self.piece_tree.get_bytes_starting_at(sel_end_cursor);
+        let end_char_len = std::str::from_utf8(bytes).map_or(0, |s| s.ceil_char_boundary(1));
+        Some(sel_start..sel_end_cursor + end_char_len)
+    }
+
+    fn local_visual_range(&self) -> Option<Range<usize>> {
+        let global = self.visual_selection_range()?;
+        let buf_end = self.buffer_start_index + self.buffer.len();
+        let local_start = global.start.saturating_sub(self.buffer_start_index);
+        let local_end = global
+            .end
+            .min(buf_end)
+            .saturating_sub(self.buffer_start_index);
+        (local_start < local_end).then_some(local_start..local_end)
+    }
+
     fn get_visual_highlighted_spans(
         &self,
         style: Option<&Style>,
         text_range: Range<usize>,
     ) -> Vec<Span<'_>> {
-        if matches!(self.mode, Mode::Visual)
-            && let Some(overlap) = get_overlap(
-                &text_range,
-                &(self.start_of_visual_highlight..self.index + 1),
-            )
+        fn make_span<'a>(slice: &'a str, style: Option<&Style>, bg: Option<Color>) -> Span<'a> {
+            match (style, bg) {
+                (Some(&s), Some(c)) => Span::styled(slice, s.bg(c)),
+                (Some(&s), None) => Span::styled(slice, s),
+                (None, Some(c)) => Span::styled(slice, Style::new().bg(c)),
+                (None, None) => Span::from(slice),
+            }
+        }
+
+        if let Some(visual_range) = self.local_visual_range()
+            && let Some(overlap) = get_overlap(&text_range, &visual_range)
         {
-            if overlap.start == text_range.start {
-                if overlap.end == text_range.end {
-                    let slice = &self.buffer[text_range];
-                    let highlight_color = Color::Rgb(38, 79, 120);
-                    match style {
-                        Some(&span_style) => {
-                            vec![Span::styled(slice, span_style.bg(highlight_color))]
-                        }
-                        None => vec![Span::styled(slice, Style::new().bg(highlight_color))],
-                    }
-                } else {
-                    let prefix = &self.buffer[overlap.clone()];
-                    let suffix = &self.buffer[overlap.end..text_range.end];
-                    let highlight_color = Color::Rgb(38, 79, 120);
-                    match style {
-                        Some(&span_style) => {
-                            vec![
-                                Span::styled(prefix, span_style.bg(highlight_color)),
-                                Span::styled(suffix, span_style),
-                            ]
-                        }
-                        None => vec![
-                            Span::styled(prefix, Style::new().bg(highlight_color)),
-                            Span::from(suffix),
-                        ],
-                    }
-                }
-            } else {
-                if overlap.end == text_range.end {
-                    let prefix = &self.buffer[text_range.start..overlap.start];
-                    let suffix = &self.buffer[overlap];
-                    let highlight_color = Color::Rgb(38, 79, 120);
-                    match style {
-                        Some(&span_style) => {
-                            vec![
-                                Span::styled(prefix, span_style),
-                                Span::styled(suffix, span_style.bg(highlight_color)),
-                            ]
-                        }
-                        None => vec![
-                            Span::from(prefix),
-                            Span::styled(suffix, Style::new().bg(highlight_color)),
-                        ],
-                    }
-                } else {
-                    let prefix = &self.buffer[text_range.start..overlap.start];
-                    let middle = &self.buffer[overlap.clone()];
-                    let suffix = &self.buffer[overlap.end..text_range.end];
-                    let highlight_color = Color::Rgb(38, 79, 120);
-                    match style {
-                        Some(&span_style) => {
-                            vec![
-                                Span::styled(prefix, span_style),
-                                Span::styled(middle, span_style.bg(highlight_color)),
-                                Span::styled(suffix, span_style),
-                            ]
-                        }
-                        None => vec![
-                            Span::from(prefix),
-                            Span::styled(suffix, Style::new().bg(highlight_color)),
-                            Span::from(suffix),
-                        ],
-                    }
-                }
+            let highlight_color = Color::Rgb(38, 79, 120);
+            let mut spans = Vec::with_capacity(3);
+            if text_range.start < overlap.start {
+                spans.push(make_span(
+                    &self.buffer[text_range.start..overlap.start],
+                    style,
+                    None,
+                ));
             }
+            spans.push(make_span(
+                &self.buffer[overlap.clone()],
+                style,
+                Some(highlight_color),
+            ));
+            if overlap.end < text_range.end {
+                spans.push(make_span(
+                    &self.buffer[overlap.end..text_range.end],
+                    style,
+                    None,
+                ));
+            }
+            spans
         } else {
-            let slice = &self.buffer[text_range];
-            match style {
-                Some(&span_style) => vec![Span::styled(slice, span_style)],
-                None => vec![Span::from(slice)],
-            }
+            vec![make_span(&self.buffer[text_range], style, None)]
         }
     }
 
@@ -1904,12 +2085,18 @@ fn get_new_top_line(
     (max(0, top_line_new)) as usize
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingOperator {
+    Delete,
+    Yank,
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 enum Mode {
     #[default]
     Normal,
     Visual,
-    Editing,
+    Insert,
     Exiting,
 }
 
