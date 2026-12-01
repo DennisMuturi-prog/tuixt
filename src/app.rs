@@ -1,7 +1,7 @@
 use std::{
     cmp::{max, min},
     fs, io,
-    ops::Range,
+    ops::{Range, RangeInclusive},
     usize,
 };
 
@@ -49,6 +49,7 @@ pub struct App {
     highlights_query: Option<Query>,
     file_path: String,
     highlight_styles: Option<Vec<Style>>,
+    start_of_visual_highlight: usize,
 }
 
 #[derive(Default, Clone, Copy, PartialEq)]
@@ -106,6 +107,7 @@ impl App {
             file_path,
             highlights_query,
             highlight_styles,
+            start_of_visual_highlight: 0,
         }
     }
 
@@ -248,11 +250,11 @@ impl App {
         frame.render_widget(key_notes_footer, footer_chunks[1]);
 
         if let Mode::Exiting = self.mode {
-            // frame.render_widget(Clear, frame.area()); //this clears the entire screen and anything already drawn
+            // frame.render_widget(Clear, frame.area()); //this clears the entire screen and anything already drawn bila hel
             let popup_block = Block::default()
                 .title("Y/N")
                 .borders(Borders::NONE)
-                .style(Style::default().bg(Color::Black));
+                .style(Style::default().bg(Color::DarkGray));
 
             let exit_text = Text::styled(
                 "Would you save the file? (y/n)",
@@ -945,7 +947,7 @@ impl App {
                 }
                 _ => {
                     if self.wrap {
-                        let highlighted_line = self.get_highlighted_render_line(
+                        let highlighted_line = self.get_syntax_highlighted_render_line(
                             &mut i,
                             &mut active_styles,
                             &styles_and_ranges,
@@ -968,7 +970,7 @@ impl App {
                     let prefix_difference = line.length - suffix.len();
 
                     let (final_trim, _) = suffix.unicode_truncate(self.window_width);
-                    let highlighted_line = self.get_highlighted_render_line(
+                    let highlighted_line = self.get_syntax_highlighted_render_line(
                         &mut i,
                         &mut active_styles,
                         &styles_and_ranges,
@@ -982,7 +984,92 @@ impl App {
         }
         visible_lines
     }
-    fn get_highlighted_render_line<'a>(
+    fn get_visual_highlighted_spans(
+        &self,
+        style: Option<&Style>,
+        text_range: Range<usize>,
+    ) -> Vec<Span<'_>> {
+        if matches!(self.mode, Mode::Visual)
+            && let Some(overlap) = get_overlap(
+                &text_range,
+                &(self.start_of_visual_highlight..self.index + 1),
+            )
+        {
+            if overlap.start == text_range.start {
+                if overlap.end == text_range.end {
+                    let slice = &self.buffer[text_range];
+                    let highlight_color = Color::Rgb(38, 79, 120);
+                    match style {
+                        Some(&span_style) => {
+                            vec![Span::styled(slice, span_style.bg(highlight_color))]
+                        }
+                        None => vec![Span::styled(slice, Style::new().bg(highlight_color))],
+                    }
+                } else {
+                    let prefix = &self.buffer[overlap.clone()];
+                    let suffix = &self.buffer[overlap.end..text_range.end];
+                    let highlight_color = Color::Rgb(38, 79, 120);
+                    match style {
+                        Some(&span_style) => {
+                            vec![
+                                Span::styled(prefix, span_style.bg(highlight_color)),
+                                Span::styled(suffix, span_style),
+                            ]
+                        }
+                        None => vec![
+                            Span::styled(prefix, Style::new().bg(highlight_color)),
+                            Span::from(suffix),
+                        ],
+                    }
+                }
+            } else {
+                if overlap.end == text_range.end {
+                    let prefix = &self.buffer[text_range.start..overlap.start];
+                    let suffix = &self.buffer[overlap];
+                    let highlight_color = Color::Rgb(38, 79, 120);
+                    match style {
+                        Some(&span_style) => {
+                            vec![
+                                Span::styled(prefix, span_style),
+                                Span::styled(suffix, span_style.bg(highlight_color)),
+                            ]
+                        }
+                        None => vec![
+                            Span::from(prefix),
+                            Span::styled(suffix, Style::new().bg(highlight_color)),
+                        ],
+                    }
+                } else {
+                    let prefix = &self.buffer[text_range.start..overlap.start];
+                    let middle = &self.buffer[overlap.clone()];
+                    let suffix = &self.buffer[overlap.end..text_range.end];
+                    let highlight_color = Color::Rgb(38, 79, 120);
+                    match style {
+                        Some(&span_style) => {
+                            vec![
+                                Span::styled(prefix, span_style),
+                                Span::styled(middle, span_style.bg(highlight_color)),
+                                Span::styled(suffix, span_style),
+                            ]
+                        }
+                        None => vec![
+                            Span::from(prefix),
+                            Span::styled(suffix, Style::new().bg(highlight_color)),
+                            Span::from(suffix),
+                        ],
+                    }
+                }
+            }
+        } else {
+            let slice = &self.buffer[text_range];
+            match style {
+                Some(&span_style) => vec![Span::styled(slice, span_style)],
+                None => vec![Span::from(slice)],
+            }
+        }
+    }
+
+    fn get_syntax_highlighted_render_line<'a>(
         &'a self,
         i: &mut usize,
         active_styles: &mut Vec<(Style, usize)>,
@@ -993,7 +1080,9 @@ impl App {
         if styles_and_ranges.is_empty() {
             let local_start = start_curr_idx - self.buffer_start_index;
             let local_end = end_idx - self.buffer_start_index;
-            return Line::from(&self.buffer[local_start..local_end]);
+            let visual_highlighed_styles =
+                self.get_visual_highlighted_spans(None, local_start..local_end);
+            return Line::from(visual_highlighed_styles);
         }
         let mut curr_idx = start_curr_idx;
         let mut spans: Vec<Span<'_>> = Vec::with_capacity(10);
@@ -1019,12 +1108,11 @@ impl App {
 
             let local_start = curr_idx - self.buffer_start_index;
             let local_end = next_stop - self.buffer_start_index;
-            let slice = &self.buffer[local_start..local_end];
-            let span = match active_styles.last() {
-                Some(&(style, _)) => Span::styled(slice, style),
-                None => Span::from(slice),
-            };
-            spans.push(span);
+            let visual_highlighted_spans = self.get_visual_highlighted_spans(
+                active_styles.last().map(|a| &a.0),
+                local_start..local_end,
+            );
+            spans.extend(visual_highlighted_spans);
             curr_idx = next_stop;
         }
 
@@ -1949,4 +2037,11 @@ pub fn build_capture_styles(query: &Query) -> Vec<Style> {
         .iter()
         .map(|name| style_for_capture(name))
         .collect()
+}
+
+fn get_overlap<T: Ord + Copy>(r1: &Range<T>, r2: &Range<T>) -> Option<Range<T>> {
+    let start = max(r1.start, r2.start);
+    let end = min(r1.end, r2.end);
+
+    if start < end { Some(start..end) } else { None }
 }
