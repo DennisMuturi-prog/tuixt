@@ -1,13 +1,10 @@
 use std::{
-    cmp::{max, min},
-    fs, io,
-    ops::{Range, RangeInclusive},
-    sync::mpsc::Sender,
-    usize,
+    cmp::{max, min}, fs, io, ops::Range, sync::mpsc::{Receiver, Sender},
 };
 
-use crossterm::{cursor::SetCursorStyle, execute};
-use gen_lsp_types::{LspAny, MessageType, ServerCapabilities, ServerInfo};
+use crossterm::{cursor::SetCursorStyle, event::KeyEvent, execute};
+use gen_lsp_types::{MessageActionItem, MessageType, ServerCapabilities, ServerInfo};
+use lsp_server::RequestId;
 use ratatui::{
     DefaultTerminal, Frame,
     crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
@@ -24,7 +21,7 @@ use tree_sitter::{
 use unicode_truncate::UnicodeTruncateStr;
 use unicode_width::UnicodeWidthStr;
 
-use crate::{lsp_feat::LspEvent, piece_tree::PieceTree};
+use crate::{lsp_feat::PendingLspRequest, piece_tree::PieceTree};
 
 pub struct App {
     exit: bool,
@@ -54,6 +51,8 @@ pub struct App {
     start_of_visual_highlight: usize,
     yank_buffer: String,
     pending_operator: Option<PendingOperator>,
+    ui_event_rx:Receiver<UIEvent>,
+    to_lsp_tx:Option<Sender<PendingLspRequest>>
 }
 
 #[derive(Default, Clone, Copy, PartialEq)]
@@ -80,6 +79,8 @@ impl App {
         file_path: String,
         highlights_query: Option<Query>,
         highlight_styles: Option<Vec<Style>>,
+        ui_event_rx:Receiver<UIEvent>, 
+        to_lsp_tx:Option<Sender<PendingLspRequest>>
     ) -> Self {
         let piece_tree = PieceTree::new(initial_content);
         let mut buffer = String::with_capacity(window_height * window_width);
@@ -114,6 +115,8 @@ impl App {
             start_of_visual_highlight: 0,
             yank_buffer: String::new(),
             pending_operator: None,
+            ui_event_rx,
+            to_lsp_tx
         }
     }
 
@@ -2237,20 +2240,26 @@ fn get_overlap<T: Ord + Copy>(r1: &Range<T>, r2: &Range<T>) -> Option<Range<T>> 
 }
 
 pub enum UIEvent {
-    KeyPressEvent(KeyCode),
+    KeyPressEvent(KeyEvent),
     PasteEvent(String),
     ResizeEvent {
         width: u16,
         height: u16,
     },
     LspInitialized {
-        sender: Sender<LspEvent>,
+        sender: Sender<PendingLspRequest>,
         server_capabilities: ServerCapabilities,
-        server_info:Option<ServerInfo>
+        server_info: Option<ServerInfo>,
     },
     LspSetupFailed(String),
     LspLogs {
         message: String,
         severity: MessageType,
+    },
+    LspShowMessageRequest {
+        id:RequestId,
+        message: String,
+        severity: MessageType,
+        actions: Option<Vec<MessageActionItem>>,
     },
 }

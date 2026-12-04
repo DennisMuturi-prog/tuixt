@@ -1,6 +1,6 @@
 use std::{
     collections::HashMap,
-    io::{self, BufReader, BufWriter, Write},
+    io::{BufReader, BufWriter},
     process::{Command, Stdio},
     sync::{
         Arc, Mutex,
@@ -10,8 +10,8 @@ use std::{
 };
 
 use gen_lsp_types::{
-    ClientCapabilities, InitializeParams, InitializeRequest, Uri, WorkspaceFolder,
-    WorkspaceFolders, WorkspaceFoldersInitializeParams,
+    ClientCapabilities, InitializeParams, Uri, WorkspaceFolder, WorkspaceFolders,
+    WorkspaceFoldersInitializeParams,
 };
 use lsp_server::{Message, Notification, Request, RequestId, Response};
 use ratatui::style::Style;
@@ -19,7 +19,7 @@ use tree_sitter::{Parser, Query};
 
 use crate::{
     app::{UIEvent, build_rust_capture_styles},
-    lsp_feat::{LspEvent, PendingRequest},
+    lsp_feat::PendingLspRequest,
 };
 
 pub fn rust_syntax_highlighting_setup() -> (Option<Parser>, Option<Query>, Option<Vec<Style>>) {
@@ -52,11 +52,9 @@ pub fn rust_lsp_setup(root_uri: Uri, project_name: String, ui_event_tx: Sender<U
             return;
         }
     };
-    let pending = Arc::new(Mutex::new(HashMap::<RequestId, PendingRequest>::new()));
     let child_stdin = child.stdin.take().unwrap();
     let child_stdout = child.stdout.take().unwrap();
-    let (to_lsp_tx, to_lsp_rx) = mpsc::channel::<Message>();
-    let mut id = 0;
+    let (to_lsp_tx, to_lsp_rx) = mpsc::channel::<PendingLspRequest>();
     let mut to_lsp_stdin_writer = BufWriter::new(child_stdin);
     let initialize_params = InitializeParams {
         process_id: Some(std::process::id() as i32),
@@ -72,7 +70,7 @@ pub fn rust_lsp_setup(root_uri: Uri, project_name: String, ui_event_tx: Sender<U
         ..Default::default()
     };
     let req = Request {
-        id: id.into(),
+        id: 0.into(),
         method: "initialize".to_string(),
         params: serde_json::to_value(initialize_params).unwrap(),
     };
@@ -83,52 +81,85 @@ pub fn rust_lsp_setup(root_uri: Uri, project_name: String, ui_event_tx: Sender<U
             .unwrap();
         return;
     };
-    pending
-        .lock()
-        .unwrap()
-        .insert(id.into(), PendingRequest::Initialize);
+
     let mut from_lsp_stdout_reader = BufReader::new(child_stdout);
 
     while let Ok(Some(msg)) = Message::read(&mut from_lsp_stdout_reader) {
         match msg {
-            Message::Request(request) => todo!(),
-            Message::Response(response) => {}
-            Message::Notification(notification) => todo!(),
+            Message::Request(request) => {
+                handle_window_show_msg_req(request, &ui_event_tx);
+            }
+            Message::Response(response) => {
+                handle_initialized_response(to_lsp_tx.clone(), response, &ui_event_tx);
+                break;
+            }
+            Message::Notification(notification) => {
+                handle_notification(&ui_event_tx, notification);
+            }
         }
     }
 
-    let mut to_lsp_writer = thread::spawn(move || {
-        let pending_request = pending.clone();
+    thread::spawn(move || {
+        let pending = Arc::new(Mutex::new(HashMap::<RequestId, PendingLspRequest>::new()));
+        let mut id = 1;
 
-        while let Ok(msg) = to_lsp_rx.recv() {}
+        while let Ok(msg) = to_lsp_rx.recv() {
+            id += 1;
+            pending
+                .lock()
+                .unwrap()
+                .insert(id.into(), PendingLspRequest::Initialize);
+        }
     });
-    let mut from_lsp_reader = thread::spawn(move || {});
+    thread::spawn(move || {
+        while let Ok(Some(msg)) = Message::read(&mut from_lsp_stdout_reader) {
+            match msg {
+                Message::Request(request) => {
+                    handle_window_show_msg_req(request, &ui_event_tx);
+                }
+                Message::Response(response) => {
+                    handle_initialized_response(to_lsp_tx.clone(), response, &ui_event_tx);
+                    break;
+                }
+                Message::Notification(notification) => {
+                    handle_notification(&ui_event_tx, notification);
+                }
+            }
+        }
+    });
 }
 
-pub struct RustLspSetup {
-    to_lsp_tx: Sender<LspEvent>,
-}
-
-fn handle_response(pending_request:PendingRequest){
-    
-}
-fn handle_request(){
-    
+fn handle_response(pending_request: PendingLspRequest) {}
+fn handle_window_show_msg_req(request: Request, ui_event_tx: &Sender<UIEvent>) {
+    if request.method == "window/showMessageRequest" {
+        if let Ok(p) =
+            serde_json::from_value::<gen_lsp_types::ShowMessageRequestParams>(request.params)
+        {
+            ui_event_tx
+                .send(UIEvent::LspShowMessageRequest {
+                    id: request.id,
+                    message: p.message,
+                    severity: p.kind,
+                    actions: p.actions,
+                })
+                .unwrap();
+        }
+    }
 }
 
 fn handle_initialized_response(
-    to_lsp_sender: Sender<LspEvent>,
+    to_lsp_sender_tx: Sender<PendingLspRequest>,
     response: Response,
-    ui_event: Sender<UIEvent>,
+    ui_event_tx: &Sender<UIEvent>,
 ) {
     match response.response_result {
         Ok(response_result) => {
             if let Ok(p) =
                 serde_json::from_value::<gen_lsp_types::InitializeResult>(response_result)
             {
-                ui_event
+                ui_event_tx
                     .send(UIEvent::LspInitialized {
-                        sender: to_lsp_sender,
+                        sender: to_lsp_sender_tx,
                         server_capabilities: p.capabilities,
                         server_info: p.server_info,
                     })
@@ -136,16 +167,18 @@ fn handle_initialized_response(
             }
         }
         Err(err) => {
-            ui_event.send(UIEvent::LspSetupFailed(err.message)).unwrap();
+            ui_event_tx
+                .send(UIEvent::LspSetupFailed(err.message))
+                .unwrap();
         }
     }
 }
-fn handle_notification(ui_event: Sender<UIEvent>, notification: Notification) {
+fn handle_notification(ui_event_tx: &Sender<UIEvent>, notification: Notification) {
     if notification.method == "window/showMessage" {
         if let Ok(p) =
             serde_json::from_value::<gen_lsp_types::ShowMessageParams>(notification.params)
         {
-            ui_event
+            ui_event_tx
                 .send(UIEvent::LspLogs {
                     message: p.message,
                     severity: p.kind,
@@ -156,7 +189,7 @@ fn handle_notification(ui_event: Sender<UIEvent>, notification: Notification) {
         if let Ok(p) =
             serde_json::from_value::<gen_lsp_types::LogMessageParams>(notification.params)
         {
-            ui_event
+            ui_event_tx
                 .send(UIEvent::LspLogs {
                     message: p.message,
                     severity: p.kind,

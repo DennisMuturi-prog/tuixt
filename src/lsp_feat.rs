@@ -1,8 +1,5 @@
-use gen_lsp_types::InitializeResult;
-
-pub struct LspEvent{}
-
-pub enum PendingRequest {
+pub enum PendingLspRequest {
     Initialize,
+    TextOpen,
     Shutdown
 }
