@@ -2,10 +2,12 @@ use std::{
     cmp::{max, min},
     fs, io,
     ops::{Range, RangeInclusive},
+    sync::mpsc::Sender,
     usize,
 };
 
 use crossterm::{cursor::SetCursorStyle, execute};
+use gen_lsp_types::{LspAny, MessageType, ServerCapabilities, ServerInfo};
 use ratatui::{
     DefaultTerminal, Frame,
     crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
@@ -22,7 +24,7 @@ use tree_sitter::{
 use unicode_truncate::UnicodeTruncateStr;
 use unicode_width::UnicodeWidthStr;
 
-use crate::piece_tree::PieceTree;
+use crate::{lsp_feat::LspEvent, piece_tree::PieceTree};
 
 pub struct App {
     exit: bool,
@@ -410,9 +412,8 @@ impl App {
     }
 
     fn move_to_col_on_current_line(&mut self, target_col: usize) {
-        let line_width = self.render_lines
-            [self.top_visible_line.pos_into_render_lines + self.row_number]
-            .width;
+        let line_width =
+            self.render_lines[self.top_visible_line.pos_into_render_lines + self.row_number].width;
         self.line_column = min(target_col, line_width.saturating_sub(1));
         self.col_hint = target_col;
         self.start_of_line = self.line_column.saturating_sub(self.window_width);
@@ -556,8 +557,11 @@ impl App {
                         && !range.is_empty()
                     {
                         self.yank_buffer.clear();
-                        self.piece_tree
-                            .get_sub_text(&mut self.yank_buffer, range.start, range.len());
+                        self.piece_tree.get_sub_text(
+                            &mut self.yank_buffer,
+                            range.start,
+                            range.len(),
+                        );
                     }
                     self.mode = Mode::Normal;
                 }
@@ -1049,9 +1053,8 @@ impl App {
     }
     fn compute_next_line_col(&mut self) {
         let previous_line_column = self.line_column;
-        let line_width = self.render_lines
-            [self.top_visible_line.pos_into_render_lines + self.row_number]
-            .width;
+        let line_width =
+            self.render_lines[self.top_visible_line.pos_into_render_lines + self.row_number].width;
         let max_col = if matches!(self.mode, Mode::Insert) {
             line_width
         } else {
@@ -2218,7 +2221,7 @@ pub fn style_for_capture(name: &str) -> Style {
     }
 }
 
-pub fn build_capture_styles(query: &Query) -> Vec<Style> {
+pub fn build_rust_capture_styles(query: &Query) -> Vec<Style> {
     query
         .capture_names()
         .iter()
@@ -2231,4 +2234,23 @@ fn get_overlap<T: Ord + Copy>(r1: &Range<T>, r2: &Range<T>) -> Option<Range<T>> 
     let end = min(r1.end, r2.end);
 
     if start < end { Some(start..end) } else { None }
+}
+
+pub enum UIEvent {
+    KeyPressEvent(KeyCode),
+    PasteEvent(String),
+    ResizeEvent {
+        width: u16,
+        height: u16,
+    },
+    LspInitialized {
+        sender: Sender<LspEvent>,
+        server_capabilities: ServerCapabilities,
+        server_info:Option<ServerInfo>
+    },
+    LspSetupFailed(String),
+    LspLogs {
+        message: String,
+        severity: MessageType,
+    },
 }

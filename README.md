@@ -3,3 +3,6 @@ To run it ensure you have rust installed,you can build it using cargo build to h
 The cursor movement is unicode aware and moves according to widths of unicode characters.Also offset calculation is utf8 aware and moves to the correct offsets for correct insertion,deletion,undo and redo.
 
 Added syntax highligting for rust
+added some basic vim motions like hjkl for arrow movements,u for undoing,dd for deleting and yy for copying a line,and p for pasting in normal mode.
+
+added some visual mode copying and pasting.y to copy highlighted portions and arrow movements to expand selection.

@@ -1,4 +1,4 @@
-use std::{env, fs, io};
+use std::{env, fs, io, sync::mpsc};
 
 use crossterm::{
     cursor::SetCursorStyle,
@@ -6,8 +6,7 @@ use crossterm::{
     execute,
     terminal::size,
 };
-use tree_sitter::{Parser, Query};
-use tuixt::app::{App, build_capture_styles};
+use tuixt::{app::{App, UIEvent}, rust_ide_features_setup::rust_syntax_highlighting_setup};
 
 fn main() -> io::Result<()> {
     let (file_path,file_contents) = {
@@ -45,15 +44,10 @@ fn main() -> io::Result<()> {
         return Ok(());
     }
     execute!(std::io::stdout(), EnableBracketedPaste)?;
+    
+    let (ui_event_tx,ui_event_rx) = mpsc::channel::<UIEvent>();
     let (parser, highlights_query, highlights_styles) = if file_path.ends_with(".rs") {
-        let language = tree_sitter_rust::LANGUAGE.into();
-        let mut parser = Parser::new();
-        parser
-            .set_language(&language)
-            .expect("Error loading Rust grammar");
-        let highlights_query = Query::new(&language, tree_sitter_rust::HIGHLIGHTS_QUERY).unwrap();
-        let highlights_styles = build_capture_styles(&highlights_query);
-        (Some(parser), Some(highlights_query), Some(highlights_styles))
+       rust_syntax_highlighting_setup() 
     } else {
         (None, None, None)
     };

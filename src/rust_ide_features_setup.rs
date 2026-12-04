@@ -1,0 +1,167 @@
+use std::{
+    collections::HashMap,
+    io::{self, BufReader, BufWriter, Write},
+    process::{Command, Stdio},
+    sync::{
+        Arc, Mutex,
+        mpsc::{self, Sender},
+    },
+    thread,
+};
+
+use gen_lsp_types::{
+    ClientCapabilities, InitializeParams, InitializeRequest, Uri, WorkspaceFolder,
+    WorkspaceFolders, WorkspaceFoldersInitializeParams,
+};
+use lsp_server::{Message, Notification, Request, RequestId, Response};
+use ratatui::style::Style;
+use tree_sitter::{Parser, Query};
+
+use crate::{
+    app::{UIEvent, build_rust_capture_styles},
+    lsp_feat::{LspEvent, PendingRequest},
+};
+
+pub fn rust_syntax_highlighting_setup() -> (Option<Parser>, Option<Query>, Option<Vec<Style>>) {
+    let language = tree_sitter_rust::LANGUAGE.into();
+    let mut parser = Parser::new();
+    parser
+        .set_language(&language)
+        .expect("Error loading Rust grammar");
+    let highlights_query = Query::new(&language, tree_sitter_rust::HIGHLIGHTS_QUERY).unwrap();
+    let highlights_styles = build_rust_capture_styles(&highlights_query);
+    (
+        Some(parser),
+        Some(highlights_query),
+        Some(highlights_styles),
+    )
+}
+
+pub fn rust_lsp_setup(root_uri: Uri, project_name: String, ui_event_tx: Sender<UIEvent>) {
+    let mut child = match Command::new("rust-analyzer")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(child_p) => child_p,
+        Err(err) => {
+            ui_event_tx
+                .send(UIEvent::LspSetupFailed(err.to_string()))
+                .unwrap();
+            return;
+        }
+    };
+    let pending = Arc::new(Mutex::new(HashMap::<RequestId, PendingRequest>::new()));
+    let child_stdin = child.stdin.take().unwrap();
+    let child_stdout = child.stdout.take().unwrap();
+    let (to_lsp_tx, to_lsp_rx) = mpsc::channel::<Message>();
+    let mut id = 0;
+    let mut to_lsp_stdin_writer = BufWriter::new(child_stdin);
+    let initialize_params = InitializeParams {
+        process_id: Some(std::process::id() as i32),
+        workspace_folders_initialize_params: WorkspaceFoldersInitializeParams {
+            workspace_folders: Some(WorkspaceFolders::WorkspaceFolderList(vec![
+                WorkspaceFolder {
+                    uri: root_uri.clone(),
+                    name: project_name,
+                },
+            ])),
+        },
+        capabilities: ClientCapabilities::default(),
+        ..Default::default()
+    };
+    let req = Request {
+        id: id.into(),
+        method: "initialize".to_string(),
+        params: serde_json::to_value(initialize_params).unwrap(),
+    };
+    let message_req = Message::Request(req);
+    if let Err(err) = message_req.write(&mut to_lsp_stdin_writer) {
+        ui_event_tx
+            .send(UIEvent::LspSetupFailed(err.to_string()))
+            .unwrap();
+        return;
+    };
+    pending
+        .lock()
+        .unwrap()
+        .insert(id.into(), PendingRequest::Initialize);
+    let mut from_lsp_stdout_reader = BufReader::new(child_stdout);
+
+    while let Ok(Some(msg)) = Message::read(&mut from_lsp_stdout_reader) {
+        match msg {
+            Message::Request(request) => todo!(),
+            Message::Response(response) => {}
+            Message::Notification(notification) => todo!(),
+        }
+    }
+
+    let mut to_lsp_writer = thread::spawn(move || {
+        let pending_request = pending.clone();
+
+        while let Ok(msg) = to_lsp_rx.recv() {}
+    });
+    let mut from_lsp_reader = thread::spawn(move || {});
+}
+
+pub struct RustLspSetup {
+    to_lsp_tx: Sender<LspEvent>,
+}
+
+fn handle_response(pending_request:PendingRequest){
+    
+}
+fn handle_request(){
+    
+}
+
+fn handle_initialized_response(
+    to_lsp_sender: Sender<LspEvent>,
+    response: Response,
+    ui_event: Sender<UIEvent>,
+) {
+    match response.response_result {
+        Ok(response_result) => {
+            if let Ok(p) =
+                serde_json::from_value::<gen_lsp_types::InitializeResult>(response_result)
+            {
+                ui_event
+                    .send(UIEvent::LspInitialized {
+                        sender: to_lsp_sender,
+                        server_capabilities: p.capabilities,
+                        server_info: p.server_info,
+                    })
+                    .unwrap();
+            }
+        }
+        Err(err) => {
+            ui_event.send(UIEvent::LspSetupFailed(err.message)).unwrap();
+        }
+    }
+}
+fn handle_notification(ui_event: Sender<UIEvent>, notification: Notification) {
+    if notification.method == "window/showMessage" {
+        if let Ok(p) =
+            serde_json::from_value::<gen_lsp_types::ShowMessageParams>(notification.params)
+        {
+            ui_event
+                .send(UIEvent::LspLogs {
+                    message: p.message,
+                    severity: p.kind,
+                })
+                .unwrap();
+        }
+    } else if notification.method == "window/logMessage" {
+        if let Ok(p) =
+            serde_json::from_value::<gen_lsp_types::LogMessageParams>(notification.params)
+        {
+            ui_event
+                .send(UIEvent::LspLogs {
+                    message: p.message,
+                    severity: p.kind,
+                })
+                .unwrap();
+        }
+    }
+}
