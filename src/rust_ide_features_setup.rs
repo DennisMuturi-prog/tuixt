@@ -1,6 +1,7 @@
 use std::{
     collections::HashMap,
     io::{BufReader, BufWriter},
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
         Arc, Mutex,
@@ -10,12 +11,13 @@ use std::{
 };
 
 use gen_lsp_types::{
-    ClientCapabilities, InitializeParams, Uri, WorkspaceFolder, WorkspaceFolders,
-    WorkspaceFoldersInitializeParams,
+    ClientCapabilities, InitializeParams, InitializedParams, Uri, WorkspaceFolder,
+    WorkspaceFolders, WorkspaceFoldersInitializeParams,
 };
 use lsp_server::{Message, Notification, Request, RequestId, Response};
 use ratatui::style::Style;
 use tree_sitter::{Parser, Query};
+use url::Url;
 
 use crate::{
     app::{UIEvent, build_rust_capture_styles},
@@ -37,7 +39,7 @@ pub fn rust_syntax_highlighting_setup() -> (Option<Parser>, Option<Query>, Optio
     )
 }
 
-pub fn rust_lsp_setup(root_uri: Uri, project_name: String, ui_event_tx: Sender<UIEvent>) {
+pub fn rust_lsp_setup(root_uri: Option<Uri>, project_name: String, ui_event_tx: Sender<UIEvent>) {
     let mut child = match Command::new("rust-analyzer")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -56,16 +58,18 @@ pub fn rust_lsp_setup(root_uri: Uri, project_name: String, ui_event_tx: Sender<U
     let child_stdout = child.stdout.take().unwrap();
     let (to_lsp_tx, to_lsp_rx) = mpsc::channel::<PendingLspRequest>();
     let mut to_lsp_stdin_writer = BufWriter::new(child_stdin);
+    let workspace_folders = match root_uri {
+        Some(root_uri) => Some(WorkspaceFolders::WorkspaceFolderList(vec![
+            WorkspaceFolder {
+                uri: root_uri,
+                name: project_name,
+            },
+        ])),
+        None => None,
+    };
     let initialize_params = InitializeParams {
         process_id: Some(std::process::id() as i32),
-        workspace_folders_initialize_params: WorkspaceFoldersInitializeParams {
-            workspace_folders: Some(WorkspaceFolders::WorkspaceFolderList(vec![
-                WorkspaceFolder {
-                    uri: root_uri.clone(),
-                    name: project_name,
-                },
-            ])),
-        },
+        workspace_folders_initialize_params: WorkspaceFoldersInitializeParams { workspace_folders },
         capabilities: ClientCapabilities::default(),
         ..Default::default()
     };
@@ -91,6 +95,17 @@ pub fn rust_lsp_setup(root_uri: Uri, project_name: String, ui_event_tx: Sender<U
             }
             Message::Response(response) => {
                 handle_initialized_response(to_lsp_tx.clone(), response, &ui_event_tx);
+                let notification = Notification {
+                    method: "initialized".to_string(),
+                    params: serde_json::to_value(InitializedParams::default()).unwrap(),
+                };
+                let message_notif = Message::Notification(notification);
+                if let Err(err) = message_notif.write(&mut to_lsp_stdin_writer) {
+                    ui_event_tx
+                        .send(UIEvent::LspSetupFailed(err.to_string()))
+                        .unwrap();
+                    return;
+                };
                 break;
             }
             Message::Notification(notification) => {
@@ -197,4 +212,43 @@ fn handle_notification(ui_event_tx: &Sender<UIEvent>, notification: Notification
                 .unwrap();
         }
     }
+}
+pub fn find_rust_project_root(start_path: &Path) -> Option<PathBuf> {
+    let mut current = if start_path.is_file() {
+        start_path.parent()?
+    } else {
+        start_path
+    };
+
+    let mut found_manifest_dir: Option<PathBuf> = None;
+
+    loop {
+        let manifest_path = current.join("Cargo.toml");
+        if manifest_path.is_file() {
+            if found_manifest_dir.is_none() {
+                found_manifest_dir = Some(current.to_path_buf());
+            }
+
+            // If this Cargo.toml declares a workspace, treat it as the workspace root.
+            if let Ok(contents) = std::fs::read_to_string(&manifest_path) {
+                if contents.contains("[workspace]") {
+                    return Some(current.to_path_buf());
+                }
+            }
+        }
+
+        match current.parent() {
+            Some(parent) if parent != current => current = parent,
+            _ => break,
+        }
+    }
+
+    found_manifest_dir
+}
+
+pub fn path_to_uri(path: &Path) -> Option<Uri> {
+    // Canonicalize so the path is absolute (e.g., resolves "." or relative paths)
+    let abs_path = std::fs::canonicalize(path).ok()?;
+    let url = Url::from_file_path(abs_path).ok()?;
+    Some(Uri::from(url.to_string()))
 }

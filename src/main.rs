@@ -1,4 +1,4 @@
-use std::{env, fs, io, sync::mpsc, thread};
+use std::{env, error::Error, fs, io, sync::mpsc, thread};
 
 use crossterm::{
     cursor::SetCursorStyle,
@@ -6,11 +6,13 @@ use crossterm::{
     execute,
     terminal::size,
 };
+use gen_lsp_types::Uri;
 use tuixt::{
-    app::{App, UIEvent}, rust_ide_features_setup::{rust_lsp_setup, rust_syntax_highlighting_setup},
+    app::{App, UIEvent}, rust_ide_features_setup::{find_rust_project_root, path_to_uri, rust_lsp_setup, rust_syntax_highlighting_setup},
 };
+use url::Url;
 
-fn main() -> io::Result<()> {
+fn main() -> Result<(),Box<dyn Error>>{
     let (file_path, file_contents) = {
         let mut args = env::args();
         match args.nth(1) {
@@ -34,7 +36,7 @@ fn main() -> io::Result<()> {
         Ok(dimensions) => dimensions,
         Err(err) => {
             println!("error occurred could not find window dimensions");
-            return Err(err);
+            return Err(Box::new(err));
         }
     };
     if initial_window_height < 11 || initial_window_width < 11 {
@@ -42,12 +44,21 @@ fn main() -> io::Result<()> {
         return Ok(());
     }
     execute!(std::io::stdout(), EnableBracketedPaste)?;
+    
 
     let (ui_event_tx, ui_event_rx) = mpsc::channel::<UIEvent>();
+    let lsp_ui_event_tx=ui_event_tx.clone();
     let (parser, highlights_query, highlights_styles) = if file_path.ends_with(".rs") {
         thread::spawn(move || {
-            let path = env::current_dir().unwrap();
-            rust_lsp_setup(root_uri, project_name, ui_event_tx);
+            let start = std::env::current_dir().expect("failed to get current directory");
+            let root_path = find_rust_project_root(&start);
+            let root_uri = match root_path{
+                Some(root_p) => {
+                    path_to_uri(&root_p)
+                },
+                None => None,
+            };
+            rust_lsp_setup(root_uri,String::new(), lsp_ui_event_tx);
         });
         rust_syntax_highlighting_setup()
     } else {
@@ -84,9 +95,9 @@ fn main() -> io::Result<()> {
         highlights_query,
         highlights_styles,
         ui_event_rx,
-        None,
     );
     ratatui::run(|terminal| app.run(terminal))?;
     execute!(std::io::stdout(), DisableBracketedPaste)?;
-    execute!(std::io::stdout(), SetCursorStyle::DefaultUserShape)
+    execute!(std::io::stdout(), SetCursorStyle::DefaultUserShape)?;
+    Ok(())
 }

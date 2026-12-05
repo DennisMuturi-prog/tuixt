@@ -1,5 +1,9 @@
 use std::{
-    cmp::{max, min}, fs, io, ops::Range, sync::mpsc::{Receiver, Sender},
+    cmp::{max, min},
+    error::Error,
+    fs, io,
+    ops::Range,
+    sync::mpsc::{Receiver, Sender},
 };
 
 use crossterm::{cursor::SetCursorStyle, event::KeyEvent, execute};
@@ -51,8 +55,15 @@ pub struct App {
     start_of_visual_highlight: usize,
     yank_buffer: String,
     pending_operator: Option<PendingOperator>,
-    ui_event_rx:Receiver<UIEvent>,
-    to_lsp_tx:Option<Sender<PendingLspRequest>>
+    ui_event_rx: Receiver<UIEvent>,
+    to_lsp_tx: Option<Sender<PendingLspRequest>>,
+    server_capabilities: Option<ServerCapabilities>,
+    server_info: Option<ServerInfo>,
+    server_logs: Vec<ServerLog>,
+}
+struct ServerLog {
+    message: String,
+    severity: MessageType,
 }
 
 #[derive(Default, Clone, Copy, PartialEq)]
@@ -79,8 +90,7 @@ impl App {
         file_path: String,
         highlights_query: Option<Query>,
         highlight_styles: Option<Vec<Style>>,
-        ui_event_rx:Receiver<UIEvent>, 
-        to_lsp_tx:Option<Sender<PendingLspRequest>>
+        ui_event_rx: Receiver<UIEvent>,
     ) -> Self {
         let piece_tree = PieceTree::new(initial_content);
         let mut buffer = String::with_capacity(window_height * window_width);
@@ -116,11 +126,14 @@ impl App {
             yank_buffer: String::new(),
             pending_operator: None,
             ui_event_rx,
-            to_lsp_tx
+            to_lsp_tx: None,
+            server_capabilities: None,
+            server_info: None,
+            server_logs: Vec::new(),
         }
     }
 
-    pub fn run(&mut self, terminal: &mut DefaultTerminal) -> io::Result<()> {
+    pub fn run(&mut self, terminal: &mut DefaultTerminal) -> Result<(), Box<dyn Error>> {
         if self.wrap {
             self.compute_line_starts_with_wrap();
         } else {
@@ -144,7 +157,7 @@ impl App {
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Length(3),
+                Constraint::Length(2),
                 Constraint::Min(1),
                 Constraint::Length(3),
             ])
@@ -185,7 +198,11 @@ impl App {
         }
         let footer_chunks = Layout::default()
             .direction(Direction::Horizontal)
-            .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+            .constraints([
+                Constraint::Percentage(30),
+                Constraint::Percentage(40),
+                Constraint::Percentage(30),
+            ])
             .split(chunks[2]);
 
         let mut no_of_hard_lines_passed = 0;
@@ -231,7 +248,29 @@ impl App {
                 Style::default().fg(Color::Green),
             ),
         ];
-
+        let mut logs_footer = Vec::with_capacity(2);
+        let logs_msg = if let Some(log) = self.server_logs.last() {
+            match log.severity {
+                MessageType::Error => Span::styled(&log.message, Style::default().fg(Color::Red)),
+                MessageType::Warning => {
+                    Span::styled(&log.message, Style::default().fg(Color::Yellow))
+                }
+                MessageType::Info => Span::styled(&log.message, Style::default().fg(Color::Green)),
+                MessageType::Log => Span::styled(&log.message, Style::default().fg(Color::Green)),
+                MessageType::Debug => Span::styled(&log.message, Style::default().fg(Color::Blue)),
+                MessageType::Custom(_) => {
+                    Span::styled(&log.message, Style::default().fg(Color::Green))
+                }
+            }
+        } else {
+            Span::raw("")
+        };
+        logs_footer.push(logs_msg);
+        if let Some(ref server_info)= self.server_info{
+            logs_footer.push(Span::from(&server_info.name)); 
+        }
+        let logs_footer= Paragraph::new(Line::from(logs_footer))
+                    .block(Block::default().borders(Borders::ALL));
         let mode_footer = Paragraph::new(Line::from(current_navigation_text))
             .block(Block::default().borders(Borders::ALL));
         let current_keys_hint = {
@@ -256,7 +295,8 @@ impl App {
             .block(Block::default().borders(Borders::ALL));
 
         frame.render_widget(mode_footer, footer_chunks[0]);
-        frame.render_widget(key_notes_footer, footer_chunks[1]);
+        frame.render_widget(logs_footer, footer_chunks[1]);
+        frame.render_widget(key_notes_footer, footer_chunks[2]);
 
         if let Mode::Exiting = self.mode {
             // frame.render_widget(Clear, frame.area()); //this clears the entire screen and anything already drawn bila hel
@@ -286,15 +326,49 @@ impl App {
         self.piece_tree.get_text(&mut content);
         fs::write(&self.file_path, content)
     }
-
-    fn handle_events(&mut self) -> io::Result<()> {
-        match event::read()? {
-            Event::Key(key) => self.handle_key_event(key)?,
-            Event::Paste(pasted_string) => {
+    fn handle_events(&mut self) -> Result<(), Box<dyn Error>> {
+        match self.ui_event_rx.recv()? {
+            UIEvent::KeyPressEvent(key_event) => self.handle_key_event(key_event)?,
+            UIEvent::PasteEvent(pasted_string) => {
                 if let Mode::Insert = self.mode {
                     self.insert(self.index, &pasted_string);
                 }
             }
+            UIEvent::ResizeEvent { width, height } => {
+                self.handle_resize(width, height);
+            }
+            UIEvent::LspInitialized {
+                sender,
+                server_capabilities,
+                server_info,
+            } => {
+                self.to_lsp_tx = Some(sender);
+                self.server_capabilities = Some(server_capabilities);
+                self.server_info = server_info; 
+            }
+            UIEvent::LspSetupFailed(setup_failure_msg) => {
+                self.server_logs.push(ServerLog {
+                    message: setup_failure_msg,
+                    severity: MessageType::Error,
+                });
+            }
+            UIEvent::LspLogs { message, severity } => {
+                self.server_logs.push(ServerLog { message, severity });
+            }
+            UIEvent::LspShowMessageRequest {
+                id,
+                message,
+                severity,
+                actions,
+            } => {}
+        }
+        Ok(())
+    }
+
+    fn handle_events_2(&mut self) -> io::Result<()> {
+        match event::read()? {
+            Event::Key(key) => self.handle_key_event(key)?,
+            Event::Paste(pasted_string) => {}
             Event::Resize(width, height) => {
                 self.handle_resize(width, height);
             }
@@ -2257,7 +2331,7 @@ pub enum UIEvent {
         severity: MessageType,
     },
     LspShowMessageRequest {
-        id:RequestId,
+        id: RequestId,
         message: String,
         severity: MessageType,
         actions: Option<Vec<MessageActionItem>>,
