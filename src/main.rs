@@ -8,7 +8,10 @@ use crossterm::{
 };
 use gen_lsp_types::Uri;
 use tuixt::{
-    app::{App, UIEvent}, rust_ide_features_setup::{find_rust_project_root, path_to_uri, rust_lsp_setup, rust_syntax_highlighting_setup},
+    app::{App, UIEvent},
+    rust_ide_features_setup::{
+        find_rust_project_root, path_to_uri, rust_syntax_highlighting_setup, start_rust_lsp,
+    },
 };
 use url::Url;
 
@@ -48,21 +51,16 @@ fn main() -> Result<(),Box<dyn Error>>{
 
     let (ui_event_tx, ui_event_rx) = mpsc::channel::<UIEvent>();
     let lsp_ui_event_tx=ui_event_tx.clone();
-    let (parser, highlights_query, highlights_styles) = if file_path.ends_with(".rs") {
-        thread::spawn(move || {
-            let start = std::env::current_dir().expect("failed to get current directory");
-            let root_path = find_rust_project_root(&start);
-            let root_uri = match root_path{
-                Some(root_p) => {
-                    path_to_uri(&root_p)
-                },
-                None => None,
-            };
-            rust_lsp_setup(root_uri,String::new(), lsp_ui_event_tx);
-        });
-        rust_syntax_highlighting_setup()
+    let (parser, highlights_query, highlights_styles, mut lsp_handle) = if file_path.ends_with(".rs")
+    {
+        let start = std::env::current_dir().expect("failed to get current directory");
+        let root_path = find_rust_project_root(&start);
+        let root_uri = root_path.as_deref().and_then(path_to_uri);
+        let lsp_handle = start_rust_lsp(root_uri, String::new(), lsp_ui_event_tx);
+        let (parser, highlights_query, highlights_styles) = rust_syntax_highlighting_setup();
+        (parser, highlights_query, highlights_styles, Some(lsp_handle))
     } else {
-        (None, None, None)
+        (None, None, None, None)
     };
     let term_ui_event_tx=ui_event_tx.clone();
     thread::spawn(move || {
@@ -99,5 +97,8 @@ fn main() -> Result<(),Box<dyn Error>>{
     ratatui::run(|terminal| app.run(terminal))?;
     execute!(std::io::stdout(), DisableBracketedPaste)?;
     execute!(std::io::stdout(), SetCursorStyle::DefaultUserShape)?;
+    if let Some(ref mut handle) = lsp_handle {
+        handle.shutdown();
+    }
     Ok(())
 }

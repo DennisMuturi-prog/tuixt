@@ -3,20 +3,30 @@ use std::{
     error::Error,
     fs, io,
     ops::Range,
+    path::Path,
     sync::mpsc::{Receiver, Sender},
 };
 
 use crossterm::{cursor::SetCursorStyle, event::KeyEvent, execute};
-use gen_lsp_types::{MessageActionItem, MessageType, ServerCapabilities, ServerInfo};
-use lsp_server::RequestId;
+use gen_lsp_types::{
+    CompletionContext, CompletionItem, CompletionItemTextEdit, CompletionParams,
+    CompletionTriggerKind, Diagnostic, DiagnosticSeverity, DidChangeTextDocumentParams,
+    DidCloseTextDocumentParams, DidOpenTextDocumentParams, DidSaveTextDocumentParams,
+    MessageActionItem, MessageType, PartialResultParams, Position as LspPosition, ProgressToken,
+    Range as LspRange, ServerCapabilities, ServerInfo, TextDocumentContentChangeEvent,
+    TextDocumentContentChangePartial, TextDocumentContentChangeWholeDocument,
+    TextDocumentIdentifier, TextDocumentItem, TextDocumentPositionParams, TextDocumentSync,
+    TextDocumentSyncKind, Uri, VersionedTextDocumentIdentifier, WorkDoneProgressParams,
+};
+use lsp_server::{Notification, RequestId, Response};
 use ratatui::{
     DefaultTerminal, Frame,
     crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
     layout::{Alignment, Constraint, Direction, Layout, Position},
     prelude::Rect,
     style::{Color, Modifier, Style},
-    text::{Line, Span, Text, ToLine},
-    widgets::{Block, Borders, Paragraph, Wrap},
+    text::{Line, Span, Text},
+    widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap},
 };
 use textwrap::{Options, wrap};
 use tree_sitter::{
@@ -24,8 +34,13 @@ use tree_sitter::{
 };
 use unicode_truncate::UnicodeTruncateStr;
 use unicode_width::UnicodeWidthStr;
+use url::Url;
 
-use crate::{lsp_feat::PendingLspRequest, piece_tree::PieceTree};
+use crate::{
+    lsp_feat::{LspRequestKind, ToLspMessage},
+    piece_tree::PieceTree,
+    rust_ide_features_setup::path_to_uri,
+};
 
 pub struct App {
     exit: bool,
@@ -56,14 +71,41 @@ pub struct App {
     yank_buffer: String,
     pending_operator: Option<PendingOperator>,
     ui_event_rx: Receiver<UIEvent>,
-    to_lsp_tx: Option<Sender<PendingLspRequest>>,
+    to_lsp_tx: Option<Sender<ToLspMessage>>,
     server_capabilities: Option<ServerCapabilities>,
     server_info: Option<ServerInfo>,
     server_logs: Vec<ServerLog>,
+    lsp_progress: Vec<LspProgressItem>,
+    document_uri: Option<Uri>,
+    document_version: i32,
+    document_opened: bool,
+    completion: CompletionUiState,
+    diagnostics: Vec<Diagnostic>,
 }
 struct ServerLog {
     message: String,
     severity: MessageType,
+}
+struct LspProgressItem {
+    token: ProgressToken,
+    title: String,
+    message: Option<String>,
+    percentage: Option<u32>,
+}
+enum CompletionUiState {
+    Closed,
+    Pending {
+        triggered_by_char: bool,
+    },
+    Open(CompletionState),
+}
+struct CompletionState {
+    all_items: Vec<CompletionItem>,
+    filtered_indices: Vec<usize>,
+    is_incomplete: bool,
+    selected: usize,
+    scroll_offset: usize,
+    triggered_by_char: bool,
 }
 
 #[derive(Default, Clone, Copy, PartialEq)]
@@ -97,6 +139,7 @@ impl App {
         piece_tree.get_lines_text(0, window_height, &mut buffer);
         let lines = Vec::with_capacity(window_height);
         let syntax_tree = parser.as_mut().and_then(|p| p.parse(initial_content, None));
+        let document_uri = file_path_to_uri(&file_path);
         Self {
             piece_tree,
             buffer,
@@ -130,6 +173,12 @@ impl App {
             server_capabilities: None,
             server_info: None,
             server_logs: Vec::new(),
+            lsp_progress: Vec::new(),
+            document_uri,
+            document_version: 0,
+            document_opened: false,
+            completion: CompletionUiState::Closed,
+            diagnostics: Vec::new(),
         }
     }
 
@@ -248,29 +297,9 @@ impl App {
                 Style::default().fg(Color::Green),
             ),
         ];
-        let mut logs_footer = Vec::with_capacity(2);
-        let logs_msg = if let Some(log) = self.server_logs.last() {
-            match log.severity {
-                MessageType::Error => Span::styled(&log.message, Style::default().fg(Color::Red)),
-                MessageType::Warning => {
-                    Span::styled(&log.message, Style::default().fg(Color::Yellow))
-                }
-                MessageType::Info => Span::styled(&log.message, Style::default().fg(Color::Green)),
-                MessageType::Log => Span::styled(&log.message, Style::default().fg(Color::Green)),
-                MessageType::Debug => Span::styled(&log.message, Style::default().fg(Color::Blue)),
-                MessageType::Custom(_) => {
-                    Span::styled(&log.message, Style::default().fg(Color::Green))
-                }
-            }
-        } else {
-            Span::raw("")
-        };
-        logs_footer.push(logs_msg);
-        if let Some(ref server_info)= self.server_info{
-            logs_footer.push(Span::from(&server_info.name)); 
-        }
-        let logs_footer= Paragraph::new(Line::from(logs_footer))
-                    .block(Block::default().borders(Borders::ALL));
+        let logs_footer = self.build_logs_footer();
+        let logs_footer = Paragraph::new(logs_footer)
+            .block(Block::default().borders(Borders::ALL));
         let mode_footer = Paragraph::new(Line::from(current_navigation_text))
             .block(Block::default().borders(Borders::ALL));
         let current_keys_hint = {
@@ -280,7 +309,7 @@ impl App {
                     Style::default().fg(Color::Red),
                 ),
                 Mode::Insert => Span::styled(
-                    "(ESC) to go to normal mode",
+                    "(ESC) normal / (Ctrl+Space) complete",
                     Style::default().fg(Color::Red),
                 ),
                 Mode::Exiting => Span::styled("(q) to quit", Style::default().fg(Color::Red)),
@@ -316,15 +345,23 @@ impl App {
                 .wrap(Wrap { trim: false });
             frame.render_widget(exit_paragraph, exit_pop_up_area);
         }
+
+        if matches!(self.mode, Mode::Insert)
+            && let CompletionUiState::Open(ref completion) = self.completion
+        {
+            self.draw_completion_popup(frame, area, text_section[1], completion);
+        }
     }
 
-    pub fn save_file(&self) -> io::Result<()> {
+    pub fn save_file(&mut self) -> io::Result<()> {
         if self.file_path.is_empty() {
             return Ok(());
         }
         let mut content = String::with_capacity(self.piece_tree.get_tree_len());
         self.piece_tree.get_text(&mut content);
-        fs::write(&self.file_path, content)
+        fs::write(&self.file_path, &content)?;
+        self.lsp_did_save(content);
+        Ok(())
     }
     fn handle_events(&mut self) -> Result<(), Box<dyn Error>> {
         match self.ui_event_rx.recv()? {
@@ -344,7 +381,8 @@ impl App {
             } => {
                 self.to_lsp_tx = Some(sender);
                 self.server_capabilities = Some(server_capabilities);
-                self.server_info = server_info; 
+                self.server_info = server_info;
+                self.lsp_did_open();
             }
             UIEvent::LspSetupFailed(setup_failure_msg) => {
                 self.server_logs.push(ServerLog {
@@ -359,10 +397,877 @@ impl App {
                 id,
                 message,
                 severity,
-                actions,
-            } => {}
+                actions: _,
+            } => {
+                self.server_logs.push(ServerLog { message, severity });
+                if let Some(ref tx) = self.to_lsp_tx {
+                    let _ = tx.send(ToLspMessage::Response(Response::new_ok(
+                        id,
+                        serde_json::Value::Null,
+                    )));
+                }
+            }
+            UIEvent::LspProgress { token, kind } => {
+                self.handle_lsp_progress(token, kind);
+            }
+            UIEvent::LspDiagnostics {
+                uri,
+                version,
+                diagnostics,
+            } => {
+                self.handle_lsp_diagnostics(uri, version, diagnostics);
+            }
+            UIEvent::LspCompletions {
+                items,
+                is_incomplete,
+            } => {
+                if !matches!(self.mode, Mode::Insert)
+                    || matches!(self.completion, CompletionUiState::Closed)
+                {
+                    return Ok(());
+                }
+                let triggered_by_char = match &self.completion {
+                    CompletionUiState::Pending { triggered_by_char } => *triggered_by_char,
+                    CompletionUiState::Open(state) => state.triggered_by_char,
+                    CompletionUiState::Closed => false,
+                };
+                let prefix = self.identifier_prefix_at_cursor();
+                let filtered_indices = Self::filter_completion_items(&items, &prefix);
+                if filtered_indices.is_empty() {
+                    self.completion = CompletionUiState::Closed;
+                } else {
+                    self.completion = CompletionUiState::Open(CompletionState {
+                        all_items: items,
+                        filtered_indices,
+                        is_incomplete,
+                        selected: 0,
+                        scroll_offset: 0,
+                        triggered_by_char,
+                    });
+                }
+            }
         }
         Ok(())
+    }
+
+    fn byte_offset_to_lsp_position(&self, byte_offset: usize) -> LspPosition {
+        let clamped = byte_offset.min(self.piece_tree.get_tree_len());
+        let mut low = 0usize;
+        let mut high = self.piece_tree.get_line_feed_count();
+        while low < high {
+            let mid = low + (high - low + 1) / 2;
+            if self.piece_tree.get_start_offset_of_a_line(mid) <= clamped {
+                low = mid;
+            } else {
+                high = mid - 1;
+            }
+        }
+        let line = low;
+        let line_start = self.piece_tree.get_start_offset_of_a_line(line);
+        let mut prefix = String::new();
+        self.piece_tree
+            .get_sub_text(&mut prefix, line_start, clamped.saturating_sub(line_start));
+        LspPosition::new(line as u32, prefix.encode_utf16().count() as u32)
+    }
+
+    fn lsp_position_to_byte_offset(&self, pos: LspPosition) -> usize {
+        let line = pos.line as usize;
+        let total_lines = self.piece_tree.get_line_feed_count() + 1;
+        if line >= total_lines {
+            return self.piece_tree.get_tree_len();
+        }
+        let line_start = self.piece_tree.get_start_offset_of_a_line(line);
+        let mut line_text = String::new();
+        self.piece_tree.get_line_text(line, &mut line_text);
+        let trimmed = line_text.trim_end_matches(&['\r', '\n'][..]);
+        let mut utf16_col = 0u32;
+        for (byte_idx, ch) in trimmed.char_indices() {
+            if utf16_col >= pos.character {
+                return line_start + byte_idx;
+            }
+            utf16_col += ch.len_utf16() as u32;
+        }
+        line_start + trimmed.len()
+    }
+
+    fn uses_full_document_sync(&self) -> bool {
+        match self
+            .server_capabilities
+            .as_ref()
+            .and_then(|caps| caps.text_document_sync.as_ref())
+        {
+            Some(TextDocumentSync::Kind(kind)) => *kind == TextDocumentSyncKind::Full,
+            Some(TextDocumentSync::Options(opts)) => {
+                opts.change == Some(TextDocumentSyncKind::Full)
+            }
+            None => false,
+        }
+    }
+
+    fn send_lsp_notification(&self, method: &str, params: serde_json::Value) {
+        if let Some(ref tx) = self.to_lsp_tx {
+            let _ = tx.send(ToLspMessage::Notification(Notification {
+                method: method.to_string(),
+                params,
+            }));
+        }
+    }
+
+    fn lsp_did_open(&mut self) {
+        if self.document_opened || !self.file_path.ends_with(".rs") {
+            return;
+        }
+        let Some(ref uri) = self.document_uri else {
+            return;
+        };
+        if self.to_lsp_tx.is_none() {
+            return;
+        }
+        let mut text = String::with_capacity(self.piece_tree.get_tree_len());
+        self.piece_tree.get_text(&mut text);
+        let params = DidOpenTextDocumentParams {
+            text_document: TextDocumentItem {
+                uri: uri.clone(),
+                language_id: "rust".into(),
+                version: self.document_version,
+                text,
+            },
+        };
+        self.send_lsp_notification(
+            "textDocument/didOpen",
+            serde_json::to_value(params).unwrap(),
+        );
+        self.document_opened = true;
+    }
+
+    fn lsp_did_change_incremental(&mut self, start: LspPosition, end: LspPosition, text: String) {
+        if !self.document_opened {
+            return;
+        }
+        if self.uses_full_document_sync() {
+            self.lsp_did_change_full();
+            return;
+        }
+        let Some(ref uri) = self.document_uri else {
+            return;
+        };
+        self.document_version += 1;
+        let change = TextDocumentContentChangeEvent::TextDocumentContentChangePartial(
+            TextDocumentContentChangePartial::new(LspRange::new(start, end), None, text),
+        );
+        let params = DidChangeTextDocumentParams {
+            text_document: VersionedTextDocumentIdentifier {
+                text_document_identifier: TextDocumentIdentifier { uri: uri.clone() },
+                version: self.document_version,
+            },
+            content_changes: vec![change],
+        };
+        self.send_lsp_notification(
+            "textDocument/didChange",
+            serde_json::to_value(params).unwrap(),
+        );
+    }
+
+    fn lsp_did_change_full(&mut self) {
+        if !self.document_opened {
+            return;
+        }
+        let Some(ref uri) = self.document_uri else {
+            return;
+        };
+        self.document_version += 1;
+        let mut text = String::with_capacity(self.piece_tree.get_tree_len());
+        self.piece_tree.get_text(&mut text);
+        let change = TextDocumentContentChangeEvent::TextDocumentContentChangeWholeDocument(
+            TextDocumentContentChangeWholeDocument { text },
+        );
+        let params = DidChangeTextDocumentParams {
+            text_document: VersionedTextDocumentIdentifier {
+                text_document_identifier: TextDocumentIdentifier { uri: uri.clone() },
+                version: self.document_version,
+            },
+            content_changes: vec![change],
+        };
+        self.send_lsp_notification(
+            "textDocument/didChange",
+            serde_json::to_value(params).unwrap(),
+        );
+    }
+
+    fn lsp_did_save(&self, text: String) {
+        if !self.document_opened {
+            return;
+        }
+        let Some(ref uri) = self.document_uri else {
+            return;
+        };
+        let params = DidSaveTextDocumentParams {
+            text_document: TextDocumentIdentifier { uri: uri.clone() },
+            text: Some(text),
+        };
+        self.send_lsp_notification(
+            "textDocument/didSave",
+            serde_json::to_value(params).unwrap(),
+        );
+    }
+
+    fn lsp_did_close(&mut self) {
+        if !self.document_opened {
+            return;
+        }
+        let Some(ref uri) = self.document_uri else {
+            return;
+        };
+        let params = DidCloseTextDocumentParams {
+            text_document: TextDocumentIdentifier { uri: uri.clone() },
+        };
+        self.send_lsp_notification(
+            "textDocument/didClose",
+            serde_json::to_value(params).unwrap(),
+        );
+        self.document_opened = false;
+    }
+
+    fn request_completions(
+        &mut self,
+        trigger_kind: CompletionTriggerKind,
+        trigger_character: Option<String>,
+    ) {
+        if !self.document_opened {
+            return;
+        }
+        let Some(ref tx) = self.to_lsp_tx else {
+            return;
+        };
+        let Some(ref uri) = self.document_uri else {
+            return;
+        };
+        let triggered_by_char = trigger_character.is_some();
+        if !matches!(self.completion, CompletionUiState::Open(_)) {
+            self.completion = CompletionUiState::Pending { triggered_by_char };
+        }
+        let position = self.byte_offset_to_lsp_position(self.index);
+        let context = Some(CompletionContext {
+            trigger_kind,
+            trigger_character,
+        });
+        let params = CompletionParams {
+            context,
+            work_done_progress_params: WorkDoneProgressParams::default(),
+            partial_result_params: PartialResultParams::default(),
+            text_document_position_params: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri: uri.clone() },
+                position,
+            },
+        };
+        let _ = tx.send(ToLspMessage::Request {
+            method: "textDocument/completion".to_string(),
+            params: serde_json::to_value(params).unwrap(),
+            kind: LspRequestKind::Completion,
+        });
+    }
+
+    fn is_completion_trigger_char(&self, ch: char) -> bool {
+        let mut buf = [0u8; 4];
+        let s = ch.encode_utf8(&mut buf);
+        if let Some(ref caps) = self.server_capabilities
+            && let Some(ref provider) = caps.completion_provider
+            && let Some(ref triggers) = provider.trigger_characters
+        {
+            return triggers.iter().any(|t| t == s);
+        }
+        ch == '.' || ch == ':'
+    }
+
+    fn update_completion_after_char(&mut self, value: char, encoded: &str) {
+        if self.is_completion_trigger_char(value) {
+            self.completion = CompletionUiState::Closed;
+            self.request_completions(
+                CompletionTriggerKind::TriggerCharacter,
+                Some(encoded.to_string()),
+            );
+            return;
+        }
+        if !(value.is_alphanumeric() || value == '_') {
+            self.completion = CompletionUiState::Closed;
+            return;
+        }
+        let prefix = self.identifier_prefix_at_cursor();
+        match &mut self.completion {
+            CompletionUiState::Closed => {
+                if !self.is_cursor_in_comment_or_string() {
+                    self.request_completions(CompletionTriggerKind::Invoked, None);
+                }
+            }
+            CompletionUiState::Pending { .. } => {}
+            CompletionUiState::Open(state) => {
+                if state.is_incomplete {
+                    self.request_completions(
+                        CompletionTriggerKind::TriggerForIncompleteCompletions,
+                        None,
+                    );
+                } else {
+                    state.filtered_indices = Self::filter_completion_items(&state.all_items, &prefix);
+                    state.selected = 0;
+                    state.scroll_offset = 0;
+                    if state.filtered_indices.is_empty() {
+                        self.completion = CompletionUiState::Closed;
+                    }
+                }
+            }
+        }
+    }
+
+    fn update_completion_after_backspace(&mut self) {
+        let prefix = self.identifier_prefix_at_cursor();
+        match &mut self.completion {
+            CompletionUiState::Closed => {}
+            CompletionUiState::Pending { triggered_by_char } => {
+                if prefix.is_empty() && !*triggered_by_char {
+                    self.completion = CompletionUiState::Closed;
+                }
+            }
+            CompletionUiState::Open(state) => {
+                if prefix.is_empty() && !state.triggered_by_char {
+                    self.completion = CompletionUiState::Closed;
+                } else if state.is_incomplete {
+                    self.request_completions(
+                        CompletionTriggerKind::TriggerForIncompleteCompletions,
+                        None,
+                    );
+                } else {
+                    state.filtered_indices = Self::filter_completion_items(&state.all_items, &prefix);
+                    state.selected = 0;
+                    state.scroll_offset = 0;
+                    if state.filtered_indices.is_empty() {
+                        self.completion = CompletionUiState::Closed;
+                    }
+                }
+            }
+        }
+    }
+
+    fn is_cursor_in_comment_or_string(&self) -> bool {
+        let Some(ref tree) = self.syntax_tree else {
+            return false;
+        };
+        let probe = self.index.saturating_sub(1);
+        let Some(mut node) = tree.root_node().descendant_for_byte_range(probe, probe) else {
+            return false;
+        };
+        loop {
+            if matches!(
+                node.kind(),
+                "line_comment"
+                    | "block_comment"
+                    | "string_literal"
+                    | "raw_string_literal"
+                    | "char_literal"
+                    | "byte_string_literal"
+                    | "raw_byte_string_literal"
+            ) {
+                return true;
+            }
+            match node.parent() {
+                Some(parent) => node = parent,
+                None => return false,
+            }
+        }
+    }
+
+    fn filter_completion_items(items: &[CompletionItem], prefix: &str) -> Vec<usize> {
+        if prefix.is_empty() {
+            return (0..items.len()).collect();
+        }
+        let needle: Vec<char> = prefix.chars().flat_map(|c| c.to_lowercase()).collect();
+        let mut prefix_matches = Vec::new();
+        let mut fuzzy_matches = Vec::new();
+
+        for (idx, item) in items.iter().enumerate() {
+            let text = item.filter_text.as_deref().unwrap_or(&item.label);
+            let hay: Vec<char> = text.chars().flat_map(|c| c.to_lowercase()).collect();
+            if hay.starts_with(&needle) {
+                prefix_matches.push(idx);
+            } else if Self::is_subsequence(&needle, &hay) {
+                fuzzy_matches.push(idx);
+            }
+        }
+
+        prefix_matches.extend(fuzzy_matches);
+        prefix_matches
+    }
+
+    fn is_subsequence(needle: &[char], hay: &[char]) -> bool {
+        let mut n_idx = 0;
+        for &ch in hay {
+            if n_idx < needle.len() && ch == needle[n_idx] {
+                n_idx += 1;
+            }
+        }
+        n_idx == needle.len()
+    }
+
+    fn accept_selected_completion(&mut self) {
+        let old = std::mem::replace(&mut self.completion, CompletionUiState::Closed);
+        let CompletionUiState::Open(state) = old else {
+            return;
+        };
+        let Some(&item_idx) = state.filtered_indices.get(state.selected) else {
+            return;
+        };
+        let Some(item) = state.all_items.get(item_idx) else {
+            return;
+        };
+        match &item.text_edit {
+            Some(CompletionItemTextEdit::TextEdit(edit)) => {
+                let start = self.lsp_position_to_byte_offset(edit.range.start);
+                let end = self.lsp_position_to_byte_offset(edit.range.end);
+                if end > start {
+                    self.delete(start, end - start);
+                }
+                if !edit.new_text.is_empty() {
+                    self.insert(start, &edit.new_text);
+                }
+            }
+            Some(CompletionItemTextEdit::InsertReplaceEdit(edit)) => {
+                let start = self.lsp_position_to_byte_offset(edit.replace.start);
+                let end = self.lsp_position_to_byte_offset(edit.replace.end);
+                if end > start {
+                    self.delete(start, end - start);
+                }
+                if !edit.new_text.is_empty() {
+                    self.insert(start, &edit.new_text);
+                }
+            }
+            None => {
+                let insert_str = item
+                    .insert_text
+                    .as_deref()
+                    .unwrap_or(&item.label)
+                    .to_string();
+                let prefix_len = self.identifier_prefix_at_cursor().len();
+                let start = self.index.saturating_sub(prefix_len);
+                if prefix_len > 0 {
+                    self.delete(start, prefix_len);
+                }
+                if !insert_str.is_empty() {
+                    self.insert(start, &insert_str);
+                }
+            }
+        }
+    }
+
+    fn identifier_prefix_at_cursor(&self) -> String {
+        if self.index == 0 {
+            return String::new();
+        }
+        let line_start = self
+            .piece_tree
+            .get_start_offset_of_a_line(self.byte_offset_to_lsp_position(self.index).line as usize);
+        let mut before = String::new();
+        self.piece_tree
+            .get_sub_text(&mut before, line_start, self.index.saturating_sub(line_start));
+        let mut start_in_before = before.len();
+        for (idx, ch) in before.char_indices().rev() {
+            if ch.is_alphanumeric() || ch == '_' {
+                start_in_before = idx;
+            } else {
+                break;
+            }
+        }
+        before[start_in_before..].to_string()
+    }
+
+    fn draw_completion_popup(
+        &self,
+        frame: &mut Frame,
+        area: Rect,
+        text_area: Rect,
+        completion: &CompletionState,
+    ) {
+        if completion.filtered_indices.is_empty() {
+            return;
+        }
+        const MAX_VISIBLE: usize = 8;
+        let visible_count = completion.filtered_indices.len().min(MAX_VISIBLE);
+        let popup_height = (visible_count as u16) + 2;
+        let max_label_width = completion
+            .filtered_indices
+            .iter()
+            .skip(completion.scroll_offset)
+            .take(visible_count)
+            .filter_map(|&idx| completion.all_items.get(idx))
+            .map(|item| {
+                let detail_len = item
+                    .detail
+                    .as_ref()
+                    .map(|d| d.width() + 2)
+                    .unwrap_or(0);
+                item.label.width() + detail_len
+            })
+            .max()
+            .unwrap_or(10)
+            .clamp(16, 56) as u16;
+        let popup_width = (max_label_width + 4).min(area.width);
+
+        let cursor_x = text_area.x + self.column_number as u16;
+        let cursor_y = text_area.y + self.row_number as u16;
+
+        let x = cursor_x.min(area.x + area.width.saturating_sub(popup_width));
+        let y = if cursor_y + 1 + popup_height <= area.y + area.height {
+            cursor_y + 1
+        } else {
+            cursor_y.saturating_sub(popup_height)
+        };
+
+        let popup_rect = Rect::new(x, y, popup_width, popup_height.min(area.height));
+        let items: Vec<ListItem> = completion
+            .filtered_indices
+            .iter()
+            .enumerate()
+            .skip(completion.scroll_offset)
+            .take(visible_count)
+            .filter_map(|(vis_idx, &item_idx)| {
+                let item = completion.all_items.get(item_idx)?;
+                let mut spans = vec![Span::raw(&item.label)];
+                if let Some(ref detail) = item.detail {
+                    spans.push(Span::styled(
+                        format!("  {}", detail),
+                        Style::default().fg(Color::DarkGray),
+                    ));
+                }
+                let style = if vis_idx == completion.selected {
+                    Style::default()
+                        .bg(Color::Blue)
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default()
+                };
+                Some(ListItem::new(Line::from(spans)).style(style))
+            })
+            .collect();
+
+        let list = List::new(items).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title("Completions")
+                .style(Style::default().bg(Color::Black)),
+        );
+        frame.render_widget(Clear, popup_rect);
+        frame.render_widget(list, popup_rect);
+    }
+
+    fn handle_lsp_progress(&mut self, token: ProgressToken, kind: LspProgressKind) {
+        match kind {
+            LspProgressKind::Begin {
+                title,
+                message,
+                percentage,
+            } => {
+                if let Some(existing) = self.lsp_progress.iter_mut().find(|p| p.token == token) {
+                    existing.title = title;
+                    existing.message = message;
+                    existing.percentage = percentage;
+                } else {
+                    self.lsp_progress.push(LspProgressItem {
+                        token,
+                        title,
+                        message,
+                        percentage,
+                    });
+                }
+            }
+            LspProgressKind::Report {
+                message,
+                percentage,
+            } => {
+                if let Some(existing) = self.lsp_progress.iter_mut().find(|p| p.token == token) {
+                    if message.is_some() {
+                        existing.message = message;
+                    }
+                    if percentage.is_some() {
+                        existing.percentage = percentage;
+                    }
+                }
+            }
+            LspProgressKind::End { message: _ } => {
+                self.lsp_progress.retain(|p| p.token != token);
+            }
+        }
+    }
+
+    fn handle_lsp_diagnostics(
+        &mut self,
+        uri: Uri,
+        version: Option<i32>,
+        mut diagnostics: Vec<Diagnostic>,
+    ) {
+        if self.document_uri.as_ref() != Some(&uri) {
+            return;
+        }
+        if version.is_some_and(|v| v < self.document_version) {
+            return;
+        }
+        diagnostics.sort_by(|a, b| {
+            a.range
+                .start
+                .line
+                .cmp(&b.range.start.line)
+                .then_with(|| a.range.start.character.cmp(&b.range.start.character))
+                .then_with(|| {
+                    Self::diagnostic_severity_rank(a.severity)
+                        .cmp(&Self::diagnostic_severity_rank(b.severity))
+                })
+        });
+        self.diagnostics = diagnostics;
+    }
+
+    fn diagnostic_severity_rank(severity: Option<DiagnosticSeverity>) -> u8 {
+        match severity {
+            Some(DiagnosticSeverity::Error) => 0,
+            Some(DiagnosticSeverity::Warning) => 1,
+            Some(DiagnosticSeverity::Information) => 2,
+            Some(DiagnosticSeverity::Hint) => 3,
+            Some(DiagnosticSeverity::Custom(_)) | None => 4,
+        }
+    }
+
+    fn diagnostic_color(severity: DiagnosticSeverity) -> Color {
+        match severity {
+            DiagnosticSeverity::Error => Color::Red,
+            DiagnosticSeverity::Warning => Color::Yellow,
+            DiagnosticSeverity::Information => Color::Cyan,
+            DiagnosticSeverity::Hint | DiagnosticSeverity::Custom(_) => Color::DarkGray,
+        }
+    }
+
+    fn diagnostic_message_text(diag: &Diagnostic) -> &str {
+        match &diag.message {
+            gen_lsp_types::Message::String(s) => s.as_str(),
+            gen_lsp_types::Message::MarkupContent(mc) => mc.value.as_str(),
+        }
+    }
+
+    fn line_diagnostic_severity(&self, line_no: usize) -> Option<DiagnosticSeverity> {
+        let line_u32 = line_no as u32;
+        self.diagnostics
+            .iter()
+            .filter(|d| d.range.start.line <= line_u32 && d.range.end.line >= line_u32)
+            .map(|d| d.severity.unwrap_or(DiagnosticSeverity::Error))
+            .min_by_key(|sev| Self::diagnostic_severity_rank(Some(*sev)))
+    }
+
+    fn diagnostic_at_cursor_or_line(&self) -> Option<&Diagnostic> {
+        let cursor_pos = self.byte_offset_to_lsp_position(self.index);
+        self.diagnostics
+            .iter()
+            .filter(|d| {
+                d.range.start.line <= cursor_pos.line && d.range.end.line >= cursor_pos.line
+            })
+            .min_by_key(|d| {
+                let contains_cursor = (d.range.start.line < cursor_pos.line
+                    || d.range.start.character <= cursor_pos.character)
+                    && (d.range.end.line > cursor_pos.line
+                        || d.range.end.character >= cursor_pos.character);
+                (
+                    u8::from(!contains_cursor),
+                    Self::diagnostic_severity_rank(d.severity),
+                )
+            })
+    }
+
+    fn diagnostic_counts(&self) -> (usize, usize) {
+        let mut errors = 0;
+        let mut warnings = 0;
+        for d in &self.diagnostics {
+            match d.severity {
+                Some(DiagnosticSeverity::Error) | None => errors += 1,
+                Some(DiagnosticSeverity::Warning) => warnings += 1,
+                _ => {}
+            }
+        }
+        (errors, warnings)
+    }
+
+    fn visible_diagnostic_ranges(
+        &self,
+        visible_start: usize,
+        visible_end: usize,
+    ) -> Vec<(DiagnosticSeverity, Range<usize>)> {
+        let tree_len = self.piece_tree.get_tree_len();
+        let mut ranges = Vec::new();
+        for d in &self.diagnostics {
+            let start = self.lsp_position_to_byte_offset(d.range.start);
+            let mut end = self.lsp_position_to_byte_offset(d.range.end);
+            if end <= start {
+                end = min(start + 1, tree_len);
+            }
+            if end <= visible_start || start >= visible_end {
+                continue;
+            }
+            let clamped_start = max(start, visible_start);
+            let clamped_end = min(end, visible_end);
+            if clamped_start < clamped_end {
+                ranges.push((
+                    d.severity.unwrap_or(DiagnosticSeverity::Error),
+                    clamped_start..clamped_end,
+                ));
+            }
+        }
+        ranges
+    }
+
+    fn jump_to_diagnostic(&mut self, forward: bool) {
+        if self.diagnostics.is_empty() {
+            return;
+        }
+        let cursor_offset = self.index;
+        let targets: Vec<(usize, usize)> = self
+            .diagnostics
+            .iter()
+            .map(|d| {
+                (
+                    d.range.start.line as usize,
+                    self.lsp_position_to_byte_offset(d.range.start),
+                )
+            })
+            .collect();
+
+        let (target_line, target_offset) = if forward {
+            targets
+                .iter()
+                .copied()
+                .find(|&(_, off)| off > cursor_offset)
+                .unwrap_or(targets[0])
+        } else {
+            targets
+                .iter()
+                .copied()
+                .rev()
+                .find(|&(_, off)| off < cursor_offset)
+                .unwrap_or(*targets.last().unwrap())
+        };
+
+        let buf_end = self.buffer_start_index + self.buffer.len();
+        if target_offset < self.buffer_start_index || target_offset >= buf_end {
+            let new_top_line = target_line.saturating_sub(self.window_height / 2);
+            self.buffer_start_index = self.piece_tree.get_start_offset_of_a_line(new_top_line);
+            self.top_visible_line = TopVisibleLine {
+                pos_into_render_lines: 0,
+                hard_line_info: HardLineInfo {
+                    start_idx_in_global_buf: self.buffer_start_index,
+                    hard_line_no: new_top_line,
+                    pos_into_render_lines: 0,
+                },
+            };
+            self.refresh_content_for_current_visible_window();
+        }
+        self.index = target_offset;
+        if target_offset < self.top_visible_line.hard_line_info.start_idx_in_global_buf {
+            self.compute_position_from_index_due_to_deletion();
+        } else {
+            self.compute_position_from_index_due_to_insertion();
+        }
+        self.compute_new_horizontal_start_line();
+    }
+
+    fn format_progress_item(item: &LspProgressItem) -> String {
+        let mut out = item.title.clone();
+        if let Some(pct) = item.percentage {
+            out.push_str(&format!(" {}%", pct));
+        }
+        if let Some(ref msg) = item.message
+            && !msg.is_empty()
+        {
+            out.push_str(": ");
+            out.push_str(msg);
+        }
+        out
+    }
+
+    fn build_logs_footer(&self) -> Line<'_> {
+        let mut spans = Vec::with_capacity(6);
+        let (errors, warnings) = self.diagnostic_counts();
+        if errors > 0 || warnings > 0 {
+            if errors > 0 {
+                spans.push(Span::styled(
+                    format!("E:{errors}"),
+                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                ));
+            }
+            if warnings > 0 {
+                if !spans.is_empty() {
+                    spans.push(Span::raw(" "));
+                }
+                spans.push(Span::styled(
+                    format!("W:{warnings}"),
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                ));
+            }
+        }
+
+        if self.lsp_progress.is_empty()
+            && let Some(diag) = self.diagnostic_at_cursor_or_line()
+        {
+            if !spans.is_empty() {
+                spans.push(Span::raw(" | "));
+            }
+            let color = Self::diagnostic_color(diag.severity.unwrap_or(DiagnosticSeverity::Error));
+            let msg_text = Self::diagnostic_message_text(diag);
+            let single_line_msg = msg_text.lines().next().unwrap_or(msg_text);
+            spans.push(Span::styled(single_line_msg, Style::default().fg(color)));
+            return Line::from(spans);
+        }
+
+        if !self.lsp_progress.is_empty() {
+            if !spans.is_empty() {
+                spans.push(Span::raw(" | "));
+            }
+            let progress_text = self
+                .lsp_progress
+                .iter()
+                .map(Self::format_progress_item)
+                .collect::<Vec<_>>()
+                .join(" | ");
+            spans.push(Span::styled(
+                progress_text,
+                Style::default().fg(Color::Cyan),
+            ));
+            return Line::from(spans);
+        }
+
+        if let Some(ref server_info) = self.server_info {
+            if !spans.is_empty() {
+                spans.push(Span::raw(" | "));
+            }
+            spans.push(Span::styled(
+                &server_info.name,
+                Style::default().fg(Color::Green),
+            ));
+        }
+
+        if let Some(log) = self.server_logs.last() {
+            if !spans.is_empty() {
+                spans.push(Span::raw(" | "));
+            }
+            let color = match log.severity {
+                MessageType::Error => Color::Red,
+                MessageType::Warning => Color::Yellow,
+                MessageType::Info | MessageType::Log | MessageType::Custom(_) => Color::Green,
+                MessageType::Debug => Color::Blue,
+            };
+            spans.push(Span::styled(&log.message, Style::default().fg(color)));
+        } else if spans.is_empty() && self.file_path.ends_with(".rs") {
+            spans.push(Span::styled(
+                "LSP starting...",
+                Style::default().fg(Color::Yellow),
+            ));
+        }
+
+        Line::from(spans)
     }
 
     fn handle_events_2(&mut self) -> io::Result<()> {
@@ -549,6 +1454,12 @@ impl App {
                         (PendingOperator::Yank, KeyCode::Char('y')) => {
                             self.yank_current_line();
                         }
+                        (PendingOperator::NextBracket, KeyCode::Char('d')) => {
+                            self.jump_to_diagnostic(true);
+                        }
+                        (PendingOperator::PrevBracket, KeyCode::Char('d')) => {
+                            self.jump_to_diagnostic(false);
+                        }
                         _ => {}
                     }
                     return Ok(());
@@ -580,6 +1491,12 @@ impl App {
                     KeyCode::Char('y') => {
                         self.pending_operator = Some(PendingOperator::Yank);
                     }
+                    KeyCode::Char(']') => {
+                        self.pending_operator = Some(PendingOperator::NextBracket);
+                    }
+                    KeyCode::Char('[') => {
+                        self.pending_operator = Some(PendingOperator::PrevBracket);
+                    }
                     KeyCode::Char('u') => {
                         self.undo();
                     }
@@ -588,6 +1505,14 @@ impl App {
                             let yanked = self.yank_buffer.clone();
                             self.insert(self.index, &yanked);
                         }
+                    }
+                    KeyCode::Char('o') => {
+                        self.open_line_below();
+                        execute!(std::io::stdout(), SetCursorStyle::BlinkingBar)?;
+                    }
+                    KeyCode::Char('O') => {
+                        self.open_line_above();
+                        execute!(std::io::stdout(), SetCursorStyle::BlinkingBar)?;
                     }
                     KeyCode::Char('q') => {
                         self.mode = Mode::Exiting;
@@ -642,6 +1567,11 @@ impl App {
                     }
                     self.mode = Mode::Normal;
                 }
+                KeyCode::Char(open @ ('(' | '[' | '{' | '"')) => {
+                    if let Some(close) = Self::matching_closing_pair(open) {
+                        self.surround_visual_selection(open, close);
+                    }
+                }
                 KeyCode::Left
                 | KeyCode::Right
                 | KeyCode::PageDown
@@ -657,57 +1587,99 @@ impl App {
             Mode::Exiting => match key.code {
                 KeyCode::Char('y') => {
                     self.save_file()?;
+                    self.lsp_did_close();
                     self.exit = true;
                     return Ok(());
                 }
                 KeyCode::Char('n') | KeyCode::Char('q') => {
+                    self.lsp_did_close();
                     self.exit = true;
                     return Ok(());
                 }
                 _ => {}
             },
-            Mode::Insert if key.kind == KeyEventKind::Press => match key.code {
-                KeyCode::Enter => {
-                    self.insert(self.index, "\n");
-                }
-                KeyCode::Backspace => {
-                    if self.index > 0 {
-                        let local_index = self.index - self.buffer_start_index - 1;
-                        let starting_of_this_char = self.buffer.floor_char_boundary(local_index);
-                        let byte_width = local_index - starting_of_this_char + 1;
-                        self.delete(self.index - byte_width, byte_width);
+            Mode::Insert if key.kind == KeyEventKind::Press => {
+                if let CompletionUiState::Open(ref mut completion) = self.completion {
+                    match key.code {
+                        KeyCode::Down => {
+                            let len = completion.filtered_indices.len();
+                            if len > 0 {
+                                completion.selected = (completion.selected + 1) % len;
+                                if completion.selected < completion.scroll_offset {
+                                    completion.scroll_offset = completion.selected;
+                                } else if completion.selected >= completion.scroll_offset + 8 {
+                                    completion.scroll_offset = completion.selected - 7;
+                                }
+                            }
+                            return Ok(());
+                        }
+                        KeyCode::Up => {
+                            let len = completion.filtered_indices.len();
+                            if len > 0 {
+                                completion.selected = if completion.selected == 0 {
+                                    len - 1
+                                } else {
+                                    completion.selected - 1
+                                };
+                                if completion.selected < completion.scroll_offset {
+                                    completion.scroll_offset = completion.selected;
+                                } else if completion.selected >= completion.scroll_offset + 8 {
+                                    completion.scroll_offset = completion.selected - 7;
+                                }
+                            }
+                            return Ok(());
+                        }
+                        KeyCode::Enter | KeyCode::Tab => {
+                            self.accept_selected_completion();
+                            return Ok(());
+                        }
+                        KeyCode::Esc => {
+                            self.completion = CompletionUiState::Closed;
+                            return Ok(());
+                        }
+                        _ => {}
                     }
                 }
-                KeyCode::Esc => {
-                    if self.line_column > 0 {
-                        self.move_left();
-                        self.col_hint = self.line_column;
-                        self.compute_new_horizontal_start_line();
+
+                match key.code {
+                    KeyCode::Char(' ') if key.modifiers == KeyModifiers::CONTROL => {
+                        self.request_completions(CompletionTriggerKind::Invoked, None);
                     }
-                    self.mode = Mode::Normal;
-                    execute!(std::io::stdout(), SetCursorStyle::SteadyBlock)?;
-                }
-                KeyCode::Tab => {}
-                KeyCode::Char('z') => {
-                    if key.modifiers == KeyModifiers::CONTROL {
+                    KeyCode::Enter => {
+                        self.handle_insert_enter();
+                    }
+                    KeyCode::Backspace => {
+                        self.handle_insert_backspace();
+                    }
+                    KeyCode::Esc => {
+                        self.completion = CompletionUiState::Closed;
+                        if self.line_column > 0 {
+                            self.move_left();
+                            self.col_hint = self.line_column;
+                            self.compute_new_horizontal_start_line();
+                        }
+                        self.mode = Mode::Normal;
+                        execute!(std::io::stdout(), SetCursorStyle::SteadyBlock)?;
+                    }
+                    KeyCode::Tab => {
+                        self.handle_insert_tab();
+                    }
+                    KeyCode::BackTab => {
+                        self.handle_insert_backtab();
+                    }
+                    KeyCode::Char('z') if key.modifiers == KeyModifiers::CONTROL => {
+                        self.completion = CompletionUiState::Closed;
                         self.undo();
-                    } else {
-                        self.insert(self.index, "z");
                     }
-                }
-                KeyCode::Char('y') => {
-                    if key.modifiers == KeyModifiers::CONTROL {
+                    KeyCode::Char('y') if key.modifiers == KeyModifiers::CONTROL => {
+                        self.completion = CompletionUiState::Closed;
                         self.redo();
-                    } else {
-                        self.insert(self.index, "y");
                     }
-                }
-                KeyCode::Char(value) => {
-                    let mut buf = [0u8; 4];
-                    let s = value.encode_utf8(&mut buf);
-                    self.insert(self.index, s);
-                }
-                KeyCode::Left => {
+                    KeyCode::Char(value) => {
+                        self.handle_insert_char(value);
+                    }
+                    KeyCode::Left => {
+                        self.completion = CompletionUiState::Closed;
                     if self.index == 0 {
                         return Ok(());
                     }
@@ -970,7 +1942,8 @@ impl App {
                     self.move_down();
                 }
                 _ => {}
-            },
+                }
+            }
             _ => {}
         }
         Ok(())
@@ -1143,9 +2116,9 @@ impl App {
         }
         self.column_number = self.line_column - self.start_of_line;
     }
-    fn get_line_numbers_gutter(&self) -> String {
+    fn get_line_numbers_gutter(&self) -> Vec<Line<'_>> {
         let mut line_number_display = self.top_visible_line.hard_line_info.hard_line_no + 1;
-        let mut gutter = String::with_capacity(self.render_lines.len() * 2);
+        let mut gutter = Vec::with_capacity(self.window_height);
 
         for line in self
             .render_lines
@@ -1153,27 +2126,32 @@ impl App {
             .skip(self.top_visible_line.pos_into_render_lines)
             .take(self.window_height)
         {
+            let line_style = self
+                .line_diagnostic_severity(line_number_display - 1)
+                .map(|sev| Style::default().fg(Self::diagnostic_color(sev)).add_modifier(Modifier::BOLD));
+
             match line.line_type {
-                LineType::Independent => {
-                    gutter.push_str(&line_number_display.to_string());
+                LineType::Independent | LineType::Empty => {
+                    let num_str = line_number_display.to_string();
+                    gutter.push(match line_style {
+                        Some(style) => Line::from(Span::styled(num_str, style)),
+                        None => Line::from(num_str),
+                    });
                     line_number_display += 1;
-                    gutter.push('\n');
                 }
                 LineType::Start => {
-                    gutter.push_str(&line_number_display.to_line().to_string());
-                    gutter.push('\n');
+                    let num_str = line_number_display.to_string();
+                    gutter.push(match line_style {
+                        Some(style) => Line::from(Span::styled(num_str, style)),
+                        None => Line::from(num_str),
+                    });
                 }
                 LineType::Between => {
-                    gutter.push_str(" \n");
+                    gutter.push(Line::from(" "));
                 }
                 LineType::End => {
                     line_number_display += 1;
-                    gutter.push_str(" \n");
-                }
-                LineType::Empty => {
-                    gutter.push_str(&line_number_display.to_string());
-                    line_number_display += 1;
-                    gutter.push('\n');
+                    gutter.push(Line::from(" "));
                 }
             }
         }
@@ -1212,6 +2190,8 @@ impl App {
                     .then_with(|| b.1.end.cmp(&a.1.end))
             });
         }
+        let visible_end = self.buffer_start_index + self.buffer.len();
+        let diag_ranges = self.visible_diagnostic_ranges(curr_idx, visible_end);
         let mut visible_lines = Vec::with_capacity(self.render_lines.len());
         let mut i = 0;
         let mut active_styles: Vec<(Style, usize)> = Vec::new();
@@ -1231,6 +2211,7 @@ impl App {
                             &mut i,
                             &mut active_styles,
                             &styles_and_ranges,
+                            &diag_ranges,
                             curr_idx,
                             curr_idx + line.length,
                         );
@@ -1254,6 +2235,7 @@ impl App {
                         &mut i,
                         &mut active_styles,
                         &styles_and_ranges,
+                        &diag_ranges,
                         curr_idx + prefix_difference,
                         curr_idx + prefix_difference + final_trim.len(),
                     );
@@ -1289,14 +2271,26 @@ impl App {
     fn get_visual_highlighted_spans(
         &self,
         style: Option<&Style>,
+        diag_color: Option<Color>,
         text_range: Range<usize>,
     ) -> Vec<Span<'_>> {
-        fn make_span<'a>(slice: &'a str, style: Option<&Style>, bg: Option<Color>) -> Span<'a> {
-            match (style, bg) {
-                (Some(&s), Some(c)) => Span::styled(slice, s.bg(c)),
-                (Some(&s), None) => Span::styled(slice, s),
-                (None, Some(c)) => Span::styled(slice, Style::new().bg(c)),
-                (None, None) => Span::from(slice),
+        fn make_span<'a>(
+            slice: &'a str,
+            style: Option<&Style>,
+            bg: Option<Color>,
+            diag_color: Option<Color>,
+        ) -> Span<'a> {
+            let mut s = style.copied().unwrap_or_default();
+            if let Some(c) = bg {
+                s = s.bg(c);
+            }
+            if let Some(dc) = diag_color {
+                s = s.add_modifier(Modifier::UNDERLINED).underline_color(dc);
+            }
+            if style.is_none() && bg.is_none() && diag_color.is_none() {
+                Span::from(slice)
+            } else {
+                Span::styled(slice, s)
             }
         }
 
@@ -1310,23 +2304,26 @@ impl App {
                     &self.buffer[text_range.start..overlap.start],
                     style,
                     None,
+                    diag_color,
                 ));
             }
             spans.push(make_span(
                 &self.buffer[overlap.clone()],
                 style,
                 Some(highlight_color),
+                diag_color,
             ));
             if overlap.end < text_range.end {
                 spans.push(make_span(
                     &self.buffer[overlap.end..text_range.end],
                     style,
                     None,
+                    diag_color,
                 ));
             }
             spans
         } else {
-            vec![make_span(&self.buffer[text_range], style, None)]
+            vec![make_span(&self.buffer[text_range], style, None, diag_color)]
         }
     }
 
@@ -1335,16 +2332,10 @@ impl App {
         i: &mut usize,
         active_styles: &mut Vec<(Style, usize)>,
         styles_and_ranges: &[(Style, Range<usize>)],
+        diag_ranges: &[(DiagnosticSeverity, Range<usize>)],
         start_curr_idx: usize,
         end_idx: usize,
     ) -> Line<'a> {
-        if styles_and_ranges.is_empty() {
-            let local_start = start_curr_idx - self.buffer_start_index;
-            let local_end = end_idx - self.buffer_start_index;
-            let visual_highlighed_styles =
-                self.get_visual_highlighted_spans(None, local_start..local_end);
-            return Line::from(visual_highlighed_styles);
-        }
         let mut curr_idx = start_curr_idx;
         let mut spans: Vec<Span<'_>> = Vec::with_capacity(10);
 
@@ -1366,11 +2357,27 @@ impl App {
             if *i < styles_and_ranges.len() {
                 next_stop = min(next_stop, styles_and_ranges[*i].1.start);
             }
+            for (_, dr) in diag_ranges {
+                if dr.start > curr_idx && dr.start < next_stop {
+                    next_stop = dr.start;
+                }
+                if dr.end > curr_idx && dr.end < next_stop {
+                    next_stop = dr.end;
+                }
+            }
+
+            let diag_color = diag_ranges
+                .iter()
+                .filter(|(_, dr)| dr.start <= curr_idx && dr.end > curr_idx)
+                .map(|(sev, _)| *sev)
+                .min_by_key(|sev| Self::diagnostic_severity_rank(Some(*sev)))
+                .map(Self::diagnostic_color);
 
             let local_start = curr_idx - self.buffer_start_index;
             let local_end = next_stop - self.buffer_start_index;
             let visual_highlighted_spans = self.get_visual_highlighted_spans(
                 active_styles.last().map(|a| &a.0),
+                diag_color,
                 local_start..local_end,
             );
             spans.extend(visual_highlighted_spans);
@@ -1442,6 +2449,7 @@ impl App {
                 new_end_byte: previous.edit.old_end_byte,
             };
             self.reparse_syntax_tree(inverse_edit);
+            self.lsp_did_change_full();
         }
     }
     fn redo(&mut self) {
@@ -1471,9 +2479,12 @@ impl App {
                 self.compute_new_horizontal_start_line();
             }
             self.reparse_syntax_tree(next.edit);
+            self.lsp_did_change_full();
         }
     }
     fn delete(&mut self, offset: usize, length: usize) {
+        let start_pos = self.byte_offset_to_lsp_position(offset);
+        let end_pos = self.byte_offset_to_lsp_position(offset + length);
         let edit = ByteEdit {
             start_byte: offset,
             old_end_byte: offset + length,
@@ -1536,8 +2547,10 @@ impl App {
         }
         self.compute_new_horizontal_start_line();
         self.reparse_syntax_tree(edit);
+        self.lsp_did_change_incremental(start_pos, end_pos, String::new());
     }
     fn insert(&mut self, offset: usize, new_content: &str) {
+        let start_pos = self.byte_offset_to_lsp_position(offset);
         let edit = ByteEdit {
             start_byte: offset,
             old_end_byte: offset,
@@ -1554,6 +2567,227 @@ impl App {
         self.compute_position_from_index_due_to_insertion();
         self.compute_new_horizontal_start_line();
         self.reparse_syntax_tree(edit);
+        self.lsp_did_change_incremental(start_pos, start_pos, new_content.to_string());
+    }
+
+    fn matching_closing_pair(ch: char) -> Option<char> {
+        match ch {
+            '(' => Some(')'),
+            '[' => Some(']'),
+            '{' => Some('}'),
+            '"' => Some('"'),
+            _ => None,
+        }
+    }
+
+    fn is_matching_pair(open: char, close: char) -> bool {
+        Self::matching_closing_pair(open) == Some(close)
+    }
+
+    fn insert_with_cursor_offset(
+        &mut self,
+        offset: usize,
+        new_content: &str,
+        cursor_offset_within_insert: usize,
+    ) {
+        self.insert(offset, new_content);
+        if cursor_offset_within_insert < new_content.len() {
+            self.index = offset + cursor_offset_within_insert;
+            self.compute_position_from_index_due_to_deletion();
+            self.compute_new_horizontal_start_line();
+        }
+    }
+
+    fn current_line_parts(&self) -> (usize, String, usize) {
+        let line_no = self.current_hard_line();
+        let line_start = self.piece_tree.get_start_offset_of_a_line(line_no);
+        let mut line_text = String::new();
+        self.piece_tree.get_line_text(line_no, &mut line_text);
+        let rel = self.index.saturating_sub(line_start).min(line_text.len());
+        (line_start, line_text, rel)
+    }
+
+    fn char_before_and_at_cursor(&self) -> (Option<char>, Option<char>) {
+        let (_, line_text, rel) = self.current_line_parts();
+        let before = line_text[..rel].chars().next_back();
+        let at = line_text[rel..].chars().next();
+        (before, at)
+    }
+
+    fn indent_unit_for(indent: &str) -> &'static str {
+        if indent.starts_with('\t') {
+            "\t"
+        } else {
+            "    "
+        }
+    }
+
+    fn handle_insert_enter(&mut self) {
+        self.completion = CompletionUiState::Closed;
+        let (_, line_text, rel) = self.current_line_parts();
+        let before_cursor = &line_text[..rel];
+        let after_cursor = &line_text[rel..];
+        let base_indent: String = before_cursor
+            .chars()
+            .take_while(|c| *c == ' ' || *c == '\t')
+            .collect();
+        let indent_unit = Self::indent_unit_for(&base_indent);
+        let prev_char = before_cursor.chars().next_back();
+        let next_char = after_cursor.chars().next();
+
+        if matches!(
+            (prev_char, next_char),
+            (Some(open), Some(close)) if matches!(open, '{' | '(' | '[') && Self::is_matching_pair(open, close)
+        ) {
+            let inner_indent = format!("{base_indent}{indent_unit}");
+            let payload = format!("\n{inner_indent}\n{base_indent}");
+            let cursor_offset = 1 + inner_indent.len();
+            self.insert_with_cursor_offset(self.index, &payload, cursor_offset);
+        } else {
+            let trimmed = before_cursor.trim_end();
+            let payload = if trimmed.ends_with('{') || trimmed.ends_with('(') || trimmed.ends_with('[') {
+                format!("\n{base_indent}{indent_unit}")
+            } else {
+                format!("\n{base_indent}")
+            };
+            self.insert(self.index, &payload);
+        }
+    }
+
+    fn handle_insert_char(&mut self, value: char) {
+        if matches!(value, ')' | ']' | '}' | '"') {
+            let (before, at) = self.char_before_and_at_cursor();
+            if at == Some(value) && (value != '"' || before != Some('\\')) {
+                self.completion = CompletionUiState::Closed;
+                self.move_right();
+                self.col_hint = self.line_column;
+                self.compute_new_horizontal_start_line();
+                return;
+            }
+        }
+
+        if let Some(close) = Self::matching_closing_pair(value) {
+            let (before, at) = self.char_before_and_at_cursor();
+            let should_close = at.is_none_or(|c| !c.is_alphanumeric() && c != '_' && c != '"')
+                && (value != '"' || (before != Some('\\') && !self.is_cursor_in_comment_or_string()));
+            if should_close {
+                let mut pair = String::with_capacity(2);
+                pair.push(value);
+                pair.push(close);
+                self.insert_with_cursor_offset(self.index, &pair, value.len_utf8());
+                let mut buf = [0u8; 4];
+                let s = value.encode_utf8(&mut buf);
+                self.update_completion_after_char(value, s);
+                return;
+            }
+        }
+
+        let mut buf = [0u8; 4];
+        let s = value.encode_utf8(&mut buf);
+        self.insert(self.index, s);
+        self.update_completion_after_char(value, s);
+    }
+
+    fn handle_insert_backspace(&mut self) {
+        if self.index == 0 {
+            return;
+        }
+        let (before, at) = self.char_before_and_at_cursor();
+        if let (Some(b), Some(a)) = (before, at)
+            && Self::is_matching_pair(b, a)
+        {
+            self.delete(self.index - b.len_utf8(), b.len_utf8() + a.len_utf8());
+            self.update_completion_after_backspace();
+            return;
+        }
+
+        let (_, line_text, rel) = self.current_line_parts();
+        let before_cursor = &line_text[..rel];
+        if !before_cursor.is_empty() && before_cursor.bytes().all(|b| b == b' ') {
+            let count = ((before_cursor.len() - 1) % 4) + 1;
+            self.delete(self.index - count, count);
+            self.update_completion_after_backspace();
+            return;
+        }
+
+        let local_index = self.index - self.buffer_start_index - 1;
+        let starting_of_this_char = self.buffer.floor_char_boundary(local_index);
+        let byte_width = local_index - starting_of_this_char + 1;
+        self.delete(self.index - byte_width, byte_width);
+        self.update_completion_after_backspace();
+    }
+
+    fn handle_insert_tab(&mut self) {
+        let spaces = 4 - (self.line_column % 4);
+        self.insert(self.index, &"    "[..spaces]);
+    }
+
+    fn handle_insert_backtab(&mut self) {
+        let (line_start, line_text, _) = self.current_line_parts();
+        let delete_len = if line_text.starts_with('\t') {
+            1
+        } else {
+            line_text
+                .bytes()
+                .take(4)
+                .take_while(|b| *b == b' ')
+                .count()
+        };
+        if delete_len > 0 {
+            let orig_index = self.index;
+            self.delete(line_start, delete_len);
+            let target_index = orig_index.saturating_sub(delete_len).max(line_start);
+            if target_index != self.index {
+                self.index = target_index;
+                self.compute_position_from_index_due_to_deletion();
+                self.compute_new_horizontal_start_line();
+            }
+        }
+    }
+
+    fn open_line_below(&mut self) {
+        let (line_start, line_text, _) = self.current_line_parts();
+        let content = line_text.trim_end_matches(['\r', '\n']);
+        let base_indent: String = content
+            .chars()
+            .take_while(|c| *c == ' ' || *c == '\t')
+            .collect();
+        let indent_unit = Self::indent_unit_for(&base_indent);
+        let trimmed = content.trim_end();
+        let new_indent = if trimmed.ends_with('{') || trimmed.ends_with('(') || trimmed.ends_with('[')
+        {
+            format!("{base_indent}{indent_unit}")
+        } else {
+            base_indent
+        };
+        let line_end = line_start + content.len();
+        self.insert(line_end, &format!("\n{new_indent}"));
+        self.mode = Mode::Insert;
+    }
+
+    fn open_line_above(&mut self) {
+        let (line_start, line_text, _) = self.current_line_parts();
+        let base_indent: String = line_text
+            .chars()
+            .take_while(|c| *c == ' ' || *c == '\t')
+            .collect();
+        let payload = format!("{base_indent}\n");
+        self.insert_with_cursor_offset(line_start, &payload, base_indent.len());
+        self.mode = Mode::Insert;
+    }
+
+    fn surround_visual_selection(&mut self, open: char, close: char) {
+        if let Some(range) = self.visual_selection_range()
+            && !range.is_empty()
+        {
+            let mut selected = String::new();
+            self.piece_tree
+                .get_sub_text(&mut selected, range.start, range.len());
+            let wrapped = format!("{open}{selected}{close}");
+            self.delete(range.start, range.len());
+            self.insert(range.start, &wrapped);
+        }
+        self.mode = Mode::Normal;
     }
     fn refresh_to_append_content(&mut self, new_hard_lines_created: usize) {
         self.buffer.truncate(
@@ -2169,6 +3403,8 @@ fn get_new_top_line(
 enum PendingOperator {
     Delete,
     Yank,
+    NextBracket,
+    PrevBracket,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -2313,6 +3549,22 @@ fn get_overlap<T: Ord + Copy>(r1: &Range<T>, r2: &Range<T>) -> Option<Range<T>> 
     if start < end { Some(start..end) } else { None }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum LspProgressKind {
+    Begin {
+        title: String,
+        message: Option<String>,
+        percentage: Option<u32>,
+    },
+    Report {
+        message: Option<String>,
+        percentage: Option<u32>,
+    },
+    End {
+        message: Option<String>,
+    },
+}
+
 pub enum UIEvent {
     KeyPressEvent(KeyEvent),
     PasteEvent(String),
@@ -2321,7 +3573,7 @@ pub enum UIEvent {
         height: u16,
     },
     LspInitialized {
-        sender: Sender<PendingLspRequest>,
+        sender: Sender<ToLspMessage>,
         server_capabilities: ServerCapabilities,
         server_info: Option<ServerInfo>,
     },
@@ -2336,4 +3588,38 @@ pub enum UIEvent {
         severity: MessageType,
         actions: Option<Vec<MessageActionItem>>,
     },
+    LspProgress {
+        token: ProgressToken,
+        kind: LspProgressKind,
+    },
+    LspDiagnostics {
+        uri: Uri,
+        version: Option<i32>,
+        diagnostics: Vec<Diagnostic>,
+    },
+    LspCompletions {
+        items: Vec<CompletionItem>,
+        is_incomplete: bool,
+    },
 }
+
+fn file_path_to_uri(file_path: &str) -> Option<Uri> {
+    if file_path.is_empty() {
+        return None;
+    }
+    let path = Path::new(file_path);
+    if let Some(uri) = path_to_uri(path) {
+        return Some(uri);
+    }
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(path)
+    };
+    let url = Url::from_file_path(abs).ok()?;
+    Some(Uri::from(url.to_string()))
+}
+
+#[cfg(test)]
+#[path = "../tests/old/app_tests.rs"]
+mod tests;
