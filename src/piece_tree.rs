@@ -483,6 +483,21 @@ impl PieceTree {
         };
     }
 
+    /// Applies multiple edits (e.g. LSP formatting or code actions) as a single undo step.
+    pub fn batch_edit<F: FnOnce(&mut Self)>(&mut self, f: F) {
+        let saved_root = self.root.clone();
+        let saved_undo_len = self.undo_stack.len();
+        let saved_last_change = self.last_change_in_buffer;
+        f(self);
+        if self.undo_stack.len() > saved_undo_len {
+            self.undo_stack.truncate(saved_undo_len);
+            self.undo_stack.push(saved_root);
+            self.redo_stack.clear();
+        } else {
+            self.last_change_in_buffer = saved_last_change;
+        }
+    }
+
     fn in_order_traversal(&self, node: &Node, content: &mut String) {
         if std::ptr::eq(node, self.black_leaf.deref()) {
             return;
@@ -594,7 +609,7 @@ impl PieceTree {
         let mut offset = offset;
         let mut current_node = root;
         let black_leaf = &self.black_leaf;
-        let mut offset_in_node=0;
+        let offset_in_node;
         loop {
             if offset < current_node.left_subtree_len {
                 let candidate_next_node = current_node.left.as_ref().unwrap();

@@ -1,27 +1,38 @@
 use std::{
     cmp::{max, min},
+    collections::{HashMap, HashSet},
     error::Error,
     fs, io,
     ops::Range,
     path::Path,
-    sync::mpsc::{Receiver, Sender},
+    sync::mpsc::{Receiver, RecvTimeoutError, Sender},
+    time::{Duration, Instant},
 };
 
-use crossterm::{cursor::SetCursorStyle, event::KeyEvent, execute};
+use crossterm::{
+    cursor::SetCursorStyle,
+    event::KeyEvent,
+    execute,
+    terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate},
+};
 use gen_lsp_types::{
-    CompletionContext, CompletionItem, CompletionItemTextEdit, CompletionParams,
+    CodeAction, CodeActionContext, CodeActionKind, CodeActionParams, CodeActionProvider,
+    CodeActionResponse, CodeActionTriggerKind, Command, CompletionContext, CompletionItem,
+    CompletionItemKind, CompletionItemTag, CompletionItemTextEdit, CompletionParams,
     CompletionTriggerKind, Diagnostic, DiagnosticSeverity, DidChangeTextDocumentParams,
     DidCloseTextDocumentParams, DidOpenTextDocumentParams, DidSaveTextDocumentParams,
-    MessageActionItem, MessageType, PartialResultParams, Position as LspPosition, ProgressToken,
-    Range as LspRange, ServerCapabilities, ServerInfo, TextDocumentContentChangeEvent,
-    TextDocumentContentChangePartial, TextDocumentContentChangeWholeDocument,
-    TextDocumentIdentifier, TextDocumentItem, TextDocumentPositionParams, TextDocumentSync,
-    TextDocumentSyncKind, Uri, VersionedTextDocumentIdentifier, WorkDoneProgressParams,
+    DocumentChange, DocumentFormattingParams, DocumentFormattingProvider, Documentation, Edit,
+    ExecuteCommandParams, FormattingOptions, MessageActionItem, MessageType, PartialResultParams,
+    Position as LspPosition, ProgressToken, Range as LspRange, ServerCapabilities, ServerInfo,
+    TextDocumentContentChangeEvent, TextDocumentContentChangePartial,
+    TextDocumentContentChangeWholeDocument, TextDocumentIdentifier, TextDocumentItem,
+    TextDocumentPositionParams, TextDocumentSync, TextDocumentSyncKind, TextEdit, Uri,
+    VersionedTextDocumentIdentifier, WorkDoneProgressParams, WorkspaceEdit,
 };
 use lsp_server::{Notification, RequestId, Response};
 use ratatui::{
     DefaultTerminal, Frame,
-    crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
+    crossterm::event::{self, KeyCode, KeyEventKind, KeyModifiers},
     layout::{Alignment, Constraint, Direction, Layout, Position},
     prelude::Rect,
     style::{Color, Modifier, Style},
@@ -80,7 +91,43 @@ pub struct App {
     document_version: i32,
     document_opened: bool,
     completion: CompletionUiState,
+    code_actions: CodeActionUiState,
+    formatting_pending_version: Option<i32>,
+    lsp_status_message: Option<(String, MessageType)>,
     diagnostics: Vec<Diagnostic>,
+    completion_resolve_started_at: Option<Instant>,
+    completion_popup_inner_width: Option<usize>,
+}
+
+const LOG_REDRAW_INTERVAL: Duration = Duration::from_millis(50);
+const DOC_LOADING_DELAY: Duration = Duration::from_millis(120);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EventRedrawKind {
+    None,
+    Throttled,
+    Immediate,
+}
+
+impl EventRedrawKind {
+    fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Immediate, _) | (_, Self::Immediate) => Self::Immediate,
+            (Self::Throttled, _) | (_, Self::Throttled) => Self::Throttled,
+            (Self::None, Self::None) => Self::None,
+        }
+    }
+}
+enum CodeActionUiState {
+    Closed,
+    Pending { version: i32, resolving: bool },
+    Open(CodeActionState),
+}
+struct CodeActionState {
+    actions: Vec<CodeActionResponse>,
+    selected: usize,
+    scroll_offset: usize,
+    version: i32,
 }
 struct ServerLog {
     message: String,
@@ -106,6 +153,9 @@ struct CompletionState {
     selected: usize,
     scroll_offset: usize,
     triggered_by_char: bool,
+    doc_scroll: u16,
+    pending_resolve_idx: Option<usize>,
+    resolved_indices: HashSet<usize>,
 }
 
 #[derive(Default, Clone, Copy, PartialEq)]
@@ -178,8 +228,33 @@ impl App {
             document_version: 0,
             document_opened: false,
             completion: CompletionUiState::Closed,
+            code_actions: CodeActionUiState::Closed,
+            formatting_pending_version: None,
+            lsp_status_message: None,
             diagnostics: Vec::new(),
+            completion_resolve_started_at: None,
+            completion_popup_inner_width: None,
         }
+    }
+
+    fn draw_synchronized(&self, terminal: &mut DefaultTerminal) -> io::Result<()> {
+        execute!(terminal.backend_mut(), BeginSynchronizedUpdate)?;
+        let res = terminal.draw(|frame| self.draw(frame)).map(|_| ());
+        let _ = execute!(terminal.backend_mut(), EndSynchronizedUpdate);
+        res
+    }
+
+    fn pending_doc_loading_deadline(&self) -> Option<Instant> {
+        let CompletionUiState::Open(ref state) = self.completion else {
+            return None;
+        };
+        let &selected_idx = state.filtered_indices.get(state.selected)?;
+        if state.pending_resolve_idx != Some(selected_idx) {
+            return None;
+        }
+        let started = self.completion_resolve_started_at?;
+        let deadline = started + DOC_LOADING_DELAY;
+        (Instant::now() < deadline).then_some(deadline)
     }
 
     pub fn run(&mut self, terminal: &mut DefaultTerminal) -> Result<(), Box<dyn Error>> {
@@ -188,9 +263,48 @@ impl App {
         } else {
             self.compute_line_starts_with_no_wrap();
         }
+        let mut needs_redraw = true;
+        let mut throttled_redraw_at: Option<Instant> = None;
+        let mut last_draw = Instant::now();
+
         while !self.exit {
-            terminal.draw(|frame| self.draw(frame))?;
-            self.handle_events()?;
+            let now = Instant::now();
+            if needs_redraw || throttled_redraw_at.is_some_and(|t| now >= t) {
+                self.draw_synchronized(terminal)?;
+                last_draw = Instant::now();
+                needs_redraw = false;
+                throttled_redraw_at = None;
+            }
+            let doc_deadline = self.pending_doc_loading_deadline();
+            let wake_deadline = match (throttled_redraw_at, doc_deadline) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            let (redraw_kind, timed_out) = self.handle_events_with_deadline(wake_deadline)?;
+            if timed_out {
+                let now = Instant::now();
+                if throttled_redraw_at.is_some_and(|t| now >= t)
+                    || doc_deadline.is_some_and(|t| now >= t)
+                {
+                    needs_redraw = true;
+                    throttled_redraw_at = None;
+                }
+            }
+            match redraw_kind {
+                EventRedrawKind::Immediate => {
+                    needs_redraw = true;
+                    throttled_redraw_at = None;
+                }
+                EventRedrawKind::Throttled => {
+                    if last_draw.elapsed() >= LOG_REDRAW_INTERVAL {
+                        needs_redraw = true;
+                        throttled_redraw_at = None;
+                    } else if throttled_redraw_at.is_none() {
+                        throttled_redraw_at = Some(last_draw + LOG_REDRAW_INTERVAL);
+                    }
+                }
+                EventRedrawKind::None => {}
+            }
         }
         Ok(())
     }
@@ -236,7 +350,12 @@ impl App {
         let text_content = Paragraph::new(self.get_display_content());
         frame.render_widget(text_content, text_section[1]);
         frame.render_widget(line_numbers, text_section[0]);
-        if matches!(self.mode, Mode::Insert | Mode::Normal | Mode::Visual) {
+        if matches!(self.mode, Mode::Insert | Mode::Normal | Mode::Visual)
+            && !matches!(
+                self.code_actions,
+                CodeActionUiState::Open(_) | CodeActionUiState::Pending { .. }
+            )
+        {
             frame.set_cursor_position(Position::new(
                 // Draw the cursor at the current position in the input field.
                 // This position is can be controlled via the left and right arrow key
@@ -303,20 +422,65 @@ impl App {
         let mode_footer = Paragraph::new(Line::from(current_navigation_text))
             .block(Block::default().borders(Borders::ALL));
         let current_keys_hint = {
-            match self.mode {
-                Mode::Normal => Span::styled(
-                    "(q) quit / (i) insert / (a) append / (v) visual / (ctrl+s) save",
+            if matches!(self.mode, Mode::Normal | Mode::Visual)
+                && matches!(self.code_actions, CodeActionUiState::Open(_))
+            {
+                Span::styled(
+                    "(j/k/↑/↓) select / (Enter) apply / (ESC) close",
                     Style::default().fg(Color::Red),
-                ),
-                Mode::Insert => Span::styled(
-                    "(ESC) normal / (Ctrl+Space) complete",
-                    Style::default().fg(Color::Red),
-                ),
-                Mode::Exiting => Span::styled("(q) to quit", Style::default().fg(Color::Red)),
-                Mode::Visual => Span::styled(
-                    "(d) delete / (y) yank / (c) change / (ESC) normal",
-                    Style::default().fg(Color::Red),
-                ),
+                )
+            } else if matches!(self.mode, Mode::Normal | Mode::Visual)
+                && matches!(self.code_actions, CodeActionUiState::Pending { .. })
+            {
+                Span::styled("(ESC) cancel", Style::default().fg(Color::Yellow))
+            } else {
+                match self.mode {
+                    Mode::Normal => match self.pending_operator {
+                        Some(PendingOperator::Leader) => Span::styled(
+                            "<Space> ... (l) lsp",
+                            Style::default().fg(Color::Yellow),
+                        ),
+                        Some(PendingOperator::LeaderLsp) => Span::styled(
+                            "<Space>l ... (a) actions / (f) format",
+                            Style::default().fg(Color::Yellow),
+                        ),
+                        _ => Span::styled(
+                            "(q) quit / (i) insert / (v) visual / (<Space>l) lsp / (C-s) save",
+                            Style::default().fg(Color::Red),
+                        ),
+                    },
+                    Mode::Insert => {
+                        if matches!(self.completion, CompletionUiState::Open(_)) {
+                            Span::styled(
+                                "(↑/↓) select / (PgUp/PgDn) docs / (Enter/Tab) accept / (ESC) close",
+                                Style::default().fg(Color::Cyan),
+                            )
+                        } else {
+                            Span::styled(
+                                "(ESC) normal / (Ctrl+Space) complete",
+                                Style::default().fg(Color::Red),
+                            )
+                        }
+                    }
+                    Mode::Exiting => Span::styled(
+                        "(y) save & quit / (n/q) quit",
+                        Style::default().fg(Color::LightRed),
+                    ),
+                    Mode::Visual => match self.pending_operator {
+                        Some(PendingOperator::Leader) => Span::styled(
+                            "<Space> ... (l) lsp",
+                            Style::default().fg(Color::Yellow),
+                        ),
+                        Some(PendingOperator::LeaderLsp) => Span::styled(
+                            "<Space>l ... (a) actions / (f) format",
+                            Style::default().fg(Color::Yellow),
+                        ),
+                        _ => Span::styled(
+                            "(d) delete / (y) yank / (c) change / (<Space>l) lsp / (ESC) normal",
+                            Style::default().fg(Color::Red),
+                        ),
+                    },
+                }
             }
         };
 
@@ -328,21 +492,53 @@ impl App {
         frame.render_widget(key_notes_footer, footer_chunks[2]);
 
         if let Mode::Exiting = self.mode {
-            // frame.render_widget(Clear, frame.area()); //this clears the entire screen and anything already drawn bila hel
+            let lines = vec![
+                Line::from(""),
+                Line::from(Span::styled(
+                    "Save changes before exiting?",
+                    Style::default()
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD),
+                )),
+                Line::from(""),
+                Line::from(vec![
+                    Span::styled(
+                        "(y)",
+                        Style::default()
+                            .fg(Color::Green)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(" Save & quit   ", Style::default().fg(Color::Rgb(218, 224, 235))),
+                    Span::styled(
+                        "(n/q)",
+                        Style::default()
+                            .fg(Color::Yellow)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(" Discard & quit", Style::default().fg(Color::Rgb(218, 224, 235))),
+                ]),
+            ];
+            let popup_width = 44u16.min(area.width);
+            let popup_height = 6u16.min(area.height);
+            let x = area.x + (area.width.saturating_sub(popup_width)) / 2;
+            let y = area.y + (area.height.saturating_sub(popup_height)) / 2;
+            let exit_pop_up_area = Rect::new(x, y, popup_width, popup_height);
             let popup_block = Block::default()
-                .title("Y/N")
-                .borders(Borders::NONE)
-                .style(Style::default().bg(Color::DarkGray));
+                .title(Span::styled(
+                    " Exit ",
+                    Style::default()
+                        .fg(Color::LightRed)
+                        .add_modifier(Modifier::BOLD),
+                ))
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::LightRed))
+                .style(Style::default().bg(Color::Rgb(24, 28, 36)));
 
-            let exit_text = Text::styled(
-                "Would you save the file? (y/n)",
-                Style::default().fg(Color::Red),
-            );
-            // the `trim: false` will stop the text from being cut off when over the edge of the block
-            let exit_pop_up_area = centered_rect(60, 25, area);
-            let exit_paragraph = Paragraph::new(exit_text)
+            let exit_paragraph = Paragraph::new(lines)
+                .alignment(Alignment::Center)
                 .block(popup_block)
                 .wrap(Wrap { trim: false });
+            frame.render_widget(Clear, exit_pop_up_area);
             frame.render_widget(exit_paragraph, exit_pop_up_area);
         }
 
@@ -350,6 +546,18 @@ impl App {
             && let CompletionUiState::Open(ref completion) = self.completion
         {
             self.draw_completion_popup(frame, area, text_section[1], completion);
+        }
+
+        if matches!(self.mode, Mode::Normal | Mode::Visual) {
+            match self.code_actions {
+                CodeActionUiState::Open(ref state) => {
+                    self.draw_code_actions_popup(frame, area, state);
+                }
+                CodeActionUiState::Pending { resolving, .. } => {
+                    self.draw_code_actions_loading_popup(frame, area, resolving);
+                }
+                _ => {}
+            }
         }
     }
 
@@ -363,12 +571,41 @@ impl App {
         self.lsp_did_save(content);
         Ok(())
     }
-    fn handle_events(&mut self) -> Result<(), Box<dyn Error>> {
-        match self.ui_event_rx.recv()? {
+    fn handle_events_with_deadline(
+        &mut self,
+        deadline: Option<Instant>,
+    ) -> Result<(EventRedrawKind, bool), Box<dyn Error>> {
+        let first_event = match deadline {
+            Some(dl) => {
+                let timeout = dl.saturating_duration_since(Instant::now());
+                match self.ui_event_rx.recv_timeout(timeout) {
+                    Ok(evt) => evt,
+                    Err(RecvTimeoutError::Timeout) => return Ok((EventRedrawKind::None, true)),
+                    Err(RecvTimeoutError::Disconnected) => {
+                        return Err(Box::new(std::sync::mpsc::RecvError));
+                    }
+                }
+            }
+            None => self.ui_event_rx.recv()?,
+        };
+        let mut redraw = self.process_ui_event(first_event)?;
+        while !self.exit {
+            let Ok(evt) = self.ui_event_rx.try_recv() else {
+                break;
+            };
+            redraw = redraw.merge(self.process_ui_event(evt)?);
+        }
+        Ok((redraw, false))
+    }
+
+    fn process_ui_event(&mut self, event: UIEvent) -> Result<EventRedrawKind, Box<dyn Error>> {
+        match event {
             UIEvent::KeyPressEvent(key_event) => self.handle_key_event(key_event)?,
             UIEvent::PasteEvent(pasted_string) => {
                 if let Mode::Insert = self.mode {
                     self.insert(self.index, &pasted_string);
+                } else {
+                    return Ok(EventRedrawKind::None);
                 }
             }
             UIEvent::ResizeEvent { width, height } => {
@@ -389,9 +626,19 @@ impl App {
                     message: setup_failure_msg,
                     severity: MessageType::Error,
                 });
+                return Ok(if self.logs_footer_shows_server_logs() {
+                    EventRedrawKind::Throttled
+                } else {
+                    EventRedrawKind::None
+                });
             }
             UIEvent::LspLogs { message, severity } => {
                 self.server_logs.push(ServerLog { message, severity });
+                return Ok(if self.logs_footer_shows_server_logs() {
+                    EventRedrawKind::Throttled
+                } else {
+                    EventRedrawKind::None
+                });
             }
             UIEvent::LspShowMessageRequest {
                 id,
@@ -406,16 +653,29 @@ impl App {
                         serde_json::Value::Null,
                     )));
                 }
+                return Ok(if self.logs_footer_shows_server_logs() {
+                    EventRedrawKind::Throttled
+                } else {
+                    EventRedrawKind::None
+                });
             }
             UIEvent::LspProgress { token, kind } => {
-                self.handle_lsp_progress(token, kind);
+                return Ok(if self.handle_lsp_progress(token, kind) {
+                    EventRedrawKind::Throttled
+                } else {
+                    EventRedrawKind::None
+                });
             }
             UIEvent::LspDiagnostics {
                 uri,
                 version,
                 diagnostics,
             } => {
-                self.handle_lsp_diagnostics(uri, version, diagnostics);
+                return Ok(if self.handle_lsp_diagnostics(uri, version, diagnostics) {
+                    EventRedrawKind::Immediate
+                } else {
+                    EventRedrawKind::None
+                });
             }
             UIEvent::LspCompletions {
                 items,
@@ -424,18 +684,88 @@ impl App {
                 if !matches!(self.mode, Mode::Insert)
                     || matches!(self.completion, CompletionUiState::Closed)
                 {
-                    return Ok(());
+                    return Ok(EventRedrawKind::None);
                 }
-                let triggered_by_char = match &self.completion {
-                    CompletionUiState::Pending { triggered_by_char } => *triggered_by_char,
-                    CompletionUiState::Open(state) => state.triggered_by_char,
-                    CompletionUiState::Closed => false,
-                };
+                let old_state = std::mem::replace(&mut self.completion, CompletionUiState::Closed);
+                let (triggered_by_char, prev_selected_key, prev_doc_scroll, prev_resolved) =
+                    match old_state {
+                        CompletionUiState::Pending { triggered_by_char } => {
+                            (triggered_by_char, None, 0, HashMap::new())
+                        }
+                        CompletionUiState::Open(prev) => {
+                            let selected_key = prev
+                                .filtered_indices
+                                .get(prev.selected)
+                                .and_then(|&idx| prev.all_items.get(idx))
+                                .map(|item| (item.label.clone(), item.kind));
+                            let mut resolved_map: HashMap<String, Vec<CompletionItem>> =
+                                HashMap::new();
+                            for (idx, item) in prev.all_items.into_iter().enumerate() {
+                                if prev.resolved_indices.contains(&idx) {
+                                    resolved_map
+                                        .entry(item.label.clone())
+                                        .or_default()
+                                        .push(item);
+                                }
+                            }
+                            (prev.triggered_by_char, selected_key, prev.doc_scroll, resolved_map)
+                        }
+                        CompletionUiState::Closed => (false, None, 0, HashMap::new()),
+                    };
+                let mut items = items;
+                let mut resolved_indices = HashSet::new();
+                if !prev_resolved.is_empty() {
+                    for (idx, item) in items.iter_mut().enumerate() {
+                        if let Some(candidates) = prev_resolved.get(&item.label)
+                            && let Some(prev_item) = candidates.iter().find(|prev_item| {
+                                prev_item.kind == item.kind
+                                    && match (&item.detail, &prev_item.detail) {
+                                        (Some(a), Some(b)) => a == b,
+                                        _ => true,
+                                    }
+                            })
+                        {
+                            if item.documentation.is_none() && prev_item.documentation.is_some() {
+                                item.documentation = prev_item.documentation.clone();
+                            }
+                            if item.detail.is_none() && prev_item.detail.is_some() {
+                                item.detail = prev_item.detail.clone();
+                            }
+                            if item.label_details.is_none() && prev_item.label_details.is_some() {
+                                item.label_details = prev_item.label_details.clone();
+                            }
+                            if item.additional_text_edits.is_none()
+                                && prev_item.additional_text_edits.is_some()
+                            {
+                                item.additional_text_edits =
+                                    prev_item.additional_text_edits.clone();
+                            }
+                            resolved_indices.insert(idx);
+                        }
+                    }
+                }
                 let prefix = self.identifier_prefix_at_cursor();
                 let filtered_indices = Self::filter_completion_items(&items, &prefix);
                 if filtered_indices.is_empty() {
                     self.completion = CompletionUiState::Closed;
+                    self.completion_resolve_started_at = None;
+                    self.completion_popup_inner_width = None;
                 } else {
+                    let doc_scroll = filtered_indices
+                        .first()
+                        .and_then(|&idx| items.get(idx))
+                        .filter(|item| {
+                            prev_selected_key.as_ref()
+                                == Some(&(item.label.clone(), item.kind))
+                        })
+                        .map(|_| prev_doc_scroll)
+                        .unwrap_or(0);
+                    self.completion_popup_inner_width =
+                        Some(Self::compute_completion_popup_inner_width(
+                            &items,
+                            &filtered_indices,
+                        ));
+                    self.completion_resolve_started_at = None;
                     self.completion = CompletionUiState::Open(CompletionState {
                         all_items: items,
                         filtered_indices,
@@ -443,11 +773,62 @@ impl App {
                         selected: 0,
                         scroll_offset: 0,
                         triggered_by_char,
+                        doc_scroll,
+                        pending_resolve_idx: None,
+                        resolved_indices,
                     });
+                    self.request_resolve_selected_completion();
                 }
             }
+            UIEvent::LspCompletionItemResolved(item) => {
+                return Ok(if self.handle_lsp_completion_item_resolved(item) {
+                    EventRedrawKind::Immediate
+                } else {
+                    EventRedrawKind::None
+                });
+            }
+            UIEvent::LspCodeActions { actions } => {
+                self.handle_lsp_code_actions(actions);
+            }
+            UIEvent::LspCodeActionResolved(action) => {
+                self.handle_lsp_code_action_resolved(action);
+            }
+            UIEvent::LspFormattingEdits { edits } => {
+                self.handle_lsp_formatting_edits(edits);
+            }
+            UIEvent::LspRequestFailed { kind, message } => {
+                match kind {
+                    LspRequestKind::Completion => {
+                        self.completion = CompletionUiState::Closed;
+                        self.completion_resolve_started_at = None;
+                        self.completion_popup_inner_width = None;
+                    }
+                    LspRequestKind::CompletionResolve => {
+                        let had_visible_loading = self
+                            .completion_resolve_started_at
+                            .is_some_and(|started| started.elapsed() >= DOC_LOADING_DELAY);
+                        self.completion_resolve_started_at = None;
+                        if let CompletionUiState::Open(ref mut state) = self.completion {
+                            state.pending_resolve_idx = None;
+                        }
+                        return Ok(if had_visible_loading {
+                            EventRedrawKind::Immediate
+                        } else {
+                            EventRedrawKind::None
+                        });
+                    }
+                    LspRequestKind::CodeAction | LspRequestKind::CodeActionResolve => {
+                        self.code_actions = CodeActionUiState::Closed;
+                    }
+                    LspRequestKind::Formatting => {
+                        self.formatting_pending_version = None;
+                    }
+                    LspRequestKind::ExecuteCommand => {}
+                }
+                self.set_lsp_status(message, MessageType::Error);
+            }
         }
-        Ok(())
+        Ok(EventRedrawKind::Immediate)
     }
 
     fn byte_offset_to_lsp_position(&self, byte_offset: usize) -> LspPosition {
@@ -693,6 +1074,7 @@ impl App {
             return;
         }
         let prefix = self.identifier_prefix_at_cursor();
+        let mut should_resolve = false;
         match &mut self.completion {
             CompletionUiState::Closed => {
                 if !self.is_cursor_in_comment_or_string() {
@@ -710,16 +1092,30 @@ impl App {
                     state.filtered_indices = Self::filter_completion_items(&state.all_items, &prefix);
                     state.selected = 0;
                     state.scroll_offset = 0;
+                    state.doc_scroll = 0;
                     if state.filtered_indices.is_empty() {
                         self.completion = CompletionUiState::Closed;
+                        self.completion_resolve_started_at = None;
+                        self.completion_popup_inner_width = None;
+                    } else {
+                        self.completion_popup_inner_width =
+                            Some(Self::compute_completion_popup_inner_width(
+                                &state.all_items,
+                                &state.filtered_indices,
+                            ));
+                        should_resolve = true;
                     }
                 }
             }
+        }
+        if should_resolve {
+            self.request_resolve_selected_completion();
         }
     }
 
     fn update_completion_after_backspace(&mut self) {
         let prefix = self.identifier_prefix_at_cursor();
+        let mut should_resolve = false;
         match &mut self.completion {
             CompletionUiState::Closed => {}
             CompletionUiState::Pending { triggered_by_char } => {
@@ -730,6 +1126,8 @@ impl App {
             CompletionUiState::Open(state) => {
                 if prefix.is_empty() && !state.triggered_by_char {
                     self.completion = CompletionUiState::Closed;
+                    self.completion_resolve_started_at = None;
+                    self.completion_popup_inner_width = None;
                 } else if state.is_incomplete {
                     self.request_completions(
                         CompletionTriggerKind::TriggerForIncompleteCompletions,
@@ -739,12 +1137,115 @@ impl App {
                     state.filtered_indices = Self::filter_completion_items(&state.all_items, &prefix);
                     state.selected = 0;
                     state.scroll_offset = 0;
+                    state.doc_scroll = 0;
                     if state.filtered_indices.is_empty() {
                         self.completion = CompletionUiState::Closed;
+                        self.completion_resolve_started_at = None;
+                        self.completion_popup_inner_width = None;
+                    } else {
+                        self.completion_popup_inner_width =
+                            Some(Self::compute_completion_popup_inner_width(
+                                &state.all_items,
+                                &state.filtered_indices,
+                            ));
+                        should_resolve = true;
                     }
                 }
             }
         }
+        if should_resolve {
+            self.request_resolve_selected_completion();
+        }
+    }
+
+    fn completion_resolve_supported(&self) -> bool {
+        self.server_capabilities
+            .as_ref()
+            .and_then(|caps| caps.completion_provider.as_ref())
+            .and_then(|provider| provider.resolve_provider)
+            .unwrap_or(false)
+    }
+
+    fn request_resolve_selected_completion(&mut self) {
+        if !self.completion_resolve_supported() {
+            return;
+        }
+        let Some(ref tx) = self.to_lsp_tx else {
+            return;
+        };
+        let CompletionUiState::Open(ref mut state) = self.completion else {
+            return;
+        };
+        let Some(&item_idx) = state.filtered_indices.get(state.selected) else {
+            return;
+        };
+        if state.resolved_indices.contains(&item_idx) || state.pending_resolve_idx == Some(item_idx)
+        {
+            return;
+        }
+        let Some(item) = state.all_items.get(item_idx) else {
+            return;
+        };
+        if item.documentation.is_some() && item.detail.is_some() {
+            state.resolved_indices.insert(item_idx);
+            if state.pending_resolve_idx.take().is_some() {
+                let _ = tx.send(ToLspMessage::Cancel(LspRequestKind::CompletionResolve));
+            }
+            self.completion_resolve_started_at = None;
+            return;
+        }
+        let params = serde_json::to_value(item).unwrap();
+        state.pending_resolve_idx = Some(item_idx);
+        self.completion_resolve_started_at = Some(Instant::now());
+        let _ = tx.send(ToLspMessage::Request {
+            method: "completionItem/resolve".to_string(),
+            params,
+            kind: LspRequestKind::CompletionResolve,
+        });
+    }
+
+    fn handle_lsp_completion_item_resolved(&mut self, resolved: CompletionItem) -> bool {
+        let CompletionUiState::Open(ref mut state) = self.completion else {
+            return false;
+        };
+        let Some(item_idx) = state.pending_resolve_idx else {
+            return false;
+        };
+        let Some(item) = state.all_items.get_mut(item_idx) else {
+            let had_visible_loading = self
+                .completion_resolve_started_at
+                .is_some_and(|started| started.elapsed() >= DOC_LOADING_DELAY);
+            state.pending_resolve_idx = None;
+            self.completion_resolve_started_at = None;
+            return had_visible_loading;
+        };
+        if item.label != resolved.label {
+            return false;
+        }
+        let had_visible_loading = self
+            .completion_resolve_started_at
+            .is_some_and(|started| started.elapsed() >= DOC_LOADING_DELAY);
+        state.pending_resolve_idx = None;
+        self.completion_resolve_started_at = None;
+        let mut changed = had_visible_loading;
+        if resolved.documentation.is_some() {
+            item.documentation = resolved.documentation;
+            changed = true;
+        }
+        if resolved.detail.is_some() {
+            item.detail = resolved.detail;
+            changed = true;
+        }
+        if resolved.label_details.is_some() {
+            item.label_details = resolved.label_details;
+            changed = true;
+        }
+        if resolved.additional_text_edits.is_some() {
+            item.additional_text_edits = resolved.additional_text_edits;
+            changed = true;
+        }
+        state.resolved_indices.insert(item_idx);
+        changed
     }
 
     fn is_cursor_in_comment_or_string(&self) -> bool {
@@ -818,6 +1319,38 @@ impl App {
         let Some(item) = state.all_items.get(item_idx) else {
             return;
         };
+        if let Some(additional_edits) = item
+            .additional_text_edits
+            .as_ref()
+            .filter(|edits| !edits.is_empty())
+        {
+            let main_edit = match &item.text_edit {
+                Some(CompletionItemTextEdit::TextEdit(edit)) => TextEdit::new(
+                    edit.range,
+                    edit.new_text.clone(),
+                ),
+                Some(CompletionItemTextEdit::InsertReplaceEdit(edit)) => TextEdit::new(
+                    edit.replace,
+                    edit.new_text.clone(),
+                ),
+                None => {
+                    let prefix_len = self.identifier_prefix_at_cursor().len();
+                    let start = self.index.saturating_sub(prefix_len);
+                    TextEdit::new(
+                        LspRange::new(
+                            self.byte_offset_to_lsp_position(start),
+                            self.byte_offset_to_lsp_position(self.index),
+                        ),
+                        item.insert_text.as_deref().unwrap_or(&item.label).to_string(),
+                    )
+                }
+            };
+            let mut edits = Vec::with_capacity(additional_edits.len() + 1);
+            edits.push(main_edit);
+            edits.extend(additional_edits.iter().cloned());
+            self.apply_text_edits(&edits, false);
+            return;
+        }
         match &item.text_edit {
             Some(CompletionItemTextEdit::TextEdit(edit)) => {
                 let start = self.lsp_position_to_byte_offset(edit.range.start);
@@ -878,6 +1411,148 @@ impl App {
         before[start_in_before..].to_string()
     }
 
+    fn completion_kind_badge(kind: Option<CompletionItemKind>) -> (&'static str, Color) {
+        match kind {
+            Some(CompletionItemKind::Function) => ("fn ", Color::Blue),
+            Some(CompletionItemKind::Method) => ("mth", Color::Cyan),
+            Some(CompletionItemKind::Constructor) => ("new", Color::LightCyan),
+            Some(CompletionItemKind::Field) => ("fld", Color::Magenta),
+            Some(CompletionItemKind::Property) => ("prp", Color::Magenta),
+            Some(CompletionItemKind::EnumMember) => ("mem", Color::LightMagenta),
+            Some(CompletionItemKind::Variable) => ("var", Color::Green),
+            Some(CompletionItemKind::Constant) => ("cst", Color::LightGreen),
+            Some(CompletionItemKind::Value) => ("val", Color::Green),
+            Some(CompletionItemKind::Struct) => ("str", Color::Yellow),
+            Some(CompletionItemKind::Class) => ("cls", Color::Yellow),
+            Some(CompletionItemKind::Interface) => ("trt", Color::LightYellow),
+            Some(CompletionItemKind::Enum) => ("enm", Color::Yellow),
+            Some(CompletionItemKind::TypeParameter) => ("typ", Color::LightYellow),
+            Some(CompletionItemKind::Module) => ("mod", Color::LightBlue),
+            Some(CompletionItemKind::File) => ("fil", Color::LightBlue),
+            Some(CompletionItemKind::Folder) => ("dir", Color::LightBlue),
+            Some(CompletionItemKind::Keyword) => ("kw ", Color::LightRed),
+            Some(CompletionItemKind::Operator) => ("op ", Color::LightRed),
+            Some(CompletionItemKind::Snippet) => ("snp", Color::LightCyan),
+            Some(CompletionItemKind::Unit) => ("unt", Color::Gray),
+            Some(CompletionItemKind::Color) => ("clr", Color::LightMagenta),
+            Some(CompletionItemKind::Reference) => ("ref", Color::Gray),
+            Some(CompletionItemKind::Event) => ("evt", Color::LightYellow),
+            Some(CompletionItemKind::Text) => ("txt", Color::Gray),
+            Some(CompletionItemKind::Custom(_)) | None => (" · ", Color::DarkGray),
+        }
+    }
+
+    fn is_completion_deprecated(item: &CompletionItem) -> bool {
+        item.tags
+            .as_ref()
+            .is_some_and(|tags| tags.contains(&CompletionItemTag::Deprecated))
+    }
+
+    fn completion_inline_detail(item: &CompletionItem) -> Option<&str> {
+        item.detail.as_deref().or_else(|| {
+            item.label_details
+                .as_ref()
+                .and_then(|ld| ld.description.as_deref())
+        })
+    }
+
+    fn format_inline_markdown_spans(line: &str, base_style: Style) -> Vec<Span<'static>> {
+        let mut spans = Vec::new();
+        let mut rest = line;
+        let code_style = base_style
+            .fg(Color::Rgb(160, 210, 255))
+            .bg(Color::Rgb(34, 42, 56));
+        while let Some(start) = rest.find('`') {
+            if start > 0 {
+                spans.push(Span::styled(rest[..start].to_string(), base_style));
+            }
+            let after_start = &rest[start + 1..];
+            if let Some(end) = after_start.find('`') {
+                if end > 0 {
+                    spans.push(Span::styled(after_start[..end].to_string(), code_style));
+                }
+                rest = &after_start[end + 1..];
+            } else {
+                spans.push(Span::styled(rest[start..].to_string(), base_style));
+                return spans;
+            }
+        }
+        if !rest.is_empty() {
+            spans.push(Span::styled(rest.to_string(), base_style));
+        }
+        spans
+    }
+
+    fn format_doc_lines(doc: &Documentation) -> Vec<Line<'static>> {
+        let (raw, is_markdown) = match doc {
+            Documentation::String(s) => (s.as_str(), false),
+            Documentation::MarkupContent(mc) => (
+                mc.value.as_str(),
+                mc.kind == gen_lsp_types::MarkupKind::Markdown,
+            ),
+        };
+        let mut lines = Vec::new();
+        let mut in_code_block = false;
+        let text_style = Style::default().fg(Color::Rgb(218, 224, 235));
+        let code_line_style = Style::default().fg(Color::Rgb(155, 208, 255));
+        let heading_style = Style::default()
+            .fg(Color::Yellow)
+            .add_modifier(Modifier::BOLD);
+
+        for raw_line in raw.lines() {
+            if is_markdown && raw_line.trim_start().starts_with("```") {
+                in_code_block = !in_code_block;
+                continue;
+            }
+            if in_code_block {
+                lines.push(Line::from(Span::styled(
+                    raw_line.to_string(),
+                    code_line_style,
+                )));
+                continue;
+            }
+            if is_markdown && let Some(stripped) = raw_line.trim_start().strip_prefix('#') {
+                let heading = stripped.trim_start_matches('#').trim_start();
+                lines.push(Line::from(Span::styled(heading.to_string(), heading_style)));
+                continue;
+            }
+            if is_markdown {
+                let spans = Self::format_inline_markdown_spans(raw_line, text_style);
+                lines.push(Line::from(spans));
+            } else {
+                lines.push(Line::from(Span::styled(raw_line.to_string(), text_style)));
+            }
+        }
+        lines
+    }
+
+    fn completion_item_inner_width(item: &CompletionItem) -> usize {
+        let label_detail_w = item
+            .label_details
+            .as_ref()
+            .and_then(|ld| ld.detail.as_deref())
+            .map(|d| d.width())
+            .unwrap_or(0);
+        let detail_w = Self::completion_inline_detail(item)
+            .map(|d| d.width().min(28) + 2)
+            .unwrap_or(0);
+        // 1 left pad + 3 badge + 1 space + label + label_details + detail + 1 right pad
+        1 + 3 + 1 + item.label.width() + label_detail_w + detail_w + 1
+    }
+
+    fn compute_completion_popup_inner_width(
+        items: &[CompletionItem],
+        indices: &[usize],
+    ) -> usize {
+        indices
+            .iter()
+            .filter_map(|&idx| items.get(idx))
+            .map(Self::completion_item_inner_width)
+            .max()
+            .unwrap_or(18)
+            .clamp(22, 62)
+    }
+
     fn draw_completion_popup(
         &self,
         frame: &mut Frame,
@@ -888,27 +1563,30 @@ impl App {
         if completion.filtered_indices.is_empty() {
             return;
         }
-        const MAX_VISIBLE: usize = 8;
+        const MAX_VISIBLE: usize = 10;
+        let surface_bg = Color::Rgb(24, 28, 36);
+        let selected_bg = Color::Rgb(42, 68, 112);
+        let border_color = Color::Rgb(86, 126, 184);
+        let prefix = self.identifier_prefix_at_cursor();
+        let prefix_lower: String = prefix.chars().flat_map(|c| c.to_lowercase()).collect();
+
         let visible_count = completion.filtered_indices.len().min(MAX_VISIBLE);
-        let popup_height = (visible_count as u16) + 2;
-        let max_label_width = completion
-            .filtered_indices
-            .iter()
-            .skip(completion.scroll_offset)
-            .take(visible_count)
-            .filter_map(|&idx| completion.all_items.get(idx))
-            .map(|item| {
-                let detail_len = item
-                    .detail
-                    .as_ref()
-                    .map(|d| d.width() + 2)
-                    .unwrap_or(0);
-                item.label.width() + detail_len
-            })
-            .max()
-            .unwrap_or(10)
-            .clamp(16, 56) as u16;
-        let popup_width = (max_label_width + 4).min(area.width);
+        let popup_height = (visible_count as u16 + 2).min(area.height);
+
+        let max_inner_width = self.completion_popup_inner_width.unwrap_or_else(|| {
+            completion
+                .filtered_indices
+                .iter()
+                .skip(completion.scroll_offset)
+                .take(visible_count)
+                .filter_map(|&idx| completion.all_items.get(idx))
+                .map(Self::completion_item_inner_width)
+                .max()
+                .unwrap_or(18)
+                .clamp(22, 62)
+        }) as u16;
+        let popup_width = (max_inner_width + 2).min(area.width);
+        let inner_width = popup_width.saturating_sub(2) as usize;
 
         let cursor_x = text_area.x + self.column_number as u16;
         let cursor_y = text_area.y + self.row_number as u16;
@@ -920,7 +1598,7 @@ impl App {
             cursor_y.saturating_sub(popup_height)
         };
 
-        let popup_rect = Rect::new(x, y, popup_width, popup_height.min(area.height));
+        let popup_rect = Rect::new(x, y, popup_width, popup_height);
         let items: Vec<ListItem> = completion
             .filtered_indices
             .iter()
@@ -929,14 +1607,911 @@ impl App {
             .take(visible_count)
             .filter_map(|(vis_idx, &item_idx)| {
                 let item = completion.all_items.get(item_idx)?;
-                let mut spans = vec![Span::raw(&item.label)];
-                if let Some(ref detail) = item.detail {
+                let is_selected = vis_idx == completion.selected;
+                let deprecated = Self::is_completion_deprecated(item);
+                let row_bg = if is_selected { selected_bg } else { surface_bg };
+                let (badge, badge_color) = Self::completion_kind_badge(item.kind);
+                let mut base_fg = if is_selected {
+                    Color::White
+                } else {
+                    Color::Rgb(220, 226, 236)
+                };
+                let mut label_style = Style::default().bg(row_bg).fg(base_fg);
+                if deprecated {
+                    base_fg = Color::DarkGray;
+                    label_style = Style::default()
+                        .bg(row_bg)
+                        .fg(base_fg)
+                        .add_modifier(Modifier::CROSSED_OUT);
+                } else if is_selected {
+                    label_style = label_style.add_modifier(Modifier::BOLD);
+                }
+
+                let mut spans = vec![
+                    Span::styled(" ", Style::default().bg(row_bg)),
+                    Span::styled(
+                        badge,
+                        Style::default()
+                            .bg(row_bg)
+                            .fg(badge_color)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(" ", Style::default().bg(row_bg)),
+                ];
+
+                let mut used_width = 5usize;
+                let label_lower: String =
+                    item.label.chars().flat_map(|c| c.to_lowercase()).collect();
+                if !deprecated && !prefix_lower.is_empty() && label_lower.starts_with(&prefix_lower)
+                {
+                    let match_chars = prefix.chars().count();
+                    let split_byte = item
+                        .label
+                        .char_indices()
+                        .nth(match_chars)
+                        .map(|(idx, _)| idx)
+                        .unwrap_or(item.label.len());
+                    let highlight_fg = if is_selected {
+                        Color::Yellow
+                    } else {
+                        Color::Cyan
+                    };
                     spans.push(Span::styled(
-                        format!("  {}", detail),
+                        &item.label[..split_byte],
+                        Style::default()
+                            .bg(row_bg)
+                            .fg(highlight_fg)
+                            .add_modifier(Modifier::BOLD),
+                    ));
+                    if split_byte < item.label.len() {
+                        spans.push(Span::styled(&item.label[split_byte..], label_style));
+                    }
+                } else {
+                    spans.push(Span::styled(&item.label, label_style));
+                }
+                used_width += item.label.width();
+
+                if let Some(ref ld) = item.label_details
+                    && let Some(ref ld_detail) = ld.detail
+                    && !ld_detail.is_empty()
+                {
+                    let muted = Style::default()
+                        .bg(row_bg)
+                        .fg(if is_selected {
+                            Color::Rgb(200, 212, 232)
+                        } else {
+                            Color::Rgb(128, 138, 156)
+                        });
+                    spans.push(Span::styled(ld_detail.as_str(), muted));
+                    used_width += ld_detail.width();
+                }
+
+                if let Some(detail) = Self::completion_inline_detail(item) {
+                    let max_detail_w = inner_width.saturating_sub(used_width + 3).min(28);
+                    if max_detail_w >= 4 {
+                        let (shown, shown_w) = detail.unicode_truncate(max_detail_w);
+                        let pad = inner_width.saturating_sub(used_width + shown_w + 1).max(1);
+                        let detail_fg = if is_selected {
+                            Color::Rgb(190, 206, 230)
+                        } else {
+                            Color::Rgb(118, 128, 146)
+                        };
+                        spans.push(Span::styled(" ".repeat(pad), Style::default().bg(row_bg)));
+                        spans.push(Span::styled(
+                            shown.to_string(),
+                            Style::default().bg(row_bg).fg(detail_fg),
+                        ));
+                    }
+                }
+
+                Some(ListItem::new(Line::from(spans)).style(Style::default().bg(row_bg)))
+            })
+            .collect();
+
+        let title = format!(
+            " Completions ({}/{}) ",
+            completion.selected + 1,
+            completion.filtered_indices.len()
+        );
+        let list = List::new(items).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(border_color))
+                .title(Span::styled(
+                    title,
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                ))
+                .style(Style::default().bg(surface_bg)),
+        );
+        frame.render_widget(Clear, popup_rect);
+        frame.render_widget(list, popup_rect);
+
+        self.draw_completion_doc_pane(frame, area, popup_rect, completion);
+    }
+
+    fn draw_completion_doc_pane(
+        &self,
+        frame: &mut Frame,
+        area: Rect,
+        popup_rect: Rect,
+        completion: &CompletionState,
+    ) {
+        let Some(&item_idx) = completion.filtered_indices.get(completion.selected) else {
+            return;
+        };
+        let Some(item) = completion.all_items.get(item_idx) else {
+            return;
+        };
+        let is_resolving = completion.pending_resolve_idx == Some(item_idx);
+        let show_loading = is_resolving
+            && self
+                .completion_resolve_started_at
+                .is_some_and(|started| started.elapsed() >= DOC_LOADING_DELAY);
+        if item.documentation.is_none() && item.detail.is_none() && !show_loading {
+            return;
+        }
+
+        let surface_bg = Color::Rgb(24, 28, 36);
+        let border_color = Color::Rgb(86, 126, 184);
+
+        let area_right = area.x + area.width;
+        let area_bottom = area.y + area.height;
+        let space_right = area_right.saturating_sub(popup_rect.x + popup_rect.width);
+        let space_left = popup_rect.x.saturating_sub(area.x);
+        let space_below = area_bottom.saturating_sub(popup_rect.y + popup_rect.height);
+        let space_above = popup_rect.y.saturating_sub(area.y);
+
+        let doc_rect = if space_right >= 28 {
+            let width = space_right.min(54);
+            let height = (area_bottom.saturating_sub(popup_rect.y))
+                .min(18)
+                .max(popup_rect.height.min(area_bottom.saturating_sub(popup_rect.y)));
+            Rect::new(popup_rect.x + popup_rect.width, popup_rect.y, width, height)
+        } else if space_left >= 28 {
+            let width = space_left.min(54);
+            let height = (area_bottom.saturating_sub(popup_rect.y))
+                .min(18)
+                .max(popup_rect.height.min(area_bottom.saturating_sub(popup_rect.y)));
+            Rect::new(popup_rect.x.saturating_sub(width), popup_rect.y, width, height)
+        } else if space_below >= 5 {
+            let height = space_below.min(10);
+            Rect::new(popup_rect.x, popup_rect.y + popup_rect.height, popup_rect.width.max(36).min(area_right.saturating_sub(popup_rect.x)), height)
+        } else if space_above >= 5 {
+            let height = space_above.min(10);
+            Rect::new(popup_rect.x, popup_rect.y.saturating_sub(height), popup_rect.width.max(36).min(area_right.saturating_sub(popup_rect.x)), height)
+        } else {
+            return;
+        };
+
+        let inner_width = doc_rect.width.saturating_sub(2) as usize;
+        let (badge, badge_color) = Self::completion_kind_badge(item.kind);
+        let mut lines: Vec<Line<'static>> = Vec::new();
+
+        // Header line with badge + label
+        lines.push(Line::from(vec![
+            Span::styled(
+                badge,
+                Style::default()
+                    .fg(badge_color)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" "),
+            Span::styled(
+                item.label.clone(),
+                Style::default()
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]));
+
+        // Signature / detail line
+        if let Some(ref detail) = item.detail
+            && !detail.is_empty()
+        {
+            lines.push(Line::from(Span::styled(
+                detail.clone(),
+                Style::default().fg(Color::Rgb(155, 208, 255)),
+            )));
+        }
+
+        // Divider + body
+        if let Some(ref doc) = item.documentation {
+            if inner_width > 0 {
+                lines.push(Line::from(Span::styled(
+                    "─".repeat(inner_width),
+                    Style::default().fg(Color::Rgb(60, 72, 92)),
+                )));
+            }
+            lines.extend(Self::format_doc_lines(doc));
+        } else if show_loading {
+            if inner_width > 0 {
+                lines.push(Line::from(Span::styled(
+                    "─".repeat(inner_width),
+                    Style::default().fg(Color::Rgb(60, 72, 92)),
+                )));
+            }
+            lines.push(Line::from(Span::styled(
+                "Loading documentation...",
+                Style::default()
+                    .fg(Color::DarkGray)
+                    .add_modifier(Modifier::ITALIC),
+            )));
+        }
+
+        let paragraph = Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .scroll((completion.doc_scroll, 0))
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(border_color))
+                    .title(Span::styled(
+                        " Docs ",
+                        Style::default()
+                            .fg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD),
+                    ))
+                    .style(Style::default().bg(surface_bg)),
+            );
+        frame.render_widget(Clear, doc_rect);
+        frame.render_widget(paragraph, doc_rect);
+    }
+
+    fn set_lsp_status(&mut self, message: impl Into<String>, severity: MessageType) {
+        let message = message.into();
+        self.lsp_status_message = Some((message.clone(), severity));
+        self.server_logs.push(ServerLog { message, severity });
+    }
+
+    fn request_code_actions(&mut self) {
+        if !self.document_opened {
+            self.set_lsp_status("LSP not ready", MessageType::Warning);
+            return;
+        }
+        let Some(ref tx) = self.to_lsp_tx else {
+            self.set_lsp_status("LSP not ready", MessageType::Warning);
+            return;
+        };
+        let Some(ref uri) = self.document_uri else {
+            self.set_lsp_status("No document URI", MessageType::Warning);
+            return;
+        };
+        if let Some(ref caps) = self.server_capabilities
+            && matches!(
+                caps.code_action_provider,
+                None | Some(CodeActionProvider::Bool(false))
+            )
+        {
+            self.set_lsp_status("Code actions not supported by server", MessageType::Warning);
+            return;
+        }
+
+        let range = if let Some(byte_range) = self.visual_selection_range() {
+            LspRange::new(
+                self.byte_offset_to_lsp_position(byte_range.start),
+                self.byte_offset_to_lsp_position(byte_range.end),
+            )
+        } else {
+            let pos = self.byte_offset_to_lsp_position(self.index);
+            LspRange::new(pos, pos)
+        };
+
+        let diagnostics: Vec<Diagnostic> = self
+            .diagnostics
+            .iter()
+            .filter(|d| d.range.start.line <= range.end.line && d.range.end.line >= range.start.line)
+            .cloned()
+            .collect();
+
+        let params = CodeActionParams {
+            text_document: TextDocumentIdentifier { uri: uri.clone() },
+            range,
+            context: CodeActionContext {
+                diagnostics,
+                only: None,
+                trigger_kind: Some(CodeActionTriggerKind::Invoked),
+            },
+            work_done_progress_params: WorkDoneProgressParams::default(),
+            partial_result_params: PartialResultParams::default(),
+        };
+
+        self.code_actions = CodeActionUiState::Pending {
+            version: self.document_version,
+            resolving: false,
+        };
+        let _ = tx.send(ToLspMessage::Request {
+            method: "textDocument/codeAction".to_string(),
+            params: serde_json::to_value(params).unwrap(),
+            kind: LspRequestKind::CodeAction,
+        });
+        self.set_lsp_status("Requesting code actions...", MessageType::Info);
+    }
+
+    fn request_formatting(&mut self) {
+        if !self.document_opened {
+            self.set_lsp_status("LSP not ready", MessageType::Warning);
+            return;
+        }
+        let Some(ref tx) = self.to_lsp_tx else {
+            self.set_lsp_status("LSP not ready", MessageType::Warning);
+            return;
+        };
+        let Some(ref uri) = self.document_uri else {
+            self.set_lsp_status("No document URI", MessageType::Warning);
+            return;
+        };
+        if let Some(ref caps) = self.server_capabilities
+            && matches!(
+                caps.document_formatting_provider,
+                None | Some(DocumentFormattingProvider::Bool(false))
+            )
+        {
+            self.set_lsp_status("Formatting not supported by server", MessageType::Warning);
+            return;
+        }
+
+        let params = DocumentFormattingParams {
+            text_document: TextDocumentIdentifier { uri: uri.clone() },
+            options: FormattingOptions {
+                tab_size: 4,
+                insert_spaces: true,
+                trim_trailing_whitespace: Some(true),
+                insert_final_newline: None,
+                trim_final_newlines: None,
+            },
+            work_done_progress_params: WorkDoneProgressParams::default(),
+        };
+
+        self.formatting_pending_version = Some(self.document_version);
+        let _ = tx.send(ToLspMessage::Request {
+            method: "textDocument/formatting".to_string(),
+            params: serde_json::to_value(params).unwrap(),
+            kind: LspRequestKind::Formatting,
+        });
+        self.set_lsp_status("Formatting...", MessageType::Info);
+    }
+
+    fn handle_lsp_code_actions(&mut self, actions: Vec<CodeActionResponse>) {
+        let pending_version = match self.code_actions {
+            CodeActionUiState::Pending {
+                version,
+                resolving: false,
+            } => version,
+            _ => return,
+        };
+        if pending_version != self.document_version || !matches!(self.mode, Mode::Normal | Mode::Visual)
+        {
+            self.code_actions = CodeActionUiState::Closed;
+            return;
+        }
+        if actions.is_empty() {
+            self.code_actions = CodeActionUiState::Closed;
+            let msg = if self.lsp_progress.is_empty() {
+                "No code actions available"
+            } else {
+                "No code actions yet (LSP still indexing...)"
+            };
+            self.set_lsp_status(msg, MessageType::Info);
+            return;
+        }
+        let selected = actions
+            .iter()
+            .position(|a| Self::code_action_disabled_reason(a).is_none())
+            .unwrap_or(0);
+        self.lsp_status_message = None;
+        self.code_actions = CodeActionUiState::Open(CodeActionState {
+            actions,
+            selected,
+            scroll_offset: 0,
+            version: pending_version,
+        });
+    }
+
+    fn handle_lsp_code_action_resolved(&mut self, action: CodeAction) {
+        let pending_version = match self.code_actions {
+            CodeActionUiState::Pending {
+                version,
+                resolving: true,
+            } => version,
+            _ => return,
+        };
+        self.code_actions = CodeActionUiState::Closed;
+        if pending_version != self.document_version {
+            self.set_lsp_status("Code action discarded (buffer changed)", MessageType::Warning);
+            return;
+        }
+        self.execute_code_action(action);
+    }
+
+    fn handle_lsp_formatting_edits(&mut self, edits: Vec<TextEdit>) {
+        let Some(pending_version) = self.formatting_pending_version.take() else {
+            return;
+        };
+        if pending_version != self.document_version {
+            self.set_lsp_status("Formatting discarded (buffer changed)", MessageType::Warning);
+            return;
+        }
+        if edits.is_empty() {
+            self.set_lsp_status("Already formatted", MessageType::Info);
+            return;
+        }
+        if self.apply_text_edits(&edits, true) {
+            self.set_lsp_status("Formatted", MessageType::Info);
+        } else {
+            self.set_lsp_status("Already formatted", MessageType::Info);
+        }
+    }
+
+    fn apply_selected_code_action(&mut self) {
+        let old = std::mem::replace(&mut self.code_actions, CodeActionUiState::Closed);
+        let CodeActionUiState::Open(state) = old else {
+            return;
+        };
+        if state.version != self.document_version {
+            self.set_lsp_status("Code action discarded (buffer changed)", MessageType::Warning);
+            return;
+        }
+        let Some(action) = state.actions.into_iter().nth(state.selected) else {
+            return;
+        };
+        if let Some(reason) = Self::code_action_disabled_reason(&action) {
+            let msg = format!("Action disabled: {reason}");
+            self.set_lsp_status(msg, MessageType::Warning);
+            return;
+        }
+        match action {
+            CodeActionResponse::Command(cmd) => {
+                self.execute_lsp_command(&cmd);
+            }
+            CodeActionResponse::CodeAction(ca) => {
+                if ca.edit.is_none() && ca.command.is_none() && ca.data.is_some() {
+                    if let Some(ref tx) = self.to_lsp_tx {
+                        self.code_actions = CodeActionUiState::Pending {
+                            version: self.document_version,
+                            resolving: true,
+                        };
+                        let _ = tx.send(ToLspMessage::Request {
+                            method: "codeAction/resolve".to_string(),
+                            params: serde_json::to_value(&ca).unwrap(),
+                            kind: LspRequestKind::CodeActionResolve,
+                        });
+                    }
+                } else {
+                    self.execute_code_action(ca);
+                }
+            }
+        }
+    }
+
+    fn execute_code_action(&mut self, action: CodeAction) {
+        let title = action.title;
+        if let Some(ref edit) = action.edit {
+            self.apply_workspace_edit(edit);
+        }
+        if let Some(ref cmd) = action.command {
+            self.execute_lsp_command(cmd);
+        } else if self.lsp_status_message.is_none() {
+            self.set_lsp_status(format!("Applied: {title}"), MessageType::Info);
+        }
+    }
+
+    fn execute_lsp_command(&mut self, command: &Command) {
+        let Some(ref tx) = self.to_lsp_tx else {
+            self.set_lsp_status("LSP not ready", MessageType::Warning);
+            return;
+        };
+        let params = ExecuteCommandParams {
+            command: command.command.clone(),
+            arguments: command.arguments.clone(),
+            work_done_progress_params: WorkDoneProgressParams::default(),
+        };
+        let _ = tx.send(ToLspMessage::Request {
+            method: "workspace/executeCommand".to_string(),
+            params: serde_json::to_value(params).unwrap(),
+            kind: LspRequestKind::ExecuteCommand,
+        });
+        self.set_lsp_status(format!("Running: {}", command.title), MessageType::Info);
+    }
+
+    fn apply_workspace_edit(&mut self, edit: &WorkspaceEdit) {
+        let Some(doc_uri) = self.document_uri.clone() else {
+            return;
+        };
+        let mut current_edits: Vec<TextEdit> = Vec::new();
+        let mut skipped_other_files = 0usize;
+        let mut skipped_file_ops = 0usize;
+        let mut version_mismatch = false;
+
+        if let Some(ref doc_changes) = edit.document_changes {
+            for change in doc_changes {
+                match change {
+                    DocumentChange::TextDocumentEdit(tde) => {
+                        if tde.text_document.text_document_identifier.uri == doc_uri {
+                            if tde
+                                .text_document
+                                .version
+                                .is_some_and(|v| v != self.document_version)
+                            {
+                                version_mismatch = true;
+                                continue;
+                            }
+                            for e in &tde.edits {
+                                match e {
+                                    Edit::TextEdit(te) => current_edits.push(te.clone()),
+                                    Edit::AnnotatedTextEdit(ate) => {
+                                        current_edits.push(ate.text_edit.clone())
+                                    }
+                                    Edit::SnippetTextEdit(_) => {}
+                                }
+                            }
+                        } else {
+                            skipped_other_files += 1;
+                        }
+                    }
+                    DocumentChange::CreateFile(_)
+                    | DocumentChange::RenameFile(_)
+                    | DocumentChange::DeleteFile(_) => {
+                        skipped_file_ops += 1;
+                    }
+                }
+            }
+        } else if let Some(ref changes) = edit.changes {
+            for (uri, file_edits) in changes {
+                if *uri == doc_uri {
+                    current_edits.extend(file_edits.iter().cloned());
+                } else {
+                    skipped_other_files += 1;
+                }
+            }
+        }
+
+        if version_mismatch {
+            self.set_lsp_status("Code action discarded (buffer changed)", MessageType::Warning);
+            return;
+        }
+        if !current_edits.is_empty() {
+            self.apply_text_edits(&current_edits, false);
+        }
+        if skipped_other_files > 0 || skipped_file_ops > 0 {
+            self.set_lsp_status(
+                format!(
+                    "Applied current file edits (skipped {skipped_other_files} other file(s), {skipped_file_ops} file op(s))"
+                ),
+                MessageType::Warning,
+            );
+        }
+    }
+
+    fn apply_text_edits(&mut self, edits: &[TextEdit], preserve_line_col: bool) -> bool {
+        if edits.is_empty() {
+            return false;
+        }
+        let mut byte_edits: Vec<(usize, usize, &str)> = edits
+            .iter()
+            .map(|e| {
+                let mut start = self.lsp_position_to_byte_offset(e.range.start);
+                let mut end = self.lsp_position_to_byte_offset(e.range.end);
+                if end < start {
+                    std::mem::swap(&mut start, &mut end);
+                }
+                (start, end, e.new_text.as_str())
+            })
+            .collect();
+
+        byte_edits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+
+        // Reject overlapping edits rather than corrupting the buffer.
+        for pair in byte_edits.windows(2) {
+            if pair[1].1 > pair[0].0 {
+                self.set_lsp_status("Overlapping LSP edits rejected", MessageType::Error);
+                return false;
+            }
+        }
+
+        let mut existing = String::new();
+        byte_edits.retain(|&(start, end, new_text)| {
+            if start == end && new_text.is_empty() {
+                return false;
+            }
+            if end - start == new_text.len() {
+                existing.clear();
+                self.piece_tree.get_sub_text(&mut existing, start, end - start);
+                if existing == new_text {
+                    return false;
+                }
+            }
+            true
+        });
+
+        if byte_edits.is_empty() {
+            return false;
+        }
+
+        let orig_cursor = self.index;
+        let orig_line = self.current_hard_line();
+        let orig_col = self.line_column;
+        let orig_top_line = self.top_visible_line.hard_line_info.hard_line_no;
+
+        let min_start = byte_edits.iter().map(|&(s, _, _)| s).min().unwrap();
+        let max_old_end = byte_edits.iter().map(|&(_, e, _)| e).max().unwrap();
+        let total_delta: isize = byte_edits
+            .iter()
+            .map(|&(s, e, t)| t.len() as isize - (e - s) as isize)
+            .sum();
+        let max_new_end = (max_old_end as isize + total_delta).max(min_start as isize) as usize;
+        let batch_byte_edit = ByteEdit {
+            start_byte: min_start,
+            old_end_byte: max_old_end,
+            new_end_byte: max_new_end,
+        };
+
+        self.undo_states.push(self.snapshot(batch_byte_edit));
+        self.redo_states.clear();
+
+        self.piece_tree.batch_edit(|tree| {
+            for &(start, end, new_text) in &byte_edits {
+                if end > start {
+                    tree.delete(start, end - start);
+                }
+                if !new_text.is_empty() {
+                    tree.insert(new_text, start);
+                }
+            }
+        });
+
+        let new_total_lines = self.piece_tree.get_line_feed_count() + 1;
+        let new_tree_len = self.piece_tree.get_tree_len();
+
+        let (new_cursor, target_line) = if preserve_line_col {
+            let line = orig_line.min(new_total_lines.saturating_sub(1));
+            let line_start = self.piece_tree.get_start_offset_of_a_line(line);
+            let mut line_text = String::new();
+            self.piece_tree.get_line_text(line, &mut line_text);
+            let trimmed = line_text.trim_end_matches(&['\r', '\n'][..]);
+            let (prefix, _) = trimmed.unicode_truncate(orig_col);
+            let mut cursor = line_start + prefix.len();
+            if !matches!(self.mode, Mode::Insert) && cursor == line_start + trimmed.len() && !trimmed.is_empty() {
+                cursor = line_start + trimmed.floor_char_boundary(trimmed.len().saturating_sub(1));
+            }
+            (cursor.min(new_tree_len), line)
+        } else {
+            let mut shift: isize = 0;
+            let mut cursor = orig_cursor;
+            for &(start, end, new_text) in byte_edits.iter().rev() {
+                if end <= orig_cursor {
+                    shift += new_text.len() as isize - (end - start) as isize;
+                    cursor = (orig_cursor as isize + shift).max(0) as usize;
+                } else if start < orig_cursor {
+                    cursor = ((start + new_text.len()) as isize + shift).max(0) as usize;
+                    break;
+                } else {
+                    break;
+                }
+            }
+            let cursor = cursor.min(new_tree_len);
+            let line = self.byte_offset_to_lsp_position(cursor).line as usize;
+            (cursor, line)
+        };
+
+        let clamped_top = orig_top_line.min(new_total_lines.saturating_sub(1));
+        let new_top_line = get_new_top_line(
+            clamped_top as i32,
+            self.window_height as i32,
+            target_line as i32,
+            0,
+        );
+
+        self.buffer_start_index = self.piece_tree.get_start_offset_of_a_line(new_top_line);
+        self.top_visible_line = TopVisibleLine {
+            pos_into_render_lines: 0,
+            hard_line_info: HardLineInfo {
+                start_idx_in_global_buf: self.buffer_start_index,
+                hard_line_no: new_top_line,
+                pos_into_render_lines: 0,
+            },
+        };
+        self.refresh_content_for_current_visible_window();
+        self.index = new_cursor;
+        while self.index >= self.buffer_start_index + self.buffer.len()
+            && self.top_visible_line.hard_line_info.hard_line_no + self.no_of_hard_lines_queried
+                < new_total_lines
+        {
+            self.request_more_lines();
+        }
+        self.compute_position_from_index_due_to_insertion();
+        self.compute_new_horizontal_start_line();
+
+        self.reparse_syntax_tree(batch_byte_edit);
+        self.lsp_did_change_full();
+        true
+    }
+
+    fn code_action_title(action: &CodeActionResponse) -> &str {
+        match action {
+            CodeActionResponse::Command(cmd) => cmd.title.as_str(),
+            CodeActionResponse::CodeAction(ca) => ca.title.as_str(),
+        }
+    }
+
+    fn code_action_kind_label(action: &CodeActionResponse) -> Option<&str> {
+        let CodeActionResponse::CodeAction(ca) = action else {
+            return Some("command");
+        };
+        match ca.kind.as_ref()? {
+            CodeActionKind::Empty => None,
+            CodeActionKind::QuickFix => Some("quickfix"),
+            CodeActionKind::Refactor => Some("refactor"),
+            CodeActionKind::RefactorExtract => Some("refactor.extract"),
+            CodeActionKind::RefactorInline => Some("refactor.inline"),
+            CodeActionKind::RefactorMove => Some("refactor.move"),
+            CodeActionKind::RefactorRewrite => Some("refactor.rewrite"),
+            CodeActionKind::Source => Some("source"),
+            CodeActionKind::SourceOrganizeImports => Some("source.organizeImports"),
+            CodeActionKind::SourceFixAll => Some("source.fixAll"),
+            CodeActionKind::Notebook => Some("notebook"),
+            CodeActionKind::Custom(s) => Some(s.as_ref()),
+        }
+    }
+
+    fn code_action_disabled_reason(action: &CodeActionResponse) -> Option<&str> {
+        match action {
+            CodeActionResponse::CodeAction(ca) => ca.disabled.as_ref().map(|d| d.reason.as_str()),
+            CodeActionResponse::Command(_) => None,
+        }
+    }
+
+    fn is_code_action_preferred(action: &CodeActionResponse) -> bool {
+        matches!(action, CodeActionResponse::CodeAction(ca) if ca.is_preferred == Some(true))
+    }
+
+    fn cancel_pending_code_actions(&mut self) {
+        let cancel_kind = match self.code_actions {
+            CodeActionUiState::Pending {
+                resolving: false, ..
+            } => LspRequestKind::CodeAction,
+            CodeActionUiState::Pending {
+                resolving: true, ..
+            } => LspRequestKind::CodeActionResolve,
+            _ => return,
+        };
+        self.code_actions = CodeActionUiState::Closed;
+        if let Some(ref tx) = self.to_lsp_tx {
+            let _ = tx.send(ToLspMessage::Cancel(cancel_kind));
+        }
+        self.lsp_status_message = None;
+    }
+
+    fn draw_code_actions_loading_popup(&self, frame: &mut Frame, area: Rect, resolving: bool) {
+        let loading_text = if resolving {
+            "Applying code action..."
+        } else {
+            "Loading code actions..."
+        };
+        let mut lines = vec![Line::from(Span::styled(
+            loading_text,
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ))];
+        if let Some(item) = self.lsp_progress.first() {
+            lines.push(Line::from(Span::styled(
+                Self::format_progress_item(item),
+                Style::default().fg(Color::DarkGray),
+            )));
+        }
+        lines.push(Line::from(Span::styled(
+            "Press Esc to cancel",
+            Style::default().fg(Color::DarkGray),
+        )));
+
+        let max_line_w = lines
+            .iter()
+            .map(|l| l.width())
+            .max()
+            .unwrap_or(24)
+            .clamp(26, 60) as u16;
+        let popup_width = (max_line_w + 4).min(area.width);
+        let popup_height = (lines.len() as u16 + 2).min(area.height);
+        let x = area.x + (area.width.saturating_sub(popup_width)) / 2;
+        let y = area.y + (area.height.saturating_sub(popup_height)) / 2;
+        let popup_rect = Rect::new(x, y, popup_width, popup_height);
+
+        let widget = Paragraph::new(lines)
+            .alignment(Alignment::Center)
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(Color::Cyan))
+                    .title(" Code Actions ")
+                    .style(Style::default().bg(Color::Rgb(24, 28, 36))),
+            );
+        frame.render_widget(Clear, popup_rect);
+        frame.render_widget(widget, popup_rect);
+    }
+
+    fn draw_code_actions_popup(&self, frame: &mut Frame, area: Rect, state: &CodeActionState) {
+        if state.actions.is_empty() {
+            return;
+        }
+        const MAX_VISIBLE: usize = 10;
+        let visible_count = state.actions.len().min(MAX_VISIBLE);
+        let popup_height = (visible_count as u16 + 2).min(area.height);
+
+        let max_row_width = state
+            .actions
+            .iter()
+            .skip(state.scroll_offset)
+            .take(visible_count)
+            .map(|action| {
+                let kind_w = Self::code_action_kind_label(action)
+                    .map(|k| k.width() + 3)
+                    .unwrap_or(0);
+                let title_w = Self::code_action_title(action).width();
+                let pref_w = if Self::is_code_action_preferred(action) {
+                    2
+                } else {
+                    0
+                };
+                let disabled_w = Self::code_action_disabled_reason(action)
+                    .map(|r| r.width() + 13)
+                    .unwrap_or(0);
+                kind_w + title_w + pref_w + disabled_w
+            })
+            .max()
+            .unwrap_or(24)
+            .clamp(28, 76) as u16;
+        let popup_width = (max_row_width + 4).min(area.width);
+
+        let x = area.x + (area.width.saturating_sub(popup_width)) / 2;
+        let y = area.y + (area.height.saturating_sub(popup_height)) / 2;
+        let popup_rect = Rect::new(x, y, popup_width, popup_height);
+
+        let items: Vec<ListItem> = state
+            .actions
+            .iter()
+            .enumerate()
+            .skip(state.scroll_offset)
+            .take(visible_count)
+            .map(|(idx, action)| {
+                let is_selected = idx == state.selected;
+                let disabled = Self::code_action_disabled_reason(action);
+                let mut spans = Vec::new();
+                if let Some(kind) = Self::code_action_kind_label(action) {
+                    let kind_color = if is_selected {
+                        Color::Cyan
+                    } else if kind.starts_with("quickfix") {
+                        Color::Yellow
+                    } else if kind.starts_with("refactor") {
+                        Color::Magenta
+                    } else {
+                        Color::Cyan
+                    };
+                    spans.push(Span::styled(
+                        format!("[{kind}] "),
+                        Style::default().fg(kind_color),
+                    ));
+                }
+                let title_style = if disabled.is_some() {
+                    Style::default().fg(Color::DarkGray)
+                } else {
+                    Style::default()
+                };
+                spans.push(Span::styled(Self::code_action_title(action), title_style));
+                if Self::is_code_action_preferred(action) {
+                    spans.push(Span::styled(
+                        " *",
+                        Style::default().fg(Color::Green),
+                    ));
+                }
+                if let Some(reason) = disabled {
+                    spans.push(Span::styled(
+                        format!(" (disabled: {reason})"),
                         Style::default().fg(Color::DarkGray),
                     ));
                 }
-                let style = if vis_idx == completion.selected {
+                let row_style = if is_selected {
                     Style::default()
                         .bg(Color::Blue)
                         .fg(Color::White)
@@ -944,21 +2519,22 @@ impl App {
                 } else {
                     Style::default()
                 };
-                Some(ListItem::new(Line::from(spans)).style(style))
+                ListItem::new(Line::from(spans)).style(row_style)
             })
             .collect();
 
+        let title = format!("Code Actions ({})", state.actions.len());
         let list = List::new(items).block(
             Block::default()
                 .borders(Borders::ALL)
-                .title("Completions")
+                .title(title)
                 .style(Style::default().bg(Color::Black)),
         );
         frame.render_widget(Clear, popup_rect);
         frame.render_widget(list, popup_rect);
     }
 
-    fn handle_lsp_progress(&mut self, token: ProgressToken, kind: LspProgressKind) {
+    fn handle_lsp_progress(&mut self, token: ProgressToken, kind: LspProgressKind) -> bool {
         match kind {
             LspProgressKind::Begin {
                 title,
@@ -966,9 +2542,13 @@ impl App {
                 percentage,
             } => {
                 if let Some(existing) = self.lsp_progress.iter_mut().find(|p| p.token == token) {
+                    let changed = existing.title != title
+                        || existing.message != message
+                        || existing.percentage != percentage;
                     existing.title = title;
                     existing.message = message;
                     existing.percentage = percentage;
+                    changed
                 } else {
                     self.lsp_progress.push(LspProgressItem {
                         token,
@@ -976,6 +2556,7 @@ impl App {
                         message,
                         percentage,
                     });
+                    true
                 }
             }
             LspProgressKind::Report {
@@ -983,16 +2564,24 @@ impl App {
                 percentage,
             } => {
                 if let Some(existing) = self.lsp_progress.iter_mut().find(|p| p.token == token) {
-                    if message.is_some() {
+                    let mut changed = false;
+                    if message.is_some() && existing.message != message {
                         existing.message = message;
+                        changed = true;
                     }
-                    if percentage.is_some() {
+                    if percentage.is_some() && existing.percentage != percentage {
                         existing.percentage = percentage;
+                        changed = true;
                     }
+                    changed
+                } else {
+                    false
                 }
             }
             LspProgressKind::End { message: _ } => {
+                let before = self.lsp_progress.len();
                 self.lsp_progress.retain(|p| p.token != token);
+                self.lsp_progress.len() != before
             }
         }
     }
@@ -1002,12 +2591,12 @@ impl App {
         uri: Uri,
         version: Option<i32>,
         mut diagnostics: Vec<Diagnostic>,
-    ) {
+    ) -> bool {
         if self.document_uri.as_ref() != Some(&uri) {
-            return;
+            return false;
         }
         if version.is_some_and(|v| v < self.document_version) {
-            return;
+            return false;
         }
         diagnostics.sort_by(|a, b| {
             a.range
@@ -1021,6 +2610,7 @@ impl App {
                 })
         });
         self.diagnostics = diagnostics;
+        true
     }
 
     fn diagnostic_severity_rank(severity: Option<DiagnosticSeverity>) -> u8 {
@@ -1172,16 +2762,39 @@ impl App {
         self.compute_new_horizontal_start_line();
     }
 
+    fn sanitize_single_line(text: &str) -> String {
+        let first = text
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or("");
+        first
+            .chars()
+            .filter_map(|ch| match ch {
+                '\t' => Some(' '),
+                c if c.is_control() => None,
+                c => Some(c),
+            })
+            .collect()
+    }
+
+    fn logs_footer_shows_server_logs(&self) -> bool {
+        self.lsp_status_message.is_none()
+            && self.lsp_progress.is_empty()
+            && self.diagnostic_at_cursor_or_line().is_none()
+    }
+
     fn format_progress_item(item: &LspProgressItem) -> String {
-        let mut out = item.title.clone();
+        let mut out = Self::sanitize_single_line(&item.title);
         if let Some(pct) = item.percentage {
             out.push_str(&format!(" {}%", pct));
         }
-        if let Some(ref msg) = item.message
-            && !msg.is_empty()
-        {
-            out.push_str(": ");
-            out.push_str(msg);
+        if let Some(ref msg) = item.message {
+            let clean_msg = Self::sanitize_single_line(msg);
+            if !clean_msg.is_empty() {
+                out.push_str(": ");
+                out.push_str(&clean_msg);
+            }
         }
         out
     }
@@ -1209,6 +2822,21 @@ impl App {
             }
         }
 
+        if let Some((ref msg, severity)) = self.lsp_status_message {
+            if !spans.is_empty() {
+                spans.push(Span::raw(" | "));
+            }
+            let color = match severity {
+                MessageType::Error => Color::Red,
+                MessageType::Warning => Color::Yellow,
+                MessageType::Info | MessageType::Log | MessageType::Custom(_) => Color::Green,
+                MessageType::Debug => Color::Blue,
+            };
+            let single_line_msg = Self::sanitize_single_line(msg);
+            spans.push(Span::styled(single_line_msg, Style::default().fg(color)));
+            return Line::from(spans);
+        }
+
         if self.lsp_progress.is_empty()
             && let Some(diag) = self.diagnostic_at_cursor_or_line()
         {
@@ -1217,7 +2845,7 @@ impl App {
             }
             let color = Self::diagnostic_color(diag.severity.unwrap_or(DiagnosticSeverity::Error));
             let msg_text = Self::diagnostic_message_text(diag);
-            let single_line_msg = msg_text.lines().next().unwrap_or(msg_text);
+            let single_line_msg = Self::sanitize_single_line(msg_text);
             spans.push(Span::styled(single_line_msg, Style::default().fg(color)));
             return Line::from(spans);
         }
@@ -1259,7 +2887,8 @@ impl App {
                 MessageType::Info | MessageType::Log | MessageType::Custom(_) => Color::Green,
                 MessageType::Debug => Color::Blue,
             };
-            spans.push(Span::styled(&log.message, Style::default().fg(color)));
+            let single_line_log = Self::sanitize_single_line(&log.message);
+            spans.push(Span::styled(single_line_log, Style::default().fg(color)));
         } else if spans.is_empty() && self.file_path.ends_with(".rs") {
             spans.push(Span::styled(
                 "LSP starting...",
@@ -1268,18 +2897,6 @@ impl App {
         }
 
         Line::from(spans)
-    }
-
-    fn handle_events_2(&mut self) -> io::Result<()> {
-        match event::read()? {
-            Event::Key(key) => self.handle_key_event(key)?,
-            Event::Paste(pasted_string) => {}
-            Event::Resize(width, height) => {
-                self.handle_resize(width, height);
-            }
-            _ => (),
-        }
-        Ok(())
     }
 
     fn handle_resize(&mut self, width: u16, height: u16) {
@@ -1446,6 +3063,54 @@ impl App {
         }
         match self.mode {
             Mode::Normal => {
+                if let CodeActionUiState::Open(ref mut state) = self.code_actions {
+                    const MAX_VISIBLE: usize = 10;
+                    match key.code {
+                        KeyCode::Down | KeyCode::Char('j') => {
+                            let len = state.actions.len();
+                            if len > 0 {
+                                state.selected = (state.selected + 1) % len;
+                                if state.selected < state.scroll_offset {
+                                    state.scroll_offset = state.selected;
+                                } else if state.selected >= state.scroll_offset + MAX_VISIBLE {
+                                    state.scroll_offset = state.selected - (MAX_VISIBLE - 1);
+                                }
+                            }
+                        }
+                        KeyCode::Up | KeyCode::Char('k') => {
+                            let len = state.actions.len();
+                            if len > 0 {
+                                state.selected = if state.selected == 0 {
+                                    len - 1
+                                } else {
+                                    state.selected - 1
+                                };
+                                if state.selected < state.scroll_offset {
+                                    state.scroll_offset = state.selected;
+                                } else if state.selected >= state.scroll_offset + MAX_VISIBLE {
+                                    state.scroll_offset = state.selected - (MAX_VISIBLE - 1);
+                                }
+                            }
+                        }
+                        KeyCode::Enter => {
+                            self.apply_selected_code_action();
+                        }
+                        KeyCode::Esc | KeyCode::Char('q') => {
+                            self.code_actions = CodeActionUiState::Closed;
+                        }
+                        _ => {}
+                    }
+                    return Ok(());
+                }
+                if matches!(self.code_actions, CodeActionUiState::Pending { .. }) {
+                    if matches!(key.code, KeyCode::Esc | KeyCode::Char('q')) {
+                        self.cancel_pending_code_actions();
+                    }
+                    return Ok(());
+                }
+                if !matches!(self.code_actions, CodeActionUiState::Pending { .. }) {
+                    self.lsp_status_message = None;
+                }
                 if let Some(op) = self.pending_operator.take() {
                     match (op, key.code) {
                         (PendingOperator::Delete, KeyCode::Char('d')) => {
@@ -1460,11 +3125,23 @@ impl App {
                         (PendingOperator::PrevBracket, KeyCode::Char('d')) => {
                             self.jump_to_diagnostic(false);
                         }
+                        (PendingOperator::Leader, KeyCode::Char('l')) => {
+                            self.pending_operator = Some(PendingOperator::LeaderLsp);
+                        }
+                        (PendingOperator::LeaderLsp, KeyCode::Char('a')) => {
+                            self.request_code_actions();
+                        }
+                        (PendingOperator::LeaderLsp, KeyCode::Char('f')) => {
+                            self.request_formatting();
+                        }
                         _ => {}
                     }
                     return Ok(());
                 }
                 match key.code {
+                    KeyCode::Char(' ') if key.modifiers.is_empty() => {
+                        self.pending_operator = Some(PendingOperator::Leader);
+                    }
                     KeyCode::Char('i') => {
                         self.mode = Mode::Insert;
                         execute!(std::io::stdout(), SetCursorStyle::BlinkingBar)?;
@@ -1533,57 +3210,127 @@ impl App {
                     _ => {}
                 }
             }
-            Mode::Visual => match key.code {
-                KeyCode::Esc | KeyCode::Char('v') => {
-                    self.mode = Mode::Normal;
-                }
-                KeyCode::Char('d') | KeyCode::Char('x') | KeyCode::Backspace => {
-                    if let Some(range) = self.visual_selection_range()
-                        && !range.is_empty()
-                    {
-                        self.delete(range.start, range.len());
+            Mode::Visual => {
+                if let CodeActionUiState::Open(ref mut state) = self.code_actions {
+                    const MAX_VISIBLE: usize = 10;
+                    match key.code {
+                        KeyCode::Down | KeyCode::Char('j') => {
+                            let len = state.actions.len();
+                            if len > 0 {
+                                state.selected = (state.selected + 1) % len;
+                                if state.selected < state.scroll_offset {
+                                    state.scroll_offset = state.selected;
+                                } else if state.selected >= state.scroll_offset + MAX_VISIBLE {
+                                    state.scroll_offset = state.selected - (MAX_VISIBLE - 1);
+                                }
+                            }
+                        }
+                        KeyCode::Up | KeyCode::Char('k') => {
+                            let len = state.actions.len();
+                            if len > 0 {
+                                state.selected = if state.selected == 0 {
+                                    len - 1
+                                } else {
+                                    state.selected - 1
+                                };
+                                if state.selected < state.scroll_offset {
+                                    state.scroll_offset = state.selected;
+                                } else if state.selected >= state.scroll_offset + MAX_VISIBLE {
+                                    state.scroll_offset = state.selected - (MAX_VISIBLE - 1);
+                                }
+                            }
+                        }
+                        KeyCode::Enter => {
+                            self.apply_selected_code_action();
+                            self.mode = Mode::Normal;
+                        }
+                        KeyCode::Esc | KeyCode::Char('q') => {
+                            self.code_actions = CodeActionUiState::Closed;
+                        }
+                        _ => {}
                     }
-                    self.mode = Mode::Normal;
+                    return Ok(());
                 }
-                KeyCode::Char('c') => {
-                    if let Some(range) = self.visual_selection_range()
-                        && !range.is_empty()
-                    {
-                        self.delete(range.start, range.len());
+                if matches!(self.code_actions, CodeActionUiState::Pending { .. }) {
+                    if matches!(key.code, KeyCode::Esc | KeyCode::Char('q')) {
+                        self.cancel_pending_code_actions();
                     }
-                    self.mode = Mode::Insert;
-                    execute!(std::io::stdout(), SetCursorStyle::BlinkingBar)?;
+                    return Ok(());
                 }
-                KeyCode::Char('y') => {
-                    if let Some(range) = self.visual_selection_range()
-                        && !range.is_empty()
-                    {
-                        self.yank_buffer.clear();
-                        self.piece_tree.get_sub_text(
-                            &mut self.yank_buffer,
-                            range.start,
-                            range.len(),
-                        );
+                if !matches!(self.code_actions, CodeActionUiState::Pending { .. }) {
+                    self.lsp_status_message = None;
+                }
+                if let Some(op) = self.pending_operator.take() {
+                    match (op, key.code) {
+                        (PendingOperator::Leader, KeyCode::Char('l')) => {
+                            self.pending_operator = Some(PendingOperator::LeaderLsp);
+                        }
+                        (PendingOperator::LeaderLsp, KeyCode::Char('a')) => {
+                            self.request_code_actions();
+                        }
+                        (PendingOperator::LeaderLsp, KeyCode::Char('f')) => {
+                            self.request_formatting();
+                            self.mode = Mode::Normal;
+                        }
+                        _ => {}
                     }
-                    self.mode = Mode::Normal;
+                    return Ok(());
                 }
-                KeyCode::Char(open @ ('(' | '[' | '{' | '"')) => {
-                    if let Some(close) = Self::matching_closing_pair(open) {
-                        self.surround_visual_selection(open, close);
+                match key.code {
+                    KeyCode::Char(' ') if key.modifiers.is_empty() => {
+                        self.pending_operator = Some(PendingOperator::Leader);
                     }
+                    KeyCode::Esc | KeyCode::Char('v') => {
+                        self.mode = Mode::Normal;
+                    }
+                    KeyCode::Char('d') | KeyCode::Char('x') | KeyCode::Backspace => {
+                        if let Some(range) = self.visual_selection_range()
+                            && !range.is_empty()
+                        {
+                            self.delete(range.start, range.len());
+                        }
+                        self.mode = Mode::Normal;
+                    }
+                    KeyCode::Char('c') => {
+                        if let Some(range) = self.visual_selection_range()
+                            && !range.is_empty()
+                        {
+                            self.delete(range.start, range.len());
+                        }
+                        self.mode = Mode::Insert;
+                        execute!(std::io::stdout(), SetCursorStyle::BlinkingBar)?;
+                    }
+                    KeyCode::Char('y') => {
+                        if let Some(range) = self.visual_selection_range()
+                            && !range.is_empty()
+                        {
+                            self.yank_buffer.clear();
+                            self.piece_tree.get_sub_text(
+                                &mut self.yank_buffer,
+                                range.start,
+                                range.len(),
+                            );
+                        }
+                        self.mode = Mode::Normal;
+                    }
+                    KeyCode::Char(open @ ('(' | '[' | '{' | '"')) => {
+                        if let Some(close) = Self::matching_closing_pair(open) {
+                            self.surround_visual_selection(open, close);
+                        }
+                    }
+                    KeyCode::Left
+                    | KeyCode::Right
+                    | KeyCode::PageDown
+                    | KeyCode::Up
+                    | KeyCode::Down
+                    | KeyCode::Home
+                    | KeyCode::End
+                    | KeyCode::Char('h' | 'j' | 'k' | 'l' | '0' | '$') => {
+                        self.handle_normal_navigation(key.code);
+                    }
+                    _ => {}
                 }
-                KeyCode::Left
-                | KeyCode::Right
-                | KeyCode::PageDown
-                | KeyCode::Up
-                | KeyCode::Down
-                | KeyCode::Home
-                | KeyCode::End
-                | KeyCode::Char('h' | 'j' | 'k' | 'l' | '0' | '$') => {
-                    self.handle_normal_navigation(key.code);
-                }
-                _ => {}
-            },
+            }
             Mode::Exiting => match key.code {
                 KeyCode::Char('y') => {
                     self.save_file()?;
@@ -1600,17 +3347,20 @@ impl App {
             },
             Mode::Insert if key.kind == KeyEventKind::Press => {
                 if let CompletionUiState::Open(ref mut completion) = self.completion {
+                    const MAX_VISIBLE: usize = 10;
                     match key.code {
                         KeyCode::Down => {
                             let len = completion.filtered_indices.len();
                             if len > 0 {
                                 completion.selected = (completion.selected + 1) % len;
+                                completion.doc_scroll = 0;
                                 if completion.selected < completion.scroll_offset {
                                     completion.scroll_offset = completion.selected;
-                                } else if completion.selected >= completion.scroll_offset + 8 {
-                                    completion.scroll_offset = completion.selected - 7;
+                                } else if completion.selected >= completion.scroll_offset + MAX_VISIBLE {
+                                    completion.scroll_offset = completion.selected - (MAX_VISIBLE - 1);
                                 }
                             }
+                            self.request_resolve_selected_completion();
                             return Ok(());
                         }
                         KeyCode::Up => {
@@ -1621,12 +3371,22 @@ impl App {
                                 } else {
                                     completion.selected - 1
                                 };
+                                completion.doc_scroll = 0;
                                 if completion.selected < completion.scroll_offset {
                                     completion.scroll_offset = completion.selected;
-                                } else if completion.selected >= completion.scroll_offset + 8 {
-                                    completion.scroll_offset = completion.selected - 7;
+                                } else if completion.selected >= completion.scroll_offset + MAX_VISIBLE {
+                                    completion.scroll_offset = completion.selected - (MAX_VISIBLE - 1);
                                 }
                             }
+                            self.request_resolve_selected_completion();
+                            return Ok(());
+                        }
+                        KeyCode::PageDown => {
+                            completion.doc_scroll = completion.doc_scroll.saturating_add(4);
+                            return Ok(());
+                        }
+                        KeyCode::PageUp => {
+                            completion.doc_scroll = completion.doc_scroll.saturating_sub(4);
                             return Ok(());
                         }
                         KeyCode::Enter | KeyCode::Tab => {
@@ -1634,7 +3394,16 @@ impl App {
                             return Ok(());
                         }
                         KeyCode::Esc => {
+                            if let Some(ref tx) = self.to_lsp_tx
+                                && completion.pending_resolve_idx.is_some()
+                            {
+                                let _ = tx.send(ToLspMessage::Cancel(
+                                    LspRequestKind::CompletionResolve,
+                                ));
+                            }
                             self.completion = CompletionUiState::Closed;
+                            self.completion_resolve_started_at = None;
+                            self.completion_popup_inner_width = None;
                             return Ok(());
                         }
                         _ => {}
@@ -3405,6 +5174,8 @@ enum PendingOperator {
     Yank,
     NextBracket,
     PrevBracket,
+    Leader,
+    LeaderLsp,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -3468,28 +5239,6 @@ impl<'a> Iterator for CursorTextIter<'a> {
             return None;
         }
     }
-}
-
-fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
-    // Cut the given rectangle into three vertical pieces
-    let popup_layout = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Percentage((100 - percent_y) / 2),
-            Constraint::Percentage(percent_y),
-            Constraint::Percentage((100 - percent_y) / 2),
-        ])
-        .split(r);
-
-    // Then cut the middle vertical piece into three width-wise pieces
-    Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Percentage((100 - percent_x) / 2),
-            Constraint::Percentage(percent_x),
-            Constraint::Percentage((100 - percent_x) / 2),
-        ])
-        .split(popup_layout[1])[1] // Return the middle chunk
 }
 
 pub const DEFAULT_STYLE: Style = Style::new().fg(Color::Rgb(0xCD, 0xD6, 0xF4));
@@ -3600,6 +5349,18 @@ pub enum UIEvent {
     LspCompletions {
         items: Vec<CompletionItem>,
         is_incomplete: bool,
+    },
+    LspCompletionItemResolved(CompletionItem),
+    LspCodeActions {
+        actions: Vec<CodeActionResponse>,
+    },
+    LspCodeActionResolved(CodeAction),
+    LspFormattingEdits {
+        edits: Vec<TextEdit>,
+    },
+    LspRequestFailed {
+        kind: LspRequestKind,
+        message: String,
     },
 }
 

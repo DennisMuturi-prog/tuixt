@@ -131,6 +131,9 @@ fn lsp_document_lifecycle_and_completion_insertion() {
         selected: 0,
         scroll_offset: 0,
         triggered_by_char: false,
+        doc_scroll: 0,
+        pending_resolve_idx: None,
+        resolved_indices: HashSet::new(),
     });
     app.accept_selected_completion();
     assert!(matches!(app.completion, CompletionUiState::Closed));
@@ -215,6 +218,9 @@ fn completion_state_machine_filters_locally_and_handles_incomplete() {
         selected: 0,
         scroll_offset: 0,
         triggered_by_char: false,
+        doc_scroll: 0,
+        pending_resolve_idx: None,
+        resolved_indices: HashSet::new(),
     });
 
     // 3. Typing 'r' while Open with is_incomplete: false -> filters locally, NO new request
@@ -481,4 +487,703 @@ fn lsp_diagnostics_navigation_and_rendering() {
             && s.style.underline_color == Some(Color::Red)
     });
     assert!(has_underlined_red);
+}
+
+fn press_key(app: &mut App, code: KeyCode) {
+    app.handle_key_event(KeyEvent::new(code, KeyModifiers::NONE))
+        .unwrap();
+}
+
+#[test]
+fn leader_key_triggers_code_actions_and_formatting_and_cancels() {
+    let (_ui_tx, ui_rx) = mpsc::channel();
+    let (lsp_tx, lsp_rx) = mpsc::channel();
+    let mut app = App::new(
+        "fn main() {\n    let x = ;\n}\n",
+        80,
+        24,
+        false,
+        None,
+        "src/main.rs".to_string(),
+        None,
+        None,
+        ui_rx,
+    );
+    app.compute_line_starts_with_no_wrap();
+    app.to_lsp_tx = Some(lsp_tx);
+    app.lsp_did_open();
+    let _ = lsp_rx.try_recv().unwrap(); // didOpen
+
+    // Place a diagnostic on line 1 and move cursor there
+    let doc_uri = app.document_uri.clone().unwrap();
+    app.handle_lsp_diagnostics(
+        doc_uri,
+        None,
+        vec![make_diag(1, 12, 13, DiagnosticSeverity::Error, "missing expr")],
+    );
+    app.index = "fn main() {\n    let x = ".len();
+    app.compute_position_from_index_due_to_insertion();
+
+    // Unrelated key after <Space> cancels cleanly
+    press_key(&mut app, KeyCode::Char(' '));
+    assert_eq!(app.pending_operator, Some(PendingOperator::Leader));
+    press_key(&mut app, KeyCode::Char('x'));
+    assert_eq!(app.pending_operator, None);
+    assert!(lsp_rx.try_recv().is_err());
+
+    // <Space>la sends textDocument/codeAction with the diagnostic on line 1
+    press_key(&mut app, KeyCode::Char(' '));
+    press_key(&mut app, KeyCode::Char('l'));
+    assert_eq!(app.pending_operator, Some(PendingOperator::LeaderLsp));
+    press_key(&mut app, KeyCode::Char('a'));
+    assert_eq!(app.pending_operator, None);
+    assert!(matches!(app.code_actions, CodeActionUiState::Pending { .. }));
+    match lsp_rx.try_recv().unwrap() {
+        ToLspMessage::Request {
+            method,
+            params,
+            kind,
+        } => {
+            assert_eq!(method, "textDocument/codeAction");
+            assert_eq!(kind, LspRequestKind::CodeAction);
+            assert_eq!(params["range"]["start"]["line"], 1);
+            assert_eq!(params["context"]["diagnostics"].as_array().unwrap().len(), 1);
+            assert_eq!(params["context"]["triggerKind"], 1);
+        }
+        _ => panic!("expected codeAction request"),
+    }
+
+    // Esc while Pending closes popup and sends Cancel
+    press_key(&mut app, KeyCode::Esc);
+    assert!(matches!(app.code_actions, CodeActionUiState::Closed));
+    match lsp_rx.try_recv().unwrap() {
+        ToLspMessage::Cancel(LspRequestKind::CodeAction) => {}
+        _ => panic!("expected Cancel(CodeAction)"),
+    }
+
+    // <Space>lf sends textDocument/formatting
+    press_key(&mut app, KeyCode::Char(' '));
+    press_key(&mut app, KeyCode::Char('l'));
+    press_key(&mut app, KeyCode::Char('f'));
+    assert_eq!(app.formatting_pending_version, Some(app.document_version));
+    match lsp_rx.try_recv().unwrap() {
+        ToLspMessage::Request {
+            method,
+            params,
+            kind,
+        } => {
+            assert_eq!(method, "textDocument/formatting");
+            assert_eq!(kind, LspRequestKind::Formatting);
+            assert_eq!(params["options"]["tabSize"], 4);
+            assert_eq!(params["options"]["insertSpaces"], true);
+        }
+        _ => panic!("expected formatting request"),
+    }
+
+    // Unsupported capabilities prevent sending requests
+    app.server_capabilities = Some(ServerCapabilities {
+        code_action_provider: Some(CodeActionProvider::Bool(false)),
+        document_formatting_provider: Some(DocumentFormattingProvider::Bool(false)),
+        ..Default::default()
+    });
+    app.code_actions = CodeActionUiState::Closed;
+    app.formatting_pending_version = None;
+    press_key(&mut app, KeyCode::Char(' '));
+    press_key(&mut app, KeyCode::Char('l'));
+    press_key(&mut app, KeyCode::Char('a'));
+    assert!(matches!(app.code_actions, CodeActionUiState::Closed));
+    assert!(lsp_rx.try_recv().is_err());
+
+    press_key(&mut app, KeyCode::Char(' '));
+    press_key(&mut app, KeyCode::Char('l'));
+    press_key(&mut app, KeyCode::Char('f'));
+    assert_eq!(app.formatting_pending_version, None);
+    assert!(lsp_rx.try_recv().is_err());
+}
+
+#[test]
+fn code_actions_popup_navigation_apply_resolve_and_command() {
+    let (_ui_tx, ui_rx) = mpsc::channel();
+    let (lsp_tx, lsp_rx) = mpsc::channel();
+    let mut app = App::new(
+        "fn main() {\n    let x = 1;\n}\n",
+        80,
+        24,
+        false,
+        None,
+        "src/main.rs".to_string(),
+        None,
+        None,
+        ui_rx,
+    );
+    app.compute_line_starts_with_no_wrap();
+    app.to_lsp_tx = Some(lsp_tx);
+    app.lsp_did_open();
+    let _ = lsp_rx.try_recv().unwrap(); // didOpen
+    let doc_uri = app.document_uri.clone().unwrap();
+
+    // Empty response closes popup with status message
+    press_key(&mut app, KeyCode::Char(' '));
+    press_key(&mut app, KeyCode::Char('l'));
+    press_key(&mut app, KeyCode::Char('a'));
+    let _ = lsp_rx.try_recv().unwrap();
+    app.handle_lsp_code_actions(vec![]);
+    assert!(matches!(app.code_actions, CodeActionUiState::Closed));
+    assert_eq!(
+        app.lsp_status_message.as_ref().map(|(m, _)| m.as_str()),
+        Some("No code actions available")
+    );
+
+    // Multi-action popup: skips disabled item for initial selection
+    let mut changes = std::collections::HashMap::new();
+    changes.insert(
+        doc_uri.clone(),
+        vec![
+            TextEdit::new(
+                LspRange::new(LspPosition::new(0, 0), LspPosition::new(0, 0)),
+                "use std::fmt;\n".to_string(),
+            ),
+            TextEdit::new(
+                LspRange::new(LspPosition::new(1, 8), LspPosition::new(1, 9)),
+                "_x".to_string(),
+            ),
+        ],
+    );
+    let actions = vec![
+        CodeActionResponse::CodeAction(CodeAction {
+            title: "Unavailable action".to_string(),
+            disabled: Some(gen_lsp_types::CodeActionDisabled::new("not applicable".to_string())),
+            ..Default::default()
+        }),
+        CodeActionResponse::CodeAction(CodeAction {
+            title: "Fix unused variable".to_string(),
+            kind: Some(CodeActionKind::QuickFix),
+            is_preferred: Some(true),
+            edit: Some(WorkspaceEdit {
+                changes: Some(changes),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+        CodeActionResponse::Command(Command::new(
+            "Run test".to_string(),
+            None,
+            "rust-analyzer.runSingle".to_string(),
+            None,
+        )),
+        CodeActionResponse::CodeAction(CodeAction {
+            title: "Lazy action".to_string(),
+            data: Some(serde_json::json!({ "id": 42 })),
+            ..Default::default()
+        }),
+    ];
+
+    press_key(&mut app, KeyCode::Char(' '));
+    press_key(&mut app, KeyCode::Char('l'));
+    press_key(&mut app, KeyCode::Char('a'));
+    let _ = lsp_rx.try_recv().unwrap();
+    app.handle_lsp_code_actions(actions);
+
+    if let CodeActionUiState::Open(ref state) = app.code_actions {
+        assert_eq!(state.selected, 1);
+    } else {
+        panic!("expected Open code action popup");
+    }
+
+    // Navigate down -> 2 (command), up -> 1 (edit), Enter -> applies both edits atomically
+    press_key(&mut app, KeyCode::Char('j'));
+    if let CodeActionUiState::Open(ref state) = app.code_actions {
+        assert_eq!(state.selected, 2);
+    }
+    press_key(&mut app, KeyCode::Char('k'));
+    press_key(&mut app, KeyCode::Enter);
+    assert!(matches!(app.code_actions, CodeActionUiState::Closed));
+
+    let mut text = String::new();
+    app.piece_tree.get_text(&mut text);
+    assert_eq!(text, "use std::fmt;\nfn main() {\n    let _x = 1;\n}\n");
+
+    // Single undo reverts BOTH edits from the code action
+    app.undo();
+    text.clear();
+    app.piece_tree.get_text(&mut text);
+    assert_eq!(text, "fn main() {\n    let x = 1;\n}\n");
+    let _ = lsp_rx.try_recv().unwrap(); // didChange from apply
+    let _ = lsp_rx.try_recv().unwrap(); // didChange from undo
+
+    // Command action sends workspace/executeCommand
+    app.code_actions = CodeActionUiState::Open(CodeActionState {
+        actions: vec![CodeActionResponse::Command(Command::new(
+            "Run test".to_string(),
+            None,
+            "rust-analyzer.runSingle".to_string(),
+            Some(vec![serde_json::json!({ "target": "main" })]),
+        ))],
+        selected: 0,
+        scroll_offset: 0,
+        version: app.document_version,
+    });
+    press_key(&mut app, KeyCode::Enter);
+    match lsp_rx.try_recv().unwrap() {
+        ToLspMessage::Request {
+            method,
+            params,
+            kind,
+        } => {
+            assert_eq!(method, "workspace/executeCommand");
+            assert_eq!(kind, LspRequestKind::ExecuteCommand);
+            assert_eq!(params["command"], "rust-analyzer.runSingle");
+        }
+        _ => panic!("expected executeCommand request"),
+    }
+
+    // Unresolved action sends codeAction/resolve and applies resolved edit
+    app.code_actions = CodeActionUiState::Open(CodeActionState {
+        actions: vec![CodeActionResponse::CodeAction(CodeAction {
+            title: "Lazy action".to_string(),
+            data: Some(serde_json::json!({ "id": 7 })),
+            ..Default::default()
+        })],
+        selected: 0,
+        scroll_offset: 0,
+        version: app.document_version,
+    });
+    press_key(&mut app, KeyCode::Enter);
+    assert!(matches!(app.code_actions, CodeActionUiState::Pending { .. }));
+    match lsp_rx.try_recv().unwrap() {
+        ToLspMessage::Request { method, kind, .. } => {
+            assert_eq!(method, "codeAction/resolve");
+            assert_eq!(kind, LspRequestKind::CodeActionResolve);
+        }
+        _ => panic!("expected codeAction/resolve request"),
+    }
+    let mut resolved_changes = std::collections::HashMap::new();
+    resolved_changes.insert(
+        doc_uri,
+        vec![TextEdit::new(
+            LspRange::new(LspPosition::new(1, 12), LspPosition::new(1, 13)),
+            "42".to_string(),
+        )],
+    );
+    app.handle_lsp_code_action_resolved(CodeAction {
+        title: "Lazy action".to_string(),
+        edit: Some(WorkspaceEdit {
+            changes: Some(resolved_changes),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    text.clear();
+    app.piece_tree.get_text(&mut text);
+    assert_eq!(text, "fn main() {\n    let x = 42;\n}\n");
+}
+
+#[test]
+fn visual_mode_code_actions_sends_selection_range() {
+    let (_ui_tx, ui_rx) = mpsc::channel();
+    let (lsp_tx, lsp_rx) = mpsc::channel();
+    let mut app = App::new(
+        "fn main() {\n    let x = 1 + 2;\n}\n",
+        80,
+        24,
+        false,
+        None,
+        "src/main.rs".to_string(),
+        None,
+        None,
+        ui_rx,
+    );
+    app.compute_line_starts_with_no_wrap();
+    app.to_lsp_tx = Some(lsp_tx);
+    app.lsp_did_open();
+    let _ = lsp_rx.try_recv().unwrap(); // didOpen
+
+    // Select "1 + 2" on line 1
+    app.mode = Mode::Visual;
+    app.start_of_visual_highlight = "fn main() {\n    let x = ".len();
+    app.index = "fn main() {\n    let x = 1 + ".len();
+    press_key(&mut app, KeyCode::Char(' '));
+    press_key(&mut app, KeyCode::Char('l'));
+    press_key(&mut app, KeyCode::Char('a'));
+
+    match lsp_rx.try_recv().unwrap() {
+        ToLspMessage::Request { method, params, .. } => {
+            assert_eq!(method, "textDocument/codeAction");
+            assert_eq!(params["range"]["start"]["line"], 1);
+            assert_eq!(params["range"]["start"]["character"], 12);
+            assert_eq!(params["range"]["end"]["line"], 1);
+            assert_eq!(params["range"]["end"]["character"], 17);
+        }
+        _ => panic!("expected visual codeAction request"),
+    }
+}
+
+#[test]
+fn formatting_applies_edits_preserves_cursor_undoes_and_discards_stale() {
+    let (_ui_tx, ui_rx) = mpsc::channel();
+    let (lsp_tx, lsp_rx) = mpsc::channel();
+    let original = "fn main(){let x=1;}\n";
+    let formatted = "fn main() {\n    let x = 1;\n}\n";
+    let mut app = App::new(
+        original,
+        80,
+        24,
+        false,
+        None,
+        "src/main.rs".to_string(),
+        None,
+        None,
+        ui_rx,
+    );
+    app.compute_line_starts_with_no_wrap();
+    app.to_lsp_tx = Some(lsp_tx);
+    app.lsp_did_open();
+    let _ = lsp_rx.try_recv().unwrap(); // didOpen
+
+    // Request formatting and apply full-document edit
+    press_key(&mut app, KeyCode::Char(' '));
+    press_key(&mut app, KeyCode::Char('l'));
+    press_key(&mut app, KeyCode::Char('f'));
+    let _ = lsp_rx.try_recv().unwrap();
+
+    app.handle_lsp_formatting_edits(vec![TextEdit::new(
+        LspRange::new(LspPosition::new(0, 0), LspPosition::new(2, 0)),
+        formatted.to_string(),
+    )]);
+    let mut text = String::new();
+    app.piece_tree.get_text(&mut text);
+    assert_eq!(text, formatted);
+    assert_eq!(
+        app.lsp_status_message.as_ref().map(|(m, _)| m.as_str()),
+        Some("Formatted")
+    );
+
+    // Single undo restores original
+    app.undo();
+    text.clear();
+    app.piece_tree.get_text(&mut text);
+    assert_eq!(text, original);
+
+    // Redo restores formatted
+    app.redo();
+    text.clear();
+    app.piece_tree.get_text(&mut text);
+    assert_eq!(text, formatted);
+
+    // Empty formatting response reports already formatted
+    press_key(&mut app, KeyCode::Char(' '));
+    press_key(&mut app, KeyCode::Char('l'));
+    press_key(&mut app, KeyCode::Char('f'));
+    let _ = lsp_rx.try_recv().unwrap();
+    app.handle_lsp_formatting_edits(vec![]);
+    assert_eq!(
+        app.lsp_status_message.as_ref().map(|(m, _)| m.as_str()),
+        Some("Already formatted")
+    );
+
+    // Stale formatting response after buffer edit is discarded
+    press_key(&mut app, KeyCode::Char(' '));
+    press_key(&mut app, KeyCode::Char('l'));
+    press_key(&mut app, KeyCode::Char('f'));
+    let _ = lsp_rx.try_recv().unwrap();
+    app.insert(0, "// edit\n");
+    app.handle_lsp_formatting_edits(vec![TextEdit::new(
+        LspRange::new(LspPosition::new(0, 0), LspPosition::new(5, 0)),
+        "stale".to_string(),
+    )]);
+    text.clear();
+    app.piece_tree.get_text(&mut text);
+    assert_eq!(text, format!("// edit\n{formatted}"));
+    assert_eq!(
+        app.lsp_status_message.as_ref().map(|(m, _)| m.as_str()),
+        Some("Formatting discarded (buffer changed)")
+    );
+
+    // Overlapping edits are rejected safely
+    assert!(!app.apply_text_edits(
+        &[
+            TextEdit::new(
+                LspRange::new(LspPosition::new(0, 0), LspPosition::new(0, 5)),
+                "aaa".to_string(),
+            ),
+            TextEdit::new(
+                LspRange::new(LspPosition::new(0, 3), LspPosition::new(0, 7)),
+                "bbb".to_string(),
+            ),
+        ],
+        false,
+    ));
+    text.clear();
+    app.piece_tree.get_text(&mut text);
+    assert_eq!(text, format!("// edit\n{formatted}"));
+}
+
+#[test]
+fn code_actions_empty_while_indexing_shows_indexing_status() {
+    let (_ui_tx, ui_rx) = mpsc::channel();
+    let mut app = App::new("fn main() {}\n", 80, 24, true, None, "src/main.rs".to_string(), None, None, ui_rx);
+    app.document_opened = true;
+    app.code_actions = CodeActionUiState::Pending {
+        version: app.document_version,
+        resolving: false,
+    };
+    app.lsp_progress.push(LspProgressItem {
+        token: ProgressToken::String("idx".to_string()),
+        title: "Indexing".to_string(),
+        message: None,
+        percentage: Some(50),
+    });
+
+    app.handle_lsp_code_actions(vec![]);
+    assert!(matches!(app.code_actions, CodeActionUiState::Closed));
+    assert_eq!(
+        app.lsp_status_message.as_ref().map(|(m, _)| m.as_str()),
+        Some("No code actions yet (LSP still indexing...)")
+    );
+}
+
+#[test]
+fn completion_resolve_merges_docs_and_caches_result() {
+    let (_ui_tx, ui_rx) = mpsc::channel();
+    let (lsp_tx, lsp_rx) = mpsc::channel();
+    let mut app = App::new("fn main() {}\n", 80, 24, true, None, "src/main.rs".to_string(), None, None, ui_rx);
+    app.document_opened = true;
+    app.to_lsp_tx = Some(lsp_tx);
+    app.server_capabilities = Some(ServerCapabilities {
+        completion_provider: Some(gen_lsp_types::CompletionOptions {
+            resolve_provider: Some(true),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    app.completion = CompletionUiState::Open(CompletionState {
+        all_items: vec![CompletionItem {
+            label: "println!".to_string(),
+            kind: Some(CompletionItemKind::Function),
+            data: Some(serde_json::json!({ "id": 1 })),
+            ..Default::default()
+        }],
+        filtered_indices: vec![0],
+        is_incomplete: false,
+        selected: 0,
+        scroll_offset: 0,
+        triggered_by_char: false,
+        doc_scroll: 0,
+        pending_resolve_idx: None,
+        resolved_indices: HashSet::new(),
+    });
+
+    app.request_resolve_selected_completion();
+    match lsp_rx.try_recv().unwrap() {
+        ToLspMessage::Request { method, kind, .. } => {
+            assert_eq!(method, "completionItem/resolve");
+            assert_eq!(kind, LspRequestKind::CompletionResolve);
+        }
+        _ => panic!("expected completionItem/resolve request"),
+    }
+
+    app.handle_lsp_completion_item_resolved(CompletionItem {
+        label: "println!".to_string(),
+        detail: Some("macro_rules! println".to_string()),
+        documentation: Some(Documentation::MarkupContent(gen_lsp_types::MarkupContent {
+            kind: gen_lsp_types::MarkupKind::Markdown,
+            value: "# Print\nPrints to `stdout`.\n```rust\nprintln!(\"hi\");\n```".to_string(),
+        })),
+        ..Default::default()
+    });
+
+    if let CompletionUiState::Open(ref state) = app.completion {
+        assert!(state.pending_resolve_idx.is_none());
+        assert!(state.resolved_indices.contains(&0));
+        assert_eq!(state.all_items[0].detail.as_deref(), Some("macro_rules! println"));
+        assert!(state.all_items[0].documentation.is_some());
+        let lines = App::format_doc_lines(state.all_items[0].documentation.as_ref().unwrap());
+        let rendered: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
+        assert_eq!(rendered, vec!["Print", "Prints to stdout.", "println!(\"hi\");"]);
+    } else {
+        panic!("expected Open completion state");
+    }
+
+    // Calling again does not re-request cached item
+    app.request_resolve_selected_completion();
+    assert!(lsp_rx.try_recv().is_err());
+}
+
+#[test]
+fn draw_renders_loading_code_actions_and_completion_docs_panes() {
+    use ratatui::{Terminal, backend::TestBackend};
+
+    let (_ui_tx, ui_rx) = mpsc::channel();
+    let mut app = App::new("fn main() {\n    pr\n}\n", 100, 30, true, None, "src/main.rs".to_string(), None, None, ui_rx);
+    app.compute_line_starts_with_wrap();
+    app.code_actions = CodeActionUiState::Pending {
+        version: app.document_version,
+        resolving: false,
+    };
+
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    terminal.draw(|f| app.draw(f)).unwrap();
+    let buf_text: String = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|c| c.symbol())
+        .collect();
+    assert!(buf_text.contains("Loading code actions..."));
+    assert!(buf_text.contains("Press Esc to cancel"));
+
+    // Completion list + docs pane
+    app.code_actions = CodeActionUiState::Closed;
+    app.mode = Mode::Insert;
+    app.completion = CompletionUiState::Open(CompletionState {
+        all_items: vec![CompletionItem {
+            label: "println!".to_string(),
+            kind: Some(CompletionItemKind::Function),
+            detail: Some("macro_rules!".to_string()),
+            documentation: Some(Documentation::String("Writes to stdout.".to_string())),
+            ..Default::default()
+        }],
+        filtered_indices: vec![0],
+        is_incomplete: false,
+        selected: 0,
+        scroll_offset: 0,
+        triggered_by_char: false,
+        doc_scroll: 0,
+        pending_resolve_idx: None,
+        resolved_indices: HashSet::new(),
+    });
+    terminal.draw(|f| app.draw(f)).unwrap();
+    let buf_text: String = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|c| c.symbol())
+        .collect();
+    assert!(buf_text.contains("Completions (1/1)"));
+    assert!(buf_text.contains("fn "));
+    assert!(buf_text.contains("Docs"));
+    assert!(buf_text.contains("Writes to stdout."));
+}
+
+#[test]
+fn accepting_completion_applies_additional_text_edits_atomically() {
+    let source = "use std::fs;\n\nfn main() {\n    read\n}\n";
+    let (_ui_tx, ui_rx) = mpsc::channel();
+    let mut app = App::new(
+        source,
+        80,
+        24,
+        false,
+        None,
+        "src/main.rs".to_string(),
+        None,
+        None,
+        ui_rx,
+    );
+    app.compute_line_starts_with_no_wrap();
+    let read_start = source.find("    read").unwrap() + 4;
+    app.index = read_start + 4;
+    app.mode = Mode::Insert;
+    app.completion = CompletionUiState::Open(CompletionState {
+        all_items: vec![CompletionItem {
+            label: "read_to_string".to_string(),
+            text_edit: Some(CompletionItemTextEdit::TextEdit(TextEdit::new(
+                LspRange::new(LspPosition::new(3, 4), LspPosition::new(3, 8)),
+                "read_to_string".to_string(),
+            ))),
+            additional_text_edits: Some(vec![TextEdit::new(
+                LspRange::new(LspPosition::new(0, 0), LspPosition::new(0, 0)),
+                "use std::io::Read;\n".to_string(),
+            )]),
+            ..Default::default()
+        }],
+        filtered_indices: vec![0],
+        is_incomplete: false,
+        selected: 0,
+        scroll_offset: 0,
+        triggered_by_char: false,
+        doc_scroll: 0,
+        pending_resolve_idx: None,
+        resolved_indices: HashSet::new(),
+    });
+
+    app.accept_selected_completion();
+    let mut text = String::new();
+    app.piece_tree.get_text(&mut text);
+    assert_eq!(
+        text,
+        "use std::io::Read;\nuse std::fs;\n\nfn main() {\n    read_to_string\n}\n"
+    );
+
+    app.undo();
+    text.clear();
+    app.piece_tree.get_text(&mut text);
+    assert_eq!(text, source);
+}
+
+#[test]
+fn selecting_cached_completion_clears_stale_pending_resolve() {
+    let (_ui_tx, ui_rx) = mpsc::channel();
+    let (lsp_tx, lsp_rx) = mpsc::channel();
+    let mut app = App::new(
+        "fn main() {}\n",
+        80,
+        24,
+        true,
+        None,
+        "src/main.rs".to_string(),
+        None,
+        None,
+        ui_rx,
+    );
+    app.to_lsp_tx = Some(lsp_tx);
+    app.server_capabilities = Some(ServerCapabilities {
+        completion_provider: Some(gen_lsp_types::CompletionOptions {
+            resolve_provider: Some(true),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    app.completion = CompletionUiState::Open(CompletionState {
+        all_items: vec![
+            CompletionItem {
+                label: "unresolved".to_string(),
+                ..Default::default()
+            },
+            CompletionItem {
+                label: "cached".to_string(),
+                detail: Some("already known".to_string()),
+                documentation: Some(Documentation::String("docs".to_string())),
+                ..Default::default()
+            },
+        ],
+        filtered_indices: vec![0, 1],
+        is_incomplete: false,
+        selected: 0,
+        scroll_offset: 0,
+        triggered_by_char: false,
+        doc_scroll: 0,
+        pending_resolve_idx: None,
+        resolved_indices: HashSet::new(),
+    });
+
+    app.request_resolve_selected_completion();
+    let _ = lsp_rx.try_recv().unwrap();
+    if let CompletionUiState::Open(ref mut state) = app.completion {
+        state.selected = 1;
+    }
+    app.request_resolve_selected_completion();
+    if let CompletionUiState::Open(ref state) = app.completion {
+        assert!(state.pending_resolve_idx.is_none());
+        assert!(state.resolved_indices.contains(&1));
+    } else {
+        panic!("expected Open completion state");
+    }
+    assert!(app.completion_resolve_started_at.is_none());
+    assert!(matches!(
+        lsp_rx.try_recv().unwrap(),
+        ToLspMessage::Cancel(LspRequestKind::CompletionResolve)
+    ));
 }

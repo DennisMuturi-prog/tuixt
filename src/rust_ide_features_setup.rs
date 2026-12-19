@@ -13,12 +13,16 @@ use std::{
 };
 
 use gen_lsp_types::{
-    ClientCapabilities, ClientCompletionItemOptions, CompletionClientCapabilities,
-    CompletionItem, CompletionResponse, InitializeParams, InitializedParams, ProgressParams,
+    ClientCapabilities, ClientCodeActionKindOptions, ClientCodeActionLiteralOptions,
+    ClientCodeActionResolveOptions, ClientCompletionItemOptions,
+    ClientCompletionItemResolveOptions, CodeAction, CodeActionClientCapabilities, CodeActionKind,
+    CodeActionResponse, CompletionClientCapabilities, CompletionItem, CompletionItemTag,
+    CompletionItemTagOptions, CompletionResponse, DocumentFormattingClientCapabilities,
+    InitializeParams, InitializedParams, MarkupKind, ProgressParams,
     PublishDiagnosticsClientCapabilities, PublishDiagnosticsParams, TextDocumentClientCapabilities,
-    TextDocumentSyncClientCapabilities, Uri, WindowClientCapabilities, WorkDoneProgressBegin,
-    WorkDoneProgressCreateParams, WorkDoneProgressEnd, WorkDoneProgressReport, WorkspaceFolder,
-    WorkspaceFolders, WorkspaceFoldersInitializeParams,
+    TextDocumentSyncClientCapabilities, TextEdit, Uri, WindowClientCapabilities,
+    WorkDoneProgressBegin, WorkDoneProgressCreateParams, WorkDoneProgressEnd,
+    WorkDoneProgressReport, WorkspaceFolder, WorkspaceFolders, WorkspaceFoldersInitializeParams,
 };
 use lsp_server::{Message, Notification, Request, RequestId, Response};
 use ratatui::style::Style;
@@ -200,11 +204,49 @@ fn rust_lsp_setup(
                 dynamic_registration: Some(false),
                 completion_item: Some(ClientCompletionItemOptions {
                     snippet_support: Some(false),
+                    documentation_format: Some(vec![MarkupKind::Markdown, MarkupKind::PlainText]),
+                    deprecated_support: Some(true),
+                    tag_support: Some(CompletionItemTagOptions::new(vec![
+                        CompletionItemTag::Deprecated,
+                    ])),
                     insert_replace_support: Some(false),
+                    resolve_support: Some(ClientCompletionItemResolveOptions::new(vec![
+                        "documentation".to_string(),
+                        "detail".to_string(),
+                    ])),
+                    label_details_support: Some(true),
                     ..Default::default()
                 }),
                 context_support: Some(true),
                 ..Default::default()
+            }),
+            code_action: Some(CodeActionClientCapabilities {
+                dynamic_registration: Some(false),
+                code_action_literal_support: Some(ClientCodeActionLiteralOptions {
+                    code_action_kind: ClientCodeActionKindOptions {
+                        value_set: vec![
+                            CodeActionKind::Empty,
+                            CodeActionKind::QuickFix,
+                            CodeActionKind::Refactor,
+                            CodeActionKind::RefactorExtract,
+                            CodeActionKind::RefactorInline,
+                            CodeActionKind::RefactorRewrite,
+                            CodeActionKind::Source,
+                            CodeActionKind::SourceOrganizeImports,
+                            CodeActionKind::SourceFixAll,
+                        ],
+                    },
+                }),
+                is_preferred_support: Some(true),
+                disabled_support: Some(true),
+                data_support: Some(true),
+                resolve_support: Some(ClientCodeActionResolveOptions::new(vec![
+                    "edit".to_string(),
+                ])),
+                ..Default::default()
+            }),
+            formatting: Some(DocumentFormattingClientCapabilities {
+                dynamic_registration: Some(false),
             }),
             publish_diagnostics: Some(PublishDiagnosticsClientCapabilities::default()),
             ..Default::default()
@@ -298,33 +340,21 @@ fn rust_lsp_setup(
                     params,
                     kind,
                 } => {
-                    if kind == LspRequestKind::Completion {
-                        let stale_ids: Vec<RequestId> = {
-                            let mut pending = writer_pending_requests.lock().unwrap();
-                            let ids: Vec<RequestId> = pending
-                                .iter()
-                                .filter_map(|(id, k)| {
-                                    (*k == LspRequestKind::Completion).then(|| id.clone())
-                                })
-                                .collect();
-                            for id in &ids {
-                                pending.remove(id);
-                            }
-                            ids
-                        };
-                        for old_id in stale_ids {
-                            let cancel = Notification {
-                                method: "$/cancelRequest".to_string(),
-                                params: serde_json::json!({ "id": old_id }),
-                            };
-                            if write_and_flush(
-                                &mut to_lsp_stdin_writer,
-                                Message::Notification(cancel),
-                            )
-                            .is_err()
-                            {
-                                break;
-                            }
+                    if matches!(
+                        kind,
+                        LspRequestKind::Completion
+                            | LspRequestKind::CompletionResolve
+                            | LspRequestKind::CodeAction
+                            | LspRequestKind::Formatting
+                    ) {
+                        if cancel_pending_requests(
+                            &writer_pending_requests,
+                            &mut to_lsp_stdin_writer,
+                            kind,
+                        )
+                        .is_err()
+                        {
+                            break;
                         }
                     }
                     let req_id: RequestId = next_request_id.into();
@@ -340,6 +370,17 @@ fn rust_lsp_setup(
                     };
                     if write_and_flush(&mut to_lsp_stdin_writer, Message::Request(req)).is_err() {
                         writer_pending_requests.lock().unwrap().remove(&req_id);
+                        break;
+                    }
+                }
+                ToLspMessage::Cancel(kind) => {
+                    if cancel_pending_requests(
+                        &writer_pending_requests,
+                        &mut to_lsp_stdin_writer,
+                        kind,
+                    )
+                    .is_err()
+                    {
                         break;
                     }
                 }
@@ -427,6 +468,32 @@ fn rust_lsp_setup(
     let _ = reader_handle.join();
 }
 
+fn cancel_pending_requests(
+    pending_requests: &Arc<Mutex<HashMap<RequestId, LspRequestKind>>>,
+    writer: &mut BufWriter<ChildStdin>,
+    kind: LspRequestKind,
+) -> std::io::Result<()> {
+    let stale_ids: Vec<RequestId> = {
+        let mut pending = pending_requests.lock().unwrap();
+        let ids: Vec<RequestId> = pending
+            .iter()
+            .filter_map(|(id, k)| (*k == kind).then(|| id.clone()))
+            .collect();
+        for id in &ids {
+            pending.remove(id);
+        }
+        ids
+    };
+    for old_id in stale_ids {
+        let cancel = Notification {
+            method: "$/cancelRequest".to_string(),
+            params: serde_json::json!({ "id": old_id }),
+        };
+        write_and_flush(writer, Message::Notification(cancel))?;
+    }
+    Ok(())
+}
+
 fn write_and_flush(writer: &mut BufWriter<ChildStdin>, msg: Message) -> std::io::Result<()> {
     msg.write(writer)?;
     writer.flush()
@@ -507,6 +574,97 @@ fn handle_pending_response(
                 items,
                 is_incomplete,
             });
+        }
+        LspRequestKind::CompletionResolve => match response.response_result {
+            Ok(val) if !val.is_null() => {
+                if let Ok(item) = serde_json::from_value::<CompletionItem>(val) {
+                    let _ = ui_event_tx.send(UIEvent::LspCompletionItemResolved(item));
+                }
+            }
+            Ok(_) => {}
+            Err(err) if err.code == -32800 => {}
+            Err(err) => {
+                let _ = ui_event_tx.send(UIEvent::LspRequestFailed {
+                    kind,
+                    message: err.message,
+                });
+            }
+        },
+        LspRequestKind::CodeAction => match response.response_result {
+            Ok(val) if val.is_null() => {
+                let _ = ui_event_tx.send(UIEvent::LspCodeActions {
+                    actions: Vec::new(),
+                });
+            }
+            Ok(val) => match serde_json::from_value::<Vec<CodeActionResponse>>(val) {
+                Ok(actions) => {
+                    let _ = ui_event_tx.send(UIEvent::LspCodeActions { actions });
+                }
+                Err(err) => {
+                    let _ = ui_event_tx.send(UIEvent::LspRequestFailed {
+                        kind,
+                        message: format!("Failed to parse code actions: {err}"),
+                    });
+                }
+            },
+            Err(err) if err.code == -32800 => {}
+            Err(err) => {
+                let _ = ui_event_tx.send(UIEvent::LspRequestFailed {
+                    kind,
+                    message: err.message,
+                });
+            }
+        },
+        LspRequestKind::CodeActionResolve => match response.response_result {
+            Ok(val) => match serde_json::from_value::<CodeAction>(val) {
+                Ok(action) => {
+                    let _ = ui_event_tx.send(UIEvent::LspCodeActionResolved(action));
+                }
+                Err(err) => {
+                    let _ = ui_event_tx.send(UIEvent::LspRequestFailed {
+                        kind,
+                        message: format!("Failed to parse resolved code action: {err}"),
+                    });
+                }
+            },
+            Err(err) if err.code == -32800 => {}
+            Err(err) => {
+                let _ = ui_event_tx.send(UIEvent::LspRequestFailed {
+                    kind,
+                    message: err.message,
+                });
+            }
+        },
+        LspRequestKind::Formatting => match response.response_result {
+            Ok(val) if val.is_null() => {
+                let _ = ui_event_tx.send(UIEvent::LspFormattingEdits { edits: Vec::new() });
+            }
+            Ok(val) => match serde_json::from_value::<Vec<TextEdit>>(val) {
+                Ok(edits) => {
+                    let _ = ui_event_tx.send(UIEvent::LspFormattingEdits { edits });
+                }
+                Err(err) => {
+                    let _ = ui_event_tx.send(UIEvent::LspRequestFailed {
+                        kind,
+                        message: format!("Failed to parse formatting edits: {err}"),
+                    });
+                }
+            },
+            Err(err) if err.code == -32800 => {}
+            Err(err) => {
+                let _ = ui_event_tx.send(UIEvent::LspRequestFailed {
+                    kind,
+                    message: err.message,
+                });
+            }
+        },
+        LspRequestKind::ExecuteCommand => {
+            if let Err(err) = response.response_result {
+                let _ = ui_event_tx.send(UIEvent::LspRequestFailed {
+                    kind,
+                    message: err.message,
+                });
+            }
         }
     }
 }

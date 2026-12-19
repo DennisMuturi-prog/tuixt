@@ -6,14 +6,12 @@ use crossterm::{
     execute,
     terminal::size,
 };
-use gen_lsp_types::Uri;
 use tuixt::{
     app::{App, UIEvent},
     rust_ide_features_setup::{
         find_rust_project_root, path_to_uri, rust_syntax_highlighting_setup, start_rust_lsp,
     },
 };
-use url::Url;
 
 fn main() -> Result<(),Box<dyn Error>>{
     let (file_path, file_contents) = {
