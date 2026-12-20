@@ -2879,3 +2879,63 @@ fn init_screen_space_e_accepts_shifted_or_repeated_key_events() {
         .unwrap();
     assert!(!app.explorer.open);
 }
+
+#[test]
+fn normal_mode_o_opens_line_below_and_enters_insert() {
+    let mut app = make_test_app("fn main() {");
+    app.active_view_mut().cursor.index = 0;
+    app.compute_position_from_index_due_to_insertion();
+
+    press_key(&mut app, KeyCode::Char('o'));
+
+    let mut text = String::new();
+    app.active_buffer().tree().get_text(&mut text);
+    assert_eq!(text, "fn main() {\n    ");
+    assert_eq!(app.active_view().cursor.index, text.len());
+    assert!(matches!(app.active_document().mode, Mode::Insert));
+
+    press_key(&mut app, KeyCode::Char('x'));
+    text.clear();
+    app.active_buffer().tree().get_text(&mut text);
+    assert_eq!(text, "fn main() {\n    x");
+}
+
+#[test]
+fn normal_mode_o_preserves_crlf_line_endings() {
+    let mut app = make_test_app("one\r\ntwo");
+    app.active_view_mut().cursor.index = 0;
+    app.compute_position_from_index_due_to_insertion();
+
+    press_key(&mut app, KeyCode::Char('o'));
+    press_key(&mut app, KeyCode::Char('x'));
+
+    let mut text = String::new();
+    app.active_buffer().tree().get_text(&mut text);
+    assert_eq!(text, "one\r\nx\r\ntwo");
+    assert!(matches!(app.active_document().mode, Mode::Insert));
+}
+
+#[test]
+fn visual_mode_o_swaps_selection_ends() {
+    let mut app = make_test_app("hello");
+    app.active_view_mut().cursor.index = 0;
+    app.compute_position_from_index_due_to_insertion();
+    press_key(&mut app, KeyCode::Char('v'));
+    press_key(&mut app, KeyCode::Char('l'));
+    press_key(&mut app, KeyCode::Char('l'));
+    assert_eq!(app.active_view().cursor.index, 2);
+    assert_eq!(app.active_view().visual_anchor, Some(0));
+
+    press_key(&mut app, KeyCode::Char('o'));
+    assert_eq!(app.active_view().cursor.index, 0);
+    assert_eq!(app.active_view().visual_anchor, Some(2));
+    assert_eq!(app.visual_selection_range(), Some(0..3));
+    assert!(matches!(app.active_document().mode, Mode::Visual));
+
+    // Moving right from the new active end shrinks the selection from the
+    // left, just like in Neovim.
+    press_key(&mut app, KeyCode::Char('l'));
+    assert_eq!(app.active_view().cursor.index, 1);
+    assert_eq!(app.active_view().visual_anchor, Some(2));
+    assert_eq!(app.visual_selection_range(), Some(1..3));
+}

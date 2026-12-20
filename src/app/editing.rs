@@ -147,6 +147,16 @@ impl App {
         self.active_document_mut().keymap.clear();
     }
 
+    pub(super) fn swap_visual_selection_ends(&mut self) {
+        let Some(anchor) = self.active_view().visual_anchor else {
+            return;
+        };
+        let cursor = self.active_view().cursor.index;
+        self.active_view_mut().visual_anchor = Some(cursor);
+        let line = self.byte_offset_to_lsp_position(anchor).line as usize;
+        self.jump_to_byte_offset(line, anchor);
+    }
+
     fn handle_editor_search_input(&mut self, key: &event::KeyEvent) {
         let Some(input) = self.active_document_mut().search_input.as_mut() else {
             return;
@@ -644,6 +654,9 @@ impl App {
                                 self.fix_normal_cursor_after_mutation();
                             }
                             self.exit_visual_mode();
+                        }
+                        KeyCode::Char('o') => {
+                            self.swap_visual_selection_ends();
                         }
                         KeyCode::Char('c') => {
                             if let Some(range) = self.visual_selection_range()
@@ -1763,7 +1776,16 @@ impl App {
     }
     pub(super) fn open_line_below(&mut self) {
         let (line_start, line_text, _) = self.current_line_parts();
-        let content = line_text.trim_end_matches(['\r', '\n']);
+        let (content, line_ending) = match line_text.strip_suffix("\r\n") {
+            Some(content) => (content, "\r\n"),
+            None => match line_text.strip_suffix('\n') {
+                Some(content) => (content, "\n"),
+                None => match line_text.strip_suffix('\r') {
+                    Some(content) => (content, "\r"),
+                    None => (line_text.as_str(), "\n"),
+                },
+            },
+        };
         let base_indent: String = content
             .chars()
             .take_while(|c| *c == ' ' || *c == '\t')
@@ -1777,16 +1799,24 @@ impl App {
                 base_indent
             };
         let line_end = line_start + content.len();
-        self.insert(line_end, &format!("\n{new_indent}"));
+        self.insert(line_end, &format!("{line_ending}{new_indent}"));
         self.active_document_mut().mode = Mode::Insert;
     }
     pub(super) fn open_line_above(&mut self) {
         let (line_start, line_text, _) = self.current_line_parts();
-        let base_indent: String = line_text
+        let content = line_text.trim_end_matches(['\r', '\n']);
+        let line_ending = if line_text.ends_with("\r\n") {
+            "\r\n"
+        } else if line_text.ends_with('\r') {
+            "\r"
+        } else {
+            "\n"
+        };
+        let base_indent: String = content
             .chars()
             .take_while(|c| *c == ' ' || *c == '\t')
             .collect();
-        let payload = format!("{base_indent}\n");
+        let payload = format!("{base_indent}{line_ending}");
         self.insert_with_cursor_offset(line_start, &payload, base_indent.len());
         self.active_document_mut().mode = Mode::Insert;
     }

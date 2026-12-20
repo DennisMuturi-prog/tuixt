@@ -288,6 +288,7 @@ pub fn help_read_only_text() -> ReadOnlyText {
         ("/ ? n N", "search, then repeat forward / backward"),
         ("PgUp/PgDn, C-d/C-u", "page and half-page motions"),
         ("v", "visual mode; motions extend the selection"),
+        ("o (visual)", "swap the active end of the selection"),
         ("dd / yy / p", "delete line / yank line / paste"),
         ("u / C-r / C-s", "undo / redo / save"),
         ("gd / K / F1", "definition / hover docs / this help"),
