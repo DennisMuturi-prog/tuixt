@@ -8,6 +8,8 @@ pub enum LspRequestKind {
     CodeActionResolve,
     Formatting,
     ExecuteCommand,
+    Definition,
+    Hover,
 }
 
 pub enum ToLspMessage {

@@ -5,7 +5,7 @@ use std::{
     error::Error,
     io,
     ops::Range,
-    path::Path,
+    path::{Path, PathBuf},
     rc::Rc,
     sync::mpsc::{Receiver, RecvTimeoutError, Sender},
     time::{Duration, Instant},
@@ -19,11 +19,13 @@ use crossterm::{
 use gen_lsp_types::{
     CodeAction, CodeActionContext, CodeActionKind, CodeActionParams, CodeActionResponse,
     CodeActionTriggerKind, Command, CompletionItem, CompletionItemKind, CompletionItemTag,
-    CompletionItemTextEdit, CompletionTriggerKind, Diagnostic, DiagnosticSeverity,
+    CompletionItemTextEdit, CompletionTriggerKind, Contents, DefinitionParams,
+    DefinitionProvider, Diagnostic, DiagnosticSeverity,
     DidChangeTextDocumentParams, DidCloseTextDocumentParams, DidOpenTextDocumentParams,
     DidSaveTextDocumentParams, DocumentChange, DocumentFormattingParams, Documentation, Edit,
-    ExecuteCommandParams, MessageActionItem, MessageType, PartialResultParams,
-    Position as LspPosition, ProgressToken, Range as LspRange, ServerCapabilities, ServerInfo,
+    ExecuteCommandParams, Hover, HoverParams, HoverProvider, Location, MarkupContent, MarkupKind,
+    MessageActionItem, MessageType, PartialResultParams, Position as LspPosition,
+    ProgressToken, Range as LspRange, ServerCapabilities, ServerInfo,
     TextDocumentContentChangeEvent, TextDocumentContentChangePartial,
     TextDocumentContentChangeWholeDocument, TextDocumentIdentifier, TextDocumentItem,
     TextDocumentPositionParams, TextDocumentSync, TextDocumentSyncKind, TextEdit, Uri,
@@ -46,8 +48,7 @@ use crate::{
     rust_ide_features_setup::path_to_uri,
 };
 
-pub struct App {
-    exit: bool,
+pub struct Document {
     mode: Mode,
     column_number: usize,
     row_number: usize,
@@ -78,12 +79,6 @@ pub struct App {
     yank_buffer: String,
     yank_is_linewise: bool,
     pending_operator: Option<PendingOperator>,
-    ui_event_rx: Receiver<UIEvent>,
-    to_lsp_tx: Option<Sender<ToLspMessage>>,
-    server_capabilities: Option<ServerCapabilities>,
-    server_info: Option<ServerInfo>,
-    server_logs: VecDeque<ServerLog>,
-    lsp_progress: Vec<LspProgressItem>,
     document_uri: Option<Uri>,
     document_version: i32,
     document_opened: bool,
@@ -95,12 +90,111 @@ pub struct App {
     diagnostic_prefix_max_end: Vec<u32>,
     completion_resolve_started_at: Option<Instant>,
     completion_popup_inner_width: Option<usize>,
-    next_lsp_request_token: u64,
-    pending_lsp_requests: HashMap<LspRequestKind, u64>,
     dirty: bool,
-    show_message_request: Option<ShowMessageRequestState>,
     wrap_next_offset: usize,
     wrap_pending_line: Option<WrapPendingLine>,
+    hover_popup: Option<HoverPopupState>,
+}
+
+pub struct App {
+    exit: bool,
+    terminal_width: u16,
+    terminal_height: u16,
+    screen: Screen,
+    documents: Vec<Document>,
+    active_document: usize,
+    ui_event_rx: Receiver<UIEvent>,
+    to_lsp_tx: Option<Sender<ToLspMessage>>,
+    server_capabilities: Option<ServerCapabilities>,
+    server_info: Option<ServerInfo>,
+    server_logs: VecDeque<ServerLog>,
+    lsp_progress: Vec<LspProgressItem>,
+    next_lsp_request_token: u64,
+    pending_lsp_requests: HashMap<LspRequestKind, u64>,
+    show_message_request: Option<ShowMessageRequestState>,
+    lsp_starter: Option<Box<dyn FnMut() -> crate::rust_ide_features_setup::LspHandle>>,
+    lsp_handles: Vec<crate::rust_ide_features_setup::LspHandle>,
+    explorer: FileExplorer,
+    init_screen: InitScreenState,
+    close_tab_confirm: bool,
+}
+
+impl std::ops::Deref for App {
+    type Target = Document;
+
+    fn deref(&self) -> &Self::Target {
+        &self.documents[self.active_document]
+    }
+}
+
+impl std::ops::DerefMut for App {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.documents[self.active_document]
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Screen {
+    Init,
+    Editor,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum InitInputMode {
+    NewFile,
+    OpenFile,
+}
+
+pub(super) struct InitScreenState {
+    selected: usize,
+    input_mode: Option<InitInputMode>,
+    input: String,
+    error: Option<String>,
+    pending_leader: bool,
+}
+
+impl Default for InitScreenState {
+    fn default() -> Self {
+        Self {
+            selected: 0,
+            input_mode: None,
+            input: String::new(),
+            error: None,
+            pending_leader: false,
+        }
+    }
+}
+
+pub(super) struct ExplorerRow {
+    pub path: PathBuf,
+    pub name: String,
+    pub depth: usize,
+    pub is_dir: bool,
+    pub expanded: bool,
+}
+
+pub(super) struct FileExplorer {
+    pub open: bool,
+    pub root: PathBuf,
+    pub rows: Vec<ExplorerRow>,
+    pub selected: usize,
+    pub expanded: std::collections::HashSet<PathBuf>,
+    pub error: Option<String>,
+    pub pending_leader: bool,
+}
+
+impl Default for FileExplorer {
+    fn default() -> Self {
+        Self {
+            open: false,
+            root: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            rows: Vec::new(),
+            selected: 0,
+            expanded: std::collections::HashSet::new(),
+            error: None,
+            pending_leader: false,
+        }
+    }
 }
 
 const LOG_REDRAW_INTERVAL: Duration = Duration::from_millis(50);
@@ -132,6 +226,10 @@ struct CodeActionState {
     selected: usize,
     scroll_offset: usize,
     version: i32,
+}
+struct HoverPopupState {
+    documentation: Documentation,
+    scroll: u16,
 }
 struct ShowMessageRequestState {
     id: RequestId,
@@ -208,10 +306,9 @@ struct HardLineInfo {
     pos_into_render_lines: usize,
 }
 
-impl App {
-    /// runs the application's main loop until the user quits
+impl Document {
     #[allow(clippy::too_many_arguments)]
-    pub fn new(
+    pub(super) fn new(
         initial_content: &str,
         window_width: usize,
         window_height: usize,
@@ -220,7 +317,6 @@ impl App {
         file_path: String,
         highlights_query: Option<Query>,
         highlight_styles: Option<Vec<Style>>,
-        ui_event_rx: Receiver<UIEvent>,
     ) -> Self {
         let window_width = window_width.max(1);
         let window_height = window_height.max(1);
@@ -243,7 +339,6 @@ impl App {
             highlight_generation: 1,
             highlight_cache: RefCell::new(HighlightCache::default()),
             doc_lines_cache: RefCell::new(None),
-            exit: false,
             mode: Mode::Normal,
             column_number: 0,
             row_number: 0,
@@ -262,12 +357,6 @@ impl App {
             yank_buffer: String::new(),
             yank_is_linewise: false,
             pending_operator: None,
-            ui_event_rx,
-            to_lsp_tx: None,
-            server_capabilities: None,
-            server_info: None,
-            server_logs: VecDeque::new(),
-            lsp_progress: Vec::new(),
             document_uri,
             document_version: 0,
             document_opened: false,
@@ -279,20 +368,106 @@ impl App {
             diagnostic_prefix_max_end: Vec::new(),
             completion_resolve_started_at: None,
             completion_popup_inner_width: None,
-            next_lsp_request_token: 0,
-            pending_lsp_requests: HashMap::new(),
             dirty: false,
-            show_message_request: None,
             wrap_next_offset: 0,
             wrap_pending_line: None,
+            hover_popup: None,
+        }
+    }
+}
+
+impl App {
+    /// runs the application's main loop until the user quits
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        initial_content: &str,
+        window_width: usize,
+        window_height: usize,
+        wrap: bool,
+        parser: Option<Parser>,
+        file_path: String,
+        highlights_query: Option<Query>,
+        highlight_styles: Option<Vec<Style>>,
+        ui_event_rx: Receiver<UIEvent>,
+    ) -> Self {
+        let document = Document::new(
+            initial_content,
+            window_width,
+            window_height,
+            wrap,
+            parser,
+            file_path,
+            highlights_query,
+            highlight_styles,
+        );
+        Self {
+            exit: false,
+            terminal_width: (window_width + 5) as u16,
+            terminal_height: (window_height + 5) as u16,
+            screen: Screen::Editor,
+            documents: vec![document],
+            active_document: 0,
+            ui_event_rx,
+            to_lsp_tx: None,
+            server_capabilities: None,
+            server_info: None,
+            server_logs: VecDeque::new(),
+            lsp_progress: Vec::new(),
+            next_lsp_request_token: 0,
+            pending_lsp_requests: HashMap::new(),
+            show_message_request: None,
+            lsp_starter: None,
+            lsp_handles: Vec::new(),
+            explorer: FileExplorer::default(),
+            init_screen: InitScreenState::default(),
+            close_tab_confirm: false,
         }
     }
 
+    pub fn new_init(
+        terminal_width: u16,
+        terminal_height: u16,
+        ui_event_rx: Receiver<UIEvent>,
+    ) -> Self {
+        Self {
+            exit: false,
+            terminal_width,
+            terminal_height,
+            screen: Screen::Init,
+            documents: Vec::new(),
+            active_document: 0,
+            ui_event_rx,
+            to_lsp_tx: None,
+            server_capabilities: None,
+            server_info: None,
+            server_logs: VecDeque::new(),
+            lsp_progress: Vec::new(),
+            next_lsp_request_token: 0,
+            pending_lsp_requests: HashMap::new(),
+            show_message_request: None,
+            lsp_starter: None,
+            lsp_handles: Vec::new(),
+            explorer: FileExplorer::default(),
+            init_screen: InitScreenState::default(),
+            close_tab_confirm: false,
+        }
+    }
+
+    pub fn set_lsp_starter(
+        &mut self,
+        starter: Box<dyn FnMut() -> crate::rust_ide_features_setup::LspHandle>,
+    ) {
+        self.lsp_starter = Some(starter);
+        self.maybe_start_lsp();
+    }
+
     pub fn run(&mut self, terminal: &mut DefaultTerminal) -> Result<(), Box<dyn Error>> {
-        if self.wrap {
-            self.compute_line_starts_with_wrap();
-        } else {
-            self.compute_line_starts_with_no_wrap();
+        if self.screen == Screen::Editor && !self.documents.is_empty() {
+            if self.wrap {
+                self.compute_line_starts_with_wrap();
+            } else {
+                self.compute_line_starts_with_no_wrap();
+            }
         }
         let mut needs_redraw = true;
         let mut throttled_redraw_at: Option<Instant> = None;
@@ -371,14 +546,22 @@ impl App {
         match event {
             UIEvent::KeyPressEvent(key_event) => self.handle_key_event(key_event)?,
             UIEvent::PasteEvent(pasted_string) => {
-                if let Mode::Insert = self.mode {
+                if self.screen == Screen::Editor
+                    && !self.documents.is_empty()
+                    && !self.explorer.open
+                    && matches!(self.mode, Mode::Insert)
+                {
                     self.insert(self.index, &pasted_string);
                 } else {
                     return Ok(EventRedrawKind::None);
                 }
             }
             UIEvent::ResizeEvent { width, height } => {
-                self.handle_resize(width, height);
+                self.terminal_width = width;
+                self.terminal_height = height;
+                if self.screen == Screen::Editor && !self.documents.is_empty() {
+                    self.handle_resize(width, height);
+                }
             }
             UIEvent::LspInitialized {
                 sender,
@@ -466,6 +649,9 @@ impl App {
                 is_incomplete,
             } => {
                 if !self.accept_lsp_response(LspRequestKind::Completion, token) {
+                    return Ok(EventRedrawKind::None);
+                }
+                if self.documents.is_empty() || self.screen != Screen::Editor {
                     return Ok(EventRedrawKind::None);
                 }
                 if !matches!(self.mode, Mode::Insert)
@@ -600,6 +786,9 @@ impl App {
                 if !self.accept_lsp_response(LspRequestKind::CompletionResolve, token) {
                     return Ok(EventRedrawKind::None);
                 }
+                if self.documents.is_empty() || self.screen != Screen::Editor {
+                    return Ok(EventRedrawKind::None);
+                }
                 return Ok(if self.handle_lsp_completion_item_resolved(*item) {
                     EventRedrawKind::Immediate
                 } else {
@@ -610,10 +799,16 @@ impl App {
                 if !self.accept_lsp_response(LspRequestKind::CodeAction, token) {
                     return Ok(EventRedrawKind::None);
                 }
+                if self.documents.is_empty() || self.screen != Screen::Editor {
+                    return Ok(EventRedrawKind::None);
+                }
                 self.handle_lsp_code_actions(actions);
             }
             UIEvent::LspCodeActionResolved { token, action } => {
                 if !self.accept_lsp_response(LspRequestKind::CodeActionResolve, token) {
+                    return Ok(EventRedrawKind::None);
+                }
+                if self.documents.is_empty() || self.screen != Screen::Editor {
                     return Ok(EventRedrawKind::None);
                 }
                 self.handle_lsp_code_action_resolved(*action);
@@ -622,7 +817,28 @@ impl App {
                 if !self.accept_lsp_response(LspRequestKind::Formatting, token) {
                     return Ok(EventRedrawKind::None);
                 }
+                if self.documents.is_empty() || self.screen != Screen::Editor {
+                    return Ok(EventRedrawKind::None);
+                }
                 self.handle_lsp_formatting_edits(edits);
+            }
+            UIEvent::LspDefinition { token, locations } => {
+                if !self.accept_lsp_response(LspRequestKind::Definition, token) {
+                    return Ok(EventRedrawKind::None);
+                }
+                if self.documents.is_empty() || self.screen != Screen::Editor {
+                    return Ok(EventRedrawKind::None);
+                }
+                self.handle_lsp_definition(locations);
+            }
+            UIEvent::LspHover { token, hover } => {
+                if !self.accept_lsp_response(LspRequestKind::Hover, token) {
+                    return Ok(EventRedrawKind::None);
+                }
+                if self.documents.is_empty() || self.screen != Screen::Editor {
+                    return Ok(EventRedrawKind::None);
+                }
+                self.handle_lsp_hover(hover);
             }
             UIEvent::LspRequestFailed {
                 token,
@@ -630,6 +846,9 @@ impl App {
                 message,
             } => {
                 if !self.accept_lsp_response(kind, token) {
+                    return Ok(EventRedrawKind::None);
+                }
+                if self.documents.is_empty() || self.screen != Screen::Editor {
                     return Ok(EventRedrawKind::None);
                 }
                 match kind {
@@ -656,6 +875,7 @@ impl App {
                     LspRequestKind::Formatting => {
                         self.formatting_pending_version = None;
                     }
+                    LspRequestKind::Definition | LspRequestKind::Hover => {}
                     LspRequestKind::ExecuteCommand => {}
                 }
                 self.set_lsp_status(message, MessageType::Error);
@@ -696,6 +916,7 @@ enum PendingOperator {
     PrevBracket,
     Leader,
     LeaderLsp,
+    Goto,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -888,6 +1109,14 @@ pub enum UIEvent {
         token: u64,
         edits: Vec<TextEdit>,
     },
+    LspDefinition {
+        token: u64,
+        locations: Vec<Location>,
+    },
+    LspHover {
+        token: u64,
+        hover: Option<Hover>,
+    },
     LspRequestFailed {
         token: u64,
         kind: LspRequestKind,
@@ -924,7 +1153,10 @@ fn file_path_to_uri(file_path: &str) -> Option<Uri> {
 
 mod buffer_view;
 mod editing;
+mod explorer;
+mod init_screen;
 mod lsp_client;
+mod tabs;
 mod ui;
 
 #[cfg(test)]

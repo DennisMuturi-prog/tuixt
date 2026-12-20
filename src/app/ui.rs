@@ -5,7 +5,7 @@ use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Position},
     prelude::Rect,
     style::{Color, Modifier, Style},
-    text::{Line, Span, Text},
+    text::{Line, Span},
     widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap},
 };
 use unicode_truncate::UnicodeTruncateStr;
@@ -28,6 +28,27 @@ impl App {
             frame.render_widget(msg, area);
             return;
         }
+        if self.screen == Screen::Init || self.documents.is_empty() {
+            if self.explorer.open {
+                let explorer_width = (area.width / 3)
+                    .clamp(18, 36)
+                    .min(area.width.saturating_sub(24));
+                if explorer_width >= 12 {
+                    let split = Layout::default()
+                        .direction(Direction::Horizontal)
+                        .constraints([
+                            Constraint::Length(explorer_width),
+                            Constraint::Min(1),
+                        ])
+                        .split(area);
+                    self.draw_file_explorer(frame, split[0]);
+                    self.draw_init_screen(frame, split[1]);
+                    return;
+                }
+            }
+            self.draw_init_screen(frame, area);
+            return;
+        }
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
@@ -44,23 +65,36 @@ impl App {
             .borders(Borders::RIGHT)
             .style(Style::default());
 
-        let display_path = if self.file_path.is_empty() {
-            "[No Name]"
-        } else {
-            self.file_path.as_str()
-        };
-        let title_text = if self.dirty {
-            format!("{display_path} [+]")
-        } else {
-            display_path.to_string()
-        };
-        let title = Paragraph::new(Text::styled(title_text, Style::default().fg(Color::Green)))
-            .block(title_block);
+        let title = Paragraph::new(Line::from(self.tab_bar_spans())).block(title_block);
         frame.render_widget(title, chunks[0]);
+
+        let explorer_area = if self.explorer.open {
+            let explorer_width = (chunks[1].width / 3)
+                .clamp(18, 36)
+                .min(chunks[1].width.saturating_sub(12));
+            if explorer_width >= 12 {
+                let split = Layout::default()
+                    .direction(Direction::Horizontal)
+                    .constraints([
+                        Constraint::Length(explorer_width),
+                        Constraint::Min(1),
+                    ])
+                    .split(chunks[1]);
+                Some((split[0], split[1]))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let editor_area = explorer_area.map(|(_, e)| e).unwrap_or(chunks[1]);
+        if let Some((exp_area, _)) = explorer_area {
+            self.draw_file_explorer(frame, exp_area);
+        }
         let text_section = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([Constraint::Length(5), Constraint::Min(1)])
-            .split(chunks[1]);
+            .split(editor_area);
 
         let line_numbers = Paragraph::new(self.get_line_numbers_gutter())
             .block(line_numbers_block)
@@ -69,6 +103,9 @@ impl App {
         frame.render_widget(text_content, text_section[1]);
         frame.render_widget(line_numbers, text_section[0]);
         if matches!(self.mode, Mode::Insert | Mode::Normal | Mode::Visual)
+            && !self.explorer.open
+            && !self.close_tab_confirm
+            && self.hover_popup.is_none()
             && !matches!(
                 self.code_actions,
                 CodeActionUiState::Open(_) | CodeActionUiState::Pending { .. }
@@ -139,7 +176,22 @@ impl App {
         let mode_footer = Paragraph::new(Line::from(current_navigation_text))
             .block(Block::default().borders(Borders::ALL));
         let current_keys_hint = {
-            if matches!(self.mode, Mode::Normal | Mode::Visual)
+            if self.explorer.open {
+                Span::styled(
+                    "(j/k) move / (Enter) open / (h/l) collapse/expand / (Space e/Esc) close",
+                    Style::default().fg(Color::Cyan),
+                )
+            } else if self.close_tab_confirm {
+                Span::styled(
+                    "(y) save & close / (n/q) discard / (Esc) cancel",
+                    Style::default().fg(Color::LightRed),
+                )
+            } else if self.hover_popup.is_some() {
+                Span::styled(
+                    "(j/k/↑/↓) scroll / (PgUp/PgDn) page / (Esc/q) close",
+                    Style::default().fg(Color::Cyan),
+                )
+            } else if matches!(self.mode, Mode::Normal | Mode::Visual)
                 && matches!(self.code_actions, CodeActionUiState::Open(_))
             {
                 Span::styled(
@@ -153,9 +205,14 @@ impl App {
             } else {
                 match self.mode {
                     Mode::Normal => match self.pending_operator {
-                        Some(PendingOperator::Leader) => {
-                            Span::styled("<Space> ... (l) lsp", Style::default().fg(Color::Yellow))
-                        }
+                        Some(PendingOperator::Leader) => Span::styled(
+                            "<Space> ... (e) explorer / (l) lsp / (c) close tab",
+                            Style::default().fg(Color::Yellow),
+                        ),
+                        Some(PendingOperator::Goto) => Span::styled(
+                            "g ... (d) definition / (t) next tab / (T) previous tab",
+                            Style::default().fg(Color::Yellow),
+                        ),
                         Some(PendingOperator::LeaderLsp) => Span::styled(
                             "<Space>l ... (a) actions / (f) format",
                             Style::default().fg(Color::Yellow),
@@ -176,7 +233,7 @@ impl App {
                             Style::default().fg(Color::Yellow),
                         ),
                         None => Span::styled(
-                            "(q) quit / (i) insert / (v) visual / (<Space>l) lsp / (C-s) save",
+                            "(i) insert / (v) visual / (<Space>e) files / (gt) tabs / (C-s) save",
                             Style::default().fg(Color::Red),
                         ),
                     },
@@ -198,9 +255,14 @@ impl App {
                         Style::default().fg(Color::LightRed),
                     ),
                     Mode::Visual => match self.pending_operator {
-                        Some(PendingOperator::Leader) => {
-                            Span::styled("<Space> ... (l) lsp", Style::default().fg(Color::Yellow))
-                        }
+                        Some(PendingOperator::Leader) => Span::styled(
+                            "<Space> ... (e) explorer / (l) lsp / (c) close tab",
+                            Style::default().fg(Color::Yellow),
+                        ),
+                        Some(PendingOperator::Goto) => Span::styled(
+                            "g ... (d) definition / (t) next tab / (T) previous tab",
+                            Style::default().fg(Color::Yellow),
+                        ),
                         Some(PendingOperator::LeaderLsp) => Span::styled(
                             "<Space>l ... (a) actions / (f) format",
                             Style::default().fg(Color::Yellow),
@@ -293,7 +355,64 @@ impl App {
             frame.render_widget(exit_paragraph, exit_pop_up_area);
         }
 
+        if self.close_tab_confirm {
+            let lines = vec![
+                Line::from(""),
+                Line::from(Span::styled(
+                    "Save changes before closing this tab?",
+                    Style::default()
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD),
+                )),
+                Line::from(""),
+                Line::from(vec![
+                    Span::styled(
+                        "(y)",
+                        Style::default()
+                            .fg(Color::Green)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        " Save & close   ",
+                        Style::default().fg(Color::Rgb(218, 224, 235)),
+                    ),
+                    Span::styled(
+                        "(n/q)",
+                        Style::default()
+                            .fg(Color::Yellow)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        " Discard & close",
+                        Style::default().fg(Color::Rgb(218, 224, 235)),
+                    ),
+                ]),
+            ];
+            let popup_width = 48u16.min(area.width);
+            let popup_height = 6u16.min(area.height);
+            let x = area.x + (area.width.saturating_sub(popup_width)) / 2;
+            let y = area.y + (area.height.saturating_sub(popup_height)) / 2;
+            let popup_area = Rect::new(x, y, popup_width, popup_height);
+            let popup_block = Block::default()
+                .title(Span::styled(
+                    " Close Tab ",
+                    Style::default()
+                        .fg(Color::LightRed)
+                        .add_modifier(Modifier::BOLD),
+                ))
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::LightRed))
+                .style(Style::default().bg(Color::Rgb(24, 28, 36)));
+            let paragraph = Paragraph::new(lines)
+                .alignment(Alignment::Center)
+                .block(popup_block)
+                .wrap(Wrap { trim: false });
+            frame.render_widget(Clear, popup_area);
+            frame.render_widget(paragraph, popup_area);
+        }
+
         if matches!(self.mode, Mode::Insert)
+            && !self.explorer.open
             && let CompletionUiState::Open(ref completion) = self.completion
         {
             self.draw_completion_popup(frame, area, text_section[1], completion);
@@ -310,9 +429,81 @@ impl App {
                 _ => {}
             }
         }
+        if let Some(ref popup) = self.hover_popup {
+            self.draw_hover_popup(frame, area, popup);
+        }
         if let Some(ref request) = self.show_message_request {
             self.draw_show_message_popup(frame, area, request);
         }
+    }
+    pub(super) fn draw_hover_popup(
+        &self,
+        frame: &mut Frame,
+        area: Rect,
+        popup: &HoverPopupState,
+    ) {
+        let doc_lines = Self::format_doc_lines(&popup.documentation);
+        let max_content_w = doc_lines
+            .iter()
+            .map(|line| line.width())
+            .max()
+            .unwrap_or(28)
+            .clamp(28, 76) as u16;
+        let popup_width = (max_content_w + 4).min(area.width);
+        let body_height = (doc_lines.len() as u16).clamp(1, 14);
+        let popup_height = (body_height + 2).min(area.height);
+        let x = area.x + (area.width.saturating_sub(popup_width)) / 2;
+        let y = area.y + (area.height.saturating_sub(popup_height)) / 2;
+        let popup_rect = Rect::new(x, y, popup_width, popup_height);
+        let paragraph = Paragraph::new(doc_lines)
+            .wrap(Wrap { trim: false })
+            .scroll((popup.scroll, 0))
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(Color::Cyan))
+                    .title(Span::styled(
+                        " Documentation ",
+                        Style::default()
+                            .fg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD),
+                    ))
+                    .style(Style::default().bg(Color::Rgb(24, 28, 36))),
+            );
+        frame.render_widget(Clear, popup_rect);
+        frame.render_widget(paragraph, popup_rect);
+    }
+    pub(super) fn tab_bar_spans(&self) -> Vec<Span<'static>> {
+        let mut spans = Vec::new();
+        for (idx, doc) in self.documents.iter().enumerate() {
+            if idx > 0 {
+                spans.push(Span::styled(
+                    "│",
+                    Style::default().fg(Color::Rgb(70, 80, 100)),
+                ));
+            }
+            let name = if doc.file_path.is_empty() {
+                "[No Name]".to_string()
+            } else {
+                Path::new(&doc.file_path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| doc.file_path.clone())
+            };
+            let dirty_mark = if doc.dirty { " [+]" } else { "" };
+            let label = format!(" {name}{dirty_mark} ");
+            let style = if idx == self.active_document {
+                Style::default()
+                    .bg(Color::Rgb(42, 68, 112))
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::Rgb(170, 180, 198))
+            };
+            spans.push(Span::styled(label, style));
+        }
+        spans
     }
     pub(super) fn completion_kind_badge(kind: Option<CompletionItemKind>) -> (&'static str, Color) {
         match kind {
@@ -1152,6 +1343,9 @@ impl App {
             .collect()
     }
     pub(super) fn logs_footer_shows_server_logs(&self) -> bool {
+        if self.documents.is_empty() {
+            return false;
+        }
         self.lsp_status_message.is_none()
             && self.lsp_progress.is_empty()
             && self.diagnostic_at_cursor_or_line().is_none()

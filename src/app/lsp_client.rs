@@ -10,6 +10,9 @@ use super::*;
 
 impl App {
     pub(super) fn pending_doc_loading_deadline(&self) -> Option<Instant> {
+        if self.documents.is_empty() || self.screen != Screen::Editor {
+            return None;
+        }
         let CompletionUiState::Open(ref state) = self.completion else {
             return None;
         };
@@ -96,6 +99,9 @@ impl App {
         }
     }
     pub(super) fn lsp_did_open(&mut self) {
+        if self.documents.is_empty() || self.screen != Screen::Editor {
+            return;
+        }
         let Some(language_id) = language_id_for_path(&self.file_path) else {
             return;
         };
@@ -136,7 +142,7 @@ impl App {
             self.lsp_did_change_full();
             return;
         }
-        let Some(ref uri) = self.document_uri else {
+        let Some(uri) = self.document_uri.clone() else {
             return;
         };
         self.document_version += 1;
@@ -158,7 +164,7 @@ impl App {
         if !self.document_opened {
             return;
         }
-        let Some(ref uri) = self.document_uri else {
+        let Some(uri) = self.document_uri.clone() else {
             return;
         };
         self.document_version += 1;
@@ -194,7 +200,7 @@ impl App {
         }
     }
     pub(super) fn lsp_did_close(&mut self) {
-        if !self.document_opened {
+        if self.documents.is_empty() || !self.document_opened {
             return;
         }
         let Some(ref uri) = self.document_uri else {
@@ -419,28 +425,26 @@ impl App {
         }
     }
     pub(super) fn handle_lsp_completion_item_resolved(&mut self, resolved: CompletionItem) -> bool {
-        let CompletionUiState::Open(ref mut state) = self.completion else {
+        let doc = &mut self.documents[self.active_document];
+        let had_visible_loading = doc
+            .completion_resolve_started_at
+            .is_some_and(|started| started.elapsed() >= DOC_LOADING_DELAY);
+        let CompletionUiState::Open(ref mut state) = doc.completion else {
             return false;
         };
         let Some(item_idx) = state.pending_resolve_idx else {
             return false;
         };
         let Some(item) = state.all_items.get_mut(item_idx) else {
-            let had_visible_loading = self
-                .completion_resolve_started_at
-                .is_some_and(|started| started.elapsed() >= DOC_LOADING_DELAY);
             state.pending_resolve_idx = None;
-            self.completion_resolve_started_at = None;
+            doc.completion_resolve_started_at = None;
             return had_visible_loading;
         };
         if item.label != resolved.label {
             return false;
         }
-        let had_visible_loading = self
-            .completion_resolve_started_at
-            .is_some_and(|started| started.elapsed() >= DOC_LOADING_DELAY);
         state.pending_resolve_idx = None;
-        self.completion_resolve_started_at = None;
+        doc.completion_resolve_started_at = None;
         let mut changed = had_visible_loading;
         if resolved.documentation.is_some() {
             item.documentation = resolved.documentation;
@@ -717,6 +721,95 @@ impl App {
             });
         }
         self.set_lsp_status("Requesting code actions...", MessageType::Info);
+    }
+    pub(super) fn request_definition(&mut self) {
+        if !self.document_opened {
+            self.set_lsp_status("LSP not ready", MessageType::Warning);
+            return;
+        }
+        if self.to_lsp_tx.is_none() {
+            self.set_lsp_status("LSP not ready", MessageType::Warning);
+            return;
+        }
+        let Some(uri) = self.document_uri.clone() else {
+            self.set_lsp_status("No document URI", MessageType::Warning);
+            return;
+        };
+        if let Some(ref caps) = self.server_capabilities
+            && matches!(
+                caps.definition_provider,
+                None | Some(DefinitionProvider::Bool(false))
+            )
+        {
+            self.set_lsp_status("Definition not supported by server", MessageType::Warning);
+            return;
+        }
+        let position = self.byte_offset_to_lsp_position(self.index);
+        let params = DefinitionParams {
+            work_done_progress_params: WorkDoneProgressParams::default(),
+            partial_result_params: PartialResultParams::default(),
+            text_document_position_params: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri },
+                position,
+            },
+        };
+        let Ok(params) = serde_json::to_value(params) else {
+            return;
+        };
+        let token = self.track_lsp_request(LspRequestKind::Definition);
+        if let Some(ref tx) = self.to_lsp_tx {
+            let _ = tx.send(ToLspMessage::Request {
+                method: "textDocument/definition".to_string(),
+                params,
+                kind: LspRequestKind::Definition,
+                token,
+            });
+        }
+        self.set_lsp_status("Finding definition...", MessageType::Info);
+    }
+    pub(super) fn request_hover(&mut self) {
+        if !self.document_opened {
+            self.set_lsp_status("LSP not ready", MessageType::Warning);
+            return;
+        }
+        if self.to_lsp_tx.is_none() {
+            self.set_lsp_status("LSP not ready", MessageType::Warning);
+            return;
+        }
+        let Some(uri) = self.document_uri.clone() else {
+            self.set_lsp_status("No document URI", MessageType::Warning);
+            return;
+        };
+        if let Some(ref caps) = self.server_capabilities
+            && matches!(
+                caps.hover_provider,
+                None | Some(HoverProvider::Bool(false))
+            )
+        {
+            self.set_lsp_status("Documentation not supported by server", MessageType::Warning);
+            return;
+        }
+        let position = self.byte_offset_to_lsp_position(self.index);
+        let params = HoverParams {
+            work_done_progress_params: WorkDoneProgressParams::default(),
+            text_document_position_params: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri },
+                position,
+            },
+        };
+        let Ok(params) = serde_json::to_value(params) else {
+            return;
+        };
+        let token = self.track_lsp_request(LspRequestKind::Hover);
+        if let Some(ref tx) = self.to_lsp_tx {
+            let _ = tx.send(ToLspMessage::Request {
+                method: "textDocument/hover".to_string(),
+                params,
+                kind: LspRequestKind::Hover,
+                token,
+            });
+        }
+        self.set_lsp_status("Loading documentation...", MessageType::Info);
     }
     pub(super) fn detect_formatting_options(&self) -> FormattingOptions {
         let total_lines = self.piece_tree.get_line_feed_count() + 1;
@@ -1290,10 +1383,16 @@ impl App {
         version: Option<i32>,
         mut diagnostics: Vec<Diagnostic>,
     ) -> bool {
-        if self.document_uri.as_ref() != Some(&uri) {
+        let Some(idx) = self
+            .documents
+            .iter()
+            .position(|doc| doc.document_uri.as_ref() == Some(&uri))
+        else {
             return false;
-        }
-        if version.is_some_and(|v| v < self.document_version) {
+        };
+        let active = idx == self.active_document;
+        let doc = &mut self.documents[idx];
+        if version.is_some_and(|v| v < doc.document_version) {
             return false;
         }
         diagnostics.sort_by(|a, b| {
@@ -1307,14 +1406,14 @@ impl App {
                         .cmp(&Self::diagnostic_severity_rank(b.severity))
                 })
         });
-        self.diagnostic_prefix_max_end.clear();
+        doc.diagnostic_prefix_max_end.clear();
         let mut max_end = 0u32;
         for diagnostic in &diagnostics {
             max_end = max_end.max(diagnostic.range.end.line);
-            self.diagnostic_prefix_max_end.push(max_end);
+            doc.diagnostic_prefix_max_end.push(max_end);
         }
-        self.diagnostics = diagnostics;
-        true
+        doc.diagnostics = diagnostics;
+        active
     }
     pub(super) fn first_diagnostic_candidate(&self, line: u32) -> usize {
         if self.diagnostic_prefix_max_end.len() == self.diagnostics.len() {
@@ -1354,7 +1453,14 @@ impl App {
                 .find(|&(_, off)| off < cursor_offset)
                 .unwrap_or(*targets.last().unwrap())
         };
-
+        self.jump_to_byte_offset(target_line, target_offset);
+    }
+    pub(super) fn jump_to_lsp_position(&mut self, position: LspPosition) {
+        let target_offset = self.lsp_position_to_byte_offset(position);
+        self.jump_to_byte_offset(position.line as usize, target_offset);
+    }
+    fn jump_to_byte_offset(&mut self, target_line: usize, target_offset: usize) {
+        let target_offset = target_offset.min(self.piece_tree.get_tree_len());
         let buf_end = self.buffer_start_index + self.buffer.len();
         if target_offset < self.buffer_start_index || target_offset >= buf_end {
             let new_top_line = target_line.saturating_sub(self.window_height / 2);
@@ -1376,5 +1482,80 @@ impl App {
             self.compute_position_from_index_due_to_insertion();
         }
         self.compute_new_horizontal_start_line();
+    }
+    pub(super) fn handle_lsp_definition(&mut self, locations: Vec<Location>) {
+        let Some(location) = locations.first() else {
+            self.set_lsp_status("No definition found", MessageType::Info);
+            return;
+        };
+        let same_document = self.document_uri.as_ref() == Some(&location.uri);
+        if !same_document {
+            let uri_str: &str = location.uri.as_ref();
+            let Ok(url) = Url::parse(uri_str) else {
+                self.set_lsp_status("Invalid definition URI", MessageType::Error);
+                return;
+            };
+            let Ok(path) = url.to_file_path() else {
+                self.set_lsp_status("Definition is not a file", MessageType::Warning);
+                return;
+            };
+            let path = path.to_string_lossy().to_string();
+            if let Err(err) = self.open_file_in_tab(&path, false) {
+                self.set_lsp_status(
+                    format!("Could not open definition: {err}"),
+                    MessageType::Error,
+                );
+                return;
+            }
+        }
+        self.jump_to_lsp_position(location.range.start);
+        self.lsp_status_message = None;
+    }
+    #[allow(deprecated)]
+    pub(super) fn handle_lsp_hover(&mut self, hover: Option<Hover>) {
+        let Some(hover) = hover else {
+            self.set_lsp_status("No documentation available", MessageType::Info);
+            return;
+        };
+        fn marked_to_string(marked: &gen_lsp_types::MarkedString) -> String {
+            match marked {
+                gen_lsp_types::MarkedString::String(s) => s.clone(),
+                gen_lsp_types::MarkedString::MarkedStringWithLanguage(marked) => {
+                    format!("```{}\n{}\n```", marked.language, marked.value)
+                }
+            }
+        }
+        let documentation = match hover.contents {
+            Contents::MarkupContent(content) => Documentation::MarkupContent(content),
+            Contents::MarkedString(marked) => match marked {
+                gen_lsp_types::MarkedString::String(s) => Documentation::String(s),
+                gen_lsp_types::MarkedString::MarkedStringWithLanguage(marked) => {
+                    Documentation::MarkupContent(MarkupContent::new(
+                        MarkupKind::Markdown,
+                        format!("```{}\n{}\n```", marked.language, marked.value),
+                    ))
+                }
+            },
+            Contents::MarkedStringList(list) => {
+                let parts: Vec<String> = list.iter().map(marked_to_string).collect();
+                Documentation::MarkupContent(MarkupContent::new(
+                    MarkupKind::Markdown,
+                    parts.join("\n\n"),
+                ))
+            }
+        };
+        let is_empty = match &documentation {
+            Documentation::String(s) => s.trim().is_empty(),
+            Documentation::MarkupContent(content) => content.value.trim().is_empty(),
+        };
+        if is_empty {
+            self.set_lsp_status("No documentation available", MessageType::Info);
+            return;
+        }
+        self.hover_popup = Some(HoverPopupState {
+            documentation,
+            scroll: 0,
+        });
+        self.lsp_status_message = None;
     }
 }

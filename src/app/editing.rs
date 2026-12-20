@@ -93,6 +93,15 @@ impl App {
         if key.kind == event::KeyEventKind::Release {
             return Ok(());
         }
+        if self.close_tab_confirm {
+            return self.handle_close_tab_confirm_key(key);
+        }
+        if self.explorer.open {
+            return self.handle_explorer_key(key);
+        }
+        if self.screen == Screen::Init {
+            return self.handle_init_screen_key(key);
+        }
         if let Some(mut request) = self.show_message_request.take() {
             let mut respond: Option<Option<MessageActionItem>> = None;
             match key.code {
@@ -143,6 +152,38 @@ impl App {
         }
         match self.mode {
             Mode::Normal => {
+                if self.hover_popup.is_some() {
+                    let close = matches!(
+                        key.code,
+                        KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('K')
+                    );
+                    if close {
+                        self.hover_popup = None;
+                    } else if let Some(ref mut popup) = self.hover_popup {
+                        match key.code {
+                            KeyCode::Char('j') | KeyCode::Down => {
+                                popup.scroll = popup.scroll.saturating_add(1);
+                            }
+                            KeyCode::Char('k') | KeyCode::Up => {
+                                popup.scroll = popup.scroll.saturating_sub(1);
+                            }
+                            KeyCode::PageDown => {
+                                popup.scroll = popup.scroll.saturating_add(10);
+                            }
+                            KeyCode::PageUp => {
+                                popup.scroll = popup.scroll.saturating_sub(10);
+                            }
+                            KeyCode::Char('d') if key.modifiers == KeyModifiers::CONTROL => {
+                                popup.scroll = popup.scroll.saturating_add(10);
+                            }
+                            KeyCode::Char('u') if key.modifiers == KeyModifiers::CONTROL => {
+                                popup.scroll = popup.scroll.saturating_sub(10);
+                            }
+                            _ => {}
+                        }
+                    }
+                    return Ok(());
+                }
                 if let CodeActionUiState::Open(ref mut state) = self.code_actions {
                     const MAX_VISIBLE: usize = 10;
                     match key.code {
@@ -208,11 +249,26 @@ impl App {
                         (PendingOperator::Leader, KeyCode::Char('l')) => {
                             self.pending_operator = Some(PendingOperator::LeaderLsp);
                         }
+                        (PendingOperator::Leader, KeyCode::Char('e')) => {
+                            self.open_file_explorer();
+                        }
+                        (PendingOperator::Leader, KeyCode::Char('c')) => {
+                            self.request_close_current_tab();
+                        }
                         (PendingOperator::LeaderLsp, KeyCode::Char('a')) => {
                             self.request_code_actions();
                         }
                         (PendingOperator::LeaderLsp, KeyCode::Char('f')) => {
                             self.request_formatting();
+                        }
+                        (PendingOperator::Goto, KeyCode::Char('d')) => {
+                            self.request_definition();
+                        }
+                        (PendingOperator::Goto, KeyCode::Char('t')) => {
+                            self.next_tab();
+                        }
+                        (PendingOperator::Goto, KeyCode::Char('T')) => {
+                            self.prev_tab();
                         }
                         _ => {}
                     }
@@ -221,6 +277,15 @@ impl App {
                 match key.code {
                     KeyCode::Char(' ') if key.modifiers.is_empty() => {
                         self.pending_operator = Some(PendingOperator::Leader);
+                    }
+                    KeyCode::Char('g') => {
+                        self.pending_operator = Some(PendingOperator::Goto);
+                    }
+                    KeyCode::Char('K') => {
+                        self.request_hover();
+                    }
+                    KeyCode::Char('k') if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                        self.request_hover();
                     }
                     KeyCode::Char('i') => {
                         self.mode = Mode::Insert;
@@ -362,12 +427,28 @@ impl App {
                         (PendingOperator::Leader, KeyCode::Char('l')) => {
                             self.pending_operator = Some(PendingOperator::LeaderLsp);
                         }
+                        (PendingOperator::Leader, KeyCode::Char('e')) => {
+                            self.open_file_explorer();
+                        }
+                        (PendingOperator::Leader, KeyCode::Char('c')) => {
+                            self.request_close_current_tab();
+                        }
                         (PendingOperator::LeaderLsp, KeyCode::Char('a')) => {
                             self.request_code_actions();
                         }
                         (PendingOperator::LeaderLsp, KeyCode::Char('f')) => {
                             self.request_formatting();
                             self.mode = Mode::Normal;
+                        }
+                        (PendingOperator::Goto, KeyCode::Char('d')) => {
+                            self.request_definition();
+                            self.mode = Mode::Normal;
+                        }
+                        (PendingOperator::Goto, KeyCode::Char('t')) => {
+                            self.next_tab();
+                        }
+                        (PendingOperator::Goto, KeyCode::Char('T')) => {
+                            self.prev_tab();
                         }
                         _ => {}
                     }
@@ -377,6 +458,9 @@ impl App {
                     KeyCode::Char(' ') if key.modifiers.is_empty() => {
                         self.pending_operator = Some(PendingOperator::Leader);
                     }
+                    KeyCode::Char('g') => {
+                        self.pending_operator = Some(PendingOperator::Goto);
+                    }
                     KeyCode::Esc | KeyCode::Char('v') => {
                         self.mode = Mode::Normal;
                     }
@@ -384,12 +468,13 @@ impl App {
                         if let Some(range) = self.visual_selection_range()
                             && !range.is_empty()
                         {
-                            self.yank_buffer.clear();
+                            let mut yanked = String::new();
                             self.piece_tree.get_sub_text(
-                                &mut self.yank_buffer,
+                                &mut yanked,
                                 range.start,
                                 range.len(),
                             );
+                            self.yank_buffer = yanked;
                             self.yank_is_linewise = false;
                             self.delete(range.start, range.len());
                             self.fix_normal_cursor_after_mutation();
@@ -400,12 +485,13 @@ impl App {
                         if let Some(range) = self.visual_selection_range()
                             && !range.is_empty()
                         {
-                            self.yank_buffer.clear();
+                            let mut yanked = String::new();
                             self.piece_tree.get_sub_text(
-                                &mut self.yank_buffer,
+                                &mut yanked,
                                 range.start,
                                 range.len(),
                             );
+                            self.yank_buffer = yanked;
                             self.yank_is_linewise = false;
                             self.delete(range.start, range.len());
                         }
@@ -416,12 +502,13 @@ impl App {
                         if let Some(range) = self.visual_selection_range()
                             && !range.is_empty()
                         {
-                            self.yank_buffer.clear();
+                            let mut yanked = String::new();
                             self.piece_tree.get_sub_text(
-                                &mut self.yank_buffer,
+                                &mut yanked,
                                 range.start,
                                 range.len(),
                             );
+                            self.yank_buffer = yanked;
                             self.yank_is_linewise = false;
                         }
                         self.mode = Mode::Normal;
@@ -529,9 +616,8 @@ impl App {
                             return Ok(());
                         }
                         KeyCode::Esc => {
-                            if let Some(ref tx) = self.to_lsp_tx
-                                && completion.pending_resolve_idx.is_some()
-                            {
+                            let pending_resolve = completion.pending_resolve_idx.is_some();
+                            if pending_resolve && let Some(ref tx) = self.to_lsp_tx {
                                 let _ = tx
                                     .send(ToLspMessage::Cancel(LspRequestKind::CompletionResolve));
                             }
@@ -875,8 +961,14 @@ impl App {
     }
     pub(super) fn reparse_syntax_tree(&mut self, edit: ByteEdit) {
         self.highlight_generation = self.highlight_generation.wrapping_add(1);
-        let (Some(parser), Some(syntax_tree)) = (self.parser.as_mut(), self.syntax_tree.as_mut())
-        else {
+        let doc = &mut self.documents[self.active_document];
+        let Document {
+            parser,
+            syntax_tree,
+            piece_tree,
+            ..
+        } = doc;
+        let (Some(parser), Some(syntax_tree)) = (parser.as_mut(), syntax_tree.as_mut()) else {
             return;
         };
         syntax_tree.edit(&InputEdit {
@@ -887,13 +979,15 @@ impl App {
             old_end_position: edit.old_end_position,
             new_end_position: edit.new_end_position,
         });
-        self.syntax_tree = parser.parse_with_options(
+        let old_tree = syntax_tree.clone();
+        let new_tree = parser.parse_with_options(
             &mut |byte_offset: usize, _position: Point| -> &[u8] {
-                self.piece_tree.get_bytes_starting_at(byte_offset)
+                piece_tree.get_bytes_starting_at(byte_offset)
             },
-            Some(syntax_tree),
+            Some(&old_tree),
             None,
         );
+        *syntax_tree = new_tree.unwrap_or(old_tree);
     }
     pub(super) fn push_undo_state(&mut self, state: UndoRedoState) {
         if self.undo_states.len() >= crate::piece_tree::MAX_UNDO_HISTORY {

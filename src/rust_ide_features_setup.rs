@@ -17,8 +17,9 @@ use gen_lsp_types::{
     ClientCodeActionResolveOptions, ClientCompletionItemOptions,
     ClientCompletionItemResolveOptions, CodeAction, CodeActionClientCapabilities, CodeActionKind,
     CodeActionResponse, CompletionClientCapabilities, CompletionItem, CompletionItemTag,
-    CompletionItemTagOptions, CompletionResponse, DocumentFormattingClientCapabilities,
-    InitializeParams, InitializedParams, MarkupKind, ProgressParams,
+    CompletionItemTagOptions, CompletionResponse, Definition, DefinitionClientCapabilities,
+    DefinitionResponse, DocumentFormattingClientCapabilities, Hover, HoverClientCapabilities,
+    InitializeParams, InitializedParams, Location, MarkupKind, ProgressParams,
     PublishDiagnosticsClientCapabilities, PublishDiagnosticsParams, TextDocumentClientCapabilities,
     TextDocumentSyncClientCapabilities, TextEdit, Uri, WindowClientCapabilities,
     WorkDoneProgressBegin, WorkDoneProgressCreateParams, WorkDoneProgressEnd,
@@ -211,6 +212,14 @@ fn build_client_capabilities() -> ClientCapabilities {
             }),
             formatting: Some(DocumentFormattingClientCapabilities {
                 dynamic_registration: Some(false),
+            }),
+            hover: Some(HoverClientCapabilities {
+                dynamic_registration: Some(false),
+                content_format: Some(vec![MarkupKind::Markdown, MarkupKind::PlainText]),
+            }),
+            definition: Some(DefinitionClientCapabilities {
+                dynamic_registration: Some(false),
+                link_support: Some(true),
             }),
             publish_diagnostics: Some(PublishDiagnosticsClientCapabilities::default()),
             ..Default::default()
@@ -512,6 +521,8 @@ fn writer_loop<W: Write>(
                         | LspRequestKind::CodeAction
                         | LspRequestKind::CodeActionResolve
                         | LspRequestKind::Formatting
+                        | LspRequestKind::Definition
+                        | LspRequestKind::Hover
                 ) && cancel_pending_requests(&state.pending_requests, &mut writer, kind).is_err()
                 {
                     break;
@@ -926,6 +937,76 @@ fn handle_pending_response(
         },
         LspRequestKind::ExecuteCommand => match response.response_result {
             Ok(_) => {}
+            Err(err) if err.code == LSP_REQUEST_CANCELLED => {}
+            Err(err) => {
+                let _ = ui_event_tx.send(UIEvent::LspRequestFailed {
+                    token,
+                    kind,
+                    message: err.message,
+                });
+            }
+        },
+        LspRequestKind::Definition => match response.response_result {
+            Ok(val) if val.is_null() => {
+                let _ = ui_event_tx.send(UIEvent::LspDefinition {
+                    token,
+                    locations: Vec::new(),
+                });
+            }
+            Ok(val) => match serde_json::from_value::<DefinitionResponse>(val) {
+                Ok(response) => {
+                    let locations = match response {
+                        DefinitionResponse::Definition(Definition::Location(location)) => {
+                            vec![location]
+                        }
+                        DefinitionResponse::Definition(Definition::LocationList(locations)) => {
+                            locations
+                        }
+                        DefinitionResponse::DefinitionLinkList(links) => links
+                            .into_iter()
+                            .map(|link| {
+                                Location::new(link.target_uri, link.target_selection_range)
+                            })
+                            .collect(),
+                    };
+                    let _ = ui_event_tx.send(UIEvent::LspDefinition { token, locations });
+                }
+                Err(err) => {
+                    let _ = ui_event_tx.send(UIEvent::LspRequestFailed {
+                        token,
+                        kind,
+                        message: format!("Failed to parse definition: {err}"),
+                    });
+                }
+            },
+            Err(err) if err.code == LSP_REQUEST_CANCELLED => {}
+            Err(err) => {
+                let _ = ui_event_tx.send(UIEvent::LspRequestFailed {
+                    token,
+                    kind,
+                    message: err.message,
+                });
+            }
+        },
+        LspRequestKind::Hover => match response.response_result {
+            Ok(val) if val.is_null() => {
+                let _ = ui_event_tx.send(UIEvent::LspHover { token, hover: None });
+            }
+            Ok(val) => match serde_json::from_value::<Hover>(val) {
+                Ok(hover) => {
+                    let _ = ui_event_tx.send(UIEvent::LspHover {
+                        token,
+                        hover: Some(hover),
+                    });
+                }
+                Err(err) => {
+                    let _ = ui_event_tx.send(UIEvent::LspRequestFailed {
+                        token,
+                        kind,
+                        message: format!("Failed to parse hover: {err}"),
+                    });
+                }
+            },
             Err(err) if err.code == LSP_REQUEST_CANCELLED => {}
             Err(err) => {
                 let _ = ui_event_tx.send(UIEvent::LspRequestFailed {

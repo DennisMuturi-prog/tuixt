@@ -2101,3 +2101,396 @@ fn insert_right_across_wrapped_lines_reaches_logical_end() {
     }
     assert_eq!(app.index, content.len());
 }
+
+#[test]
+fn init_screen_creates_and_opens_files() {
+    let dir = std::env::temp_dir().join(format!(
+        "tuixt-init-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let new_path = dir.join("new_file.txt");
+    let existing_path = dir.join("existing.txt");
+    std::fs::write(&existing_path, "existing content\n").unwrap();
+
+    let (_tx, rx) = mpsc::channel();
+    let mut app = App::new_init(80, 24, rx);
+    assert_eq!(app.screen, Screen::Init);
+    assert!(app.documents.is_empty());
+
+    press_key(&mut app, KeyCode::Char('n'));
+    for ch in new_path.to_string_lossy().chars() {
+        press_key(&mut app, KeyCode::Char(ch));
+    }
+    press_key(&mut app, KeyCode::Enter);
+    assert_eq!(app.screen, Screen::Editor);
+    assert_eq!(app.documents.len(), 1);
+    assert_eq!(app.file_path, new_path.to_string_lossy());
+    let mut text = String::new();
+    app.piece_tree.get_text(&mut text);
+    assert_eq!(text, "");
+
+    // Returning to the init screen and opening an existing file works too.
+    let (_tx2, rx2) = mpsc::channel();
+    let mut app2 = App::new_init(80, 24, rx2);
+    press_key(&mut app2, KeyCode::Char('o'));
+    for ch in existing_path.to_string_lossy().chars() {
+        press_key(&mut app2, KeyCode::Char(ch));
+    }
+    press_key(&mut app2, KeyCode::Enter);
+    assert_eq!(app2.screen, Screen::Editor);
+    assert_eq!(app2.documents.len(), 1);
+    let mut text2 = String::new();
+    app2.piece_tree.get_text(&mut text2);
+    assert_eq!(text2, "existing content\n");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn explorer_opens_files_in_tabs_and_tabs_can_switch_and_close() {
+    let dir = std::env::temp_dir().join(format!(
+        "tuixt-explorer-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let first = dir.join("a.txt");
+    let second = dir.join("b.txt");
+    std::fs::write(&first, "aaa\n").unwrap();
+    std::fs::write(&second, "bbb\n").unwrap();
+
+    let (_tx, rx) = mpsc::channel();
+    let mut app = App::new(
+        "aaa\n",
+        80,
+        24,
+        false,
+        None,
+        first.to_string_lossy().to_string(),
+        None,
+        None,
+        rx,
+    );
+    app.compute_line_starts_with_no_wrap();
+    app.explorer.root = dir.clone();
+    app.open_file_explorer();
+    assert!(app.explorer.open);
+    assert!(app.explorer.rows.iter().any(|r| r.name == "a.txt"));
+    assert!(app.explorer.rows.iter().any(|r| r.name == "b.txt"));
+
+    let b_idx = app
+        .explorer
+        .rows
+        .iter()
+        .position(|r| r.name == "b.txt")
+        .unwrap();
+    for _ in 0..b_idx {
+        press_key(&mut app, KeyCode::Char('j'));
+    }
+    press_key(&mut app, KeyCode::Enter);
+    assert!(!app.explorer.open);
+    assert_eq!(app.documents.len(), 2);
+    assert_eq!(app.active_document, 1);
+    assert_eq!(app.file_path, second.to_string_lossy());
+
+    // g t switches to the next tab, wrapping to the first.
+    press_key(&mut app, KeyCode::Char('g'));
+    press_key(&mut app, KeyCode::Char('t'));
+    assert_eq!(app.active_document, 0);
+    assert_eq!(app.file_path, first.to_string_lossy());
+
+    // Space e opens the explorer, and Space e again closes it.
+    press_key(&mut app, KeyCode::Char(' '));
+    press_key(&mut app, KeyCode::Char('e'));
+    assert!(app.explorer.open);
+    press_key(&mut app, KeyCode::Char(' '));
+    press_key(&mut app, KeyCode::Char('e'));
+    assert!(!app.explorer.open);
+
+    // Space c closes the active tab (a.txt); one tab remains.
+    press_key(&mut app, KeyCode::Char(' '));
+    press_key(&mut app, KeyCode::Char('c'));
+    assert_eq!(app.documents.len(), 1);
+    assert_eq!(app.file_path, second.to_string_lossy());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn closing_dirty_tab_prompts_and_can_be_cancelled_or_discarded() {
+    let dir = std::env::temp_dir().join(format!(
+        "tuixt-dirty-tab-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let first = dir.join("a.txt");
+    let second = dir.join("b.txt");
+    std::fs::write(&first, "aaa\n").unwrap();
+    std::fs::write(&second, "bbb\n").unwrap();
+
+    let (_tx, rx) = mpsc::channel();
+    let mut app = App::new(
+        "aaa\n",
+        80,
+        24,
+        false,
+        None,
+        first.to_string_lossy().to_string(),
+        None,
+        None,
+        rx,
+    );
+    app.compute_line_starts_with_no_wrap();
+    app.open_file_in_tab(&second.to_string_lossy(), false).unwrap();
+    assert_eq!(app.documents.len(), 2);
+    app.dirty = true;
+
+    press_key(&mut app, KeyCode::Char(' '));
+    press_key(&mut app, KeyCode::Char('c'));
+    assert!(app.close_tab_confirm);
+    press_key(&mut app, KeyCode::Esc);
+    assert!(!app.close_tab_confirm);
+    assert_eq!(app.documents.len(), 2);
+
+    press_key(&mut app, KeyCode::Char(' '));
+    press_key(&mut app, KeyCode::Char('c'));
+    press_key(&mut app, KeyCode::Char('n'));
+    assert!(!app.close_tab_confirm);
+    assert_eq!(app.documents.len(), 1);
+    assert_eq!(app.file_path, first.to_string_lossy());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn init_screen_space_e_opens_explorer_sidebar_and_can_open_file() {
+    let dir = std::env::temp_dir().join(format!(
+        "tuixt-init-explorer-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("from_explorer.txt");
+    std::fs::write(&file, "explorer content\n").unwrap();
+
+    let (_tx, rx) = mpsc::channel();
+    let mut app = App::new_init(80, 24, rx);
+    app.explorer.root = dir.clone();
+    press_key(&mut app, KeyCode::Char(' '));
+    press_key(&mut app, KeyCode::Char('e'));
+    assert!(app.explorer.open);
+    assert_eq!(app.screen, Screen::Init);
+
+    // Esc closes the sidebar and returns to the init screen.
+    press_key(&mut app, KeyCode::Esc);
+    assert!(!app.explorer.open);
+    assert_eq!(app.screen, Screen::Init);
+
+    // Reopen and activate the file to leave the init screen with that file open.
+    press_key(&mut app, KeyCode::Char(' '));
+    press_key(&mut app, KeyCode::Char('e'));
+    let file_idx = app
+        .explorer
+        .rows
+        .iter()
+        .position(|r| r.name == "from_explorer.txt")
+        .unwrap();
+    for _ in 0..file_idx {
+        press_key(&mut app, KeyCode::Char('j'));
+    }
+    press_key(&mut app, KeyCode::Enter);
+    assert_eq!(app.screen, Screen::Editor);
+    assert_eq!(app.documents.len(), 1);
+    assert!(!app.explorer.open);
+    let mut text = String::new();
+    app.piece_tree.get_text(&mut text);
+    assert_eq!(text, "explorer content\n");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn goto_definition_and_hover_requests_and_handlers() {
+    let (_ui_tx, ui_rx) = mpsc::channel();
+    let (lsp_tx, lsp_rx) = mpsc::channel();
+    let content = "fn foo() {}\nfn main() {\n    foo();\n}\n";
+    let mut app = App::new(
+        content,
+        80,
+        24,
+        false,
+        None,
+        "src/main.rs".to_string(),
+        None,
+        None,
+        ui_rx,
+    );
+    app.compute_line_starts_with_no_wrap();
+    app.to_lsp_tx = Some(lsp_tx);
+    app.lsp_did_open();
+    let _ = lsp_rx.try_recv().unwrap(); // didOpen
+
+    // Put the cursor on `foo` in `foo();`.
+    app.index = content.find("foo();").unwrap();
+    app.compute_position_from_index_due_to_insertion();
+
+    // gd sends textDocument/definition at the cursor.
+    press_key(&mut app, KeyCode::Char('g'));
+    assert_eq!(app.pending_operator, Some(PendingOperator::Goto));
+    press_key(&mut app, KeyCode::Char('d'));
+    assert_eq!(app.pending_operator, None);
+    match lsp_rx.try_recv().unwrap() {
+        ToLspMessage::Request {
+            method,
+            params,
+            kind,
+            ..
+        } => {
+            assert_eq!(method, "textDocument/definition");
+            assert_eq!(kind, LspRequestKind::Definition);
+            assert_eq!(params["position"]["line"], 2);
+            assert_eq!(params["position"]["character"], 4);
+        }
+        _ => panic!("expected definition request"),
+    }
+
+    // A same-file definition moves the cursor to the target range start.
+    let doc_uri = app.document_uri.clone().unwrap();
+    app.handle_lsp_definition(vec![Location::new(
+        doc_uri.clone(),
+        LspRange::new(LspPosition::new(0, 3), LspPosition::new(0, 6)),
+    )]);
+    assert_eq!(app.index, 3);
+    assert!(app.lsp_status_message.is_none());
+
+    // An empty result reports that no definition was found.
+    app.handle_lsp_definition(Vec::new());
+    assert_eq!(
+        app.lsp_status_message.as_ref().map(|(m, _)| m.as_str()),
+        Some("No definition found")
+    );
+
+    // Shift+K sends textDocument/hover and opens the documentation popup.
+    press_key(&mut app, KeyCode::Char('K'));
+    match lsp_rx.try_recv().unwrap() {
+        ToLspMessage::Request {
+            method,
+            params,
+            kind,
+            ..
+        } => {
+            assert_eq!(method, "textDocument/hover");
+            assert_eq!(kind, LspRequestKind::Hover);
+            assert_eq!(params["position"]["line"], 0);
+            assert_eq!(params["position"]["character"], 3);
+        }
+        _ => panic!("expected hover request"),
+    }
+    app.handle_lsp_hover(Some(Hover::new(
+        Contents::MarkupContent(MarkupContent::new(
+            MarkupKind::Markdown,
+            "```rust\nfn foo()\n```\n\nDocumentation here.".to_string(),
+        )),
+        None,
+    )));
+    assert!(app.hover_popup.is_some());
+    assert!(app.lsp_status_message.is_none());
+
+    // j/k scroll the popup and Esc closes it.
+    press_key(&mut app, KeyCode::Char('j'));
+    assert_eq!(app.hover_popup.as_ref().map(|p| p.scroll), Some(1));
+    press_key(&mut app, KeyCode::Char('k'));
+    assert_eq!(app.hover_popup.as_ref().map(|p| p.scroll), Some(0));
+    press_key(&mut app, KeyCode::Esc);
+    assert!(app.hover_popup.is_none());
+
+    // Null hover shows a status message instead of a popup.
+    app.handle_lsp_hover(None);
+    assert!(app.hover_popup.is_none());
+    assert_eq!(
+        app.lsp_status_message.as_ref().map(|(m, _)| m.as_str()),
+        Some("No documentation available")
+    );
+
+    // Unsupported capabilities prevent requests.
+    app.server_capabilities = Some(ServerCapabilities {
+        definition_provider: Some(DefinitionProvider::Bool(false)),
+        hover_provider: Some(HoverProvider::Bool(false)),
+        ..Default::default()
+    });
+    app.lsp_status_message = None;
+    press_key(&mut app, KeyCode::Char('g'));
+    press_key(&mut app, KeyCode::Char('d'));
+    assert_eq!(
+        app.lsp_status_message.as_ref().map(|(m, _)| m.as_str()),
+        Some("Definition not supported by server")
+    );
+    press_key(&mut app, KeyCode::Char('K'));
+    assert_eq!(
+        app.lsp_status_message.as_ref().map(|(m, _)| m.as_str()),
+        Some("Documentation not supported by server")
+    );
+    assert!(lsp_rx.try_recv().is_err());
+}
+
+#[test]
+fn goto_definition_opens_other_file_in_tab_and_jumps() {
+    let dir = std::env::temp_dir().join(format!(
+        "tuixt-definition-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let first = dir.join("a.rs");
+    let second = dir.join("b.rs");
+    std::fs::write(&first, "fn main() {\n    target();\n}\n").unwrap();
+    std::fs::write(&second, "fn other() {}\nfn target() {\n    let x = 1;\n}\n").unwrap();
+
+    let (_ui_tx, ui_rx) = mpsc::channel();
+    let mut app = App::new(
+        "fn main() {\n    target();\n}\n",
+        80,
+        24,
+        false,
+        None,
+        first.to_string_lossy().to_string(),
+        None,
+        None,
+        ui_rx,
+    );
+    app.compute_line_starts_with_no_wrap();
+    let second_uri = file_path_to_uri(&second.to_string_lossy()).unwrap();
+    app.handle_lsp_definition(vec![Location::new(
+        second_uri,
+        LspRange::new(LspPosition::new(1, 3), LspPosition::new(1, 9)),
+    )]);
+
+    assert_eq!(app.documents.len(), 2);
+    assert_eq!(app.active_document, 1);
+    assert_eq!(app.file_path, second.to_string_lossy());
+    let mut text = String::new();
+    app.piece_tree.get_text(&mut text);
+    assert_eq!(text, "fn other() {}\nfn target() {\n    let x = 1;\n}\n");
+    // Line 1, character 3 is the `target` identifier in b.rs.
+    assert_eq!(app.index, text.find("target").unwrap());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

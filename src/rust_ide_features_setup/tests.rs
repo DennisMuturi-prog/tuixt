@@ -636,3 +636,74 @@ fn handle_notification_forwards_logs_progress_and_diagnostics() {
         UIEvent::LspProgress { .. }
     ));
 }
+
+#[test]
+fn handles_definition_and_hover_responses() {
+    let (tx, rx) = mpsc::channel();
+
+    handle_pending_response(
+        LspRequestKind::Definition,
+        Response::new_ok(
+            10.into(),
+            json!({
+                "uri": "file:///tmp/main.rs",
+                "range": {
+                    "start": { "line": 1, "character": 4 },
+                    "end": { "line": 1, "character": 8 }
+                }
+            }),
+        ),
+        1,
+        &tx,
+    );
+    match rx.try_recv().unwrap() {
+        UIEvent::LspDefinition { token, locations } => {
+            assert_eq!(token, 1);
+            assert_eq!(locations.len(), 1);
+            assert_eq!(locations[0].uri, Uri::from("file:///tmp/main.rs"));
+            assert_eq!(locations[0].range.start, gen_lsp_types::Position::new(1, 4));
+        }
+        _ => panic!("expected LspDefinition"),
+    }
+
+    handle_pending_response(
+        LspRequestKind::Definition,
+        Response::new_ok(11.into(), serde_json::Value::Null),
+        2,
+        &tx,
+    );
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        UIEvent::LspDefinition { token: 2, locations } if locations.is_empty()
+    ));
+
+    handle_pending_response(
+        LspRequestKind::Hover,
+        Response::new_ok(
+            12.into(),
+            json!({
+                "contents": {
+                    "kind": "markdown",
+                    "value": "```rust\nfn main()\n```"
+                }
+            }),
+        ),
+        3,
+        &tx,
+    );
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        UIEvent::LspHover { token: 3, hover: Some(_) }
+    ));
+
+    handle_pending_response(
+        LspRequestKind::Hover,
+        Response::new_ok(13.into(), serde_json::Value::Null),
+        4,
+        &tx,
+    );
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        UIEvent::LspHover { token: 4, hover: None }
+    ));
+}

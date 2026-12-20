@@ -14,25 +14,18 @@ use tuixt::{
 };
 
 fn main() -> Result<(),Box<dyn Error>>{
-    let (file_path, file_contents) = {
-        let mut args = env::args();
-        match args.nth(1) {
-            Some(arg1) => {
-                println!("arg is {}", arg1);
-                match fs::read_to_string(&arg1) {
-                    Ok(source) => (arg1, source),
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => (arg1, String::new()),
-                    Err(err) => {
-                        panic!("the err is {}", err);
-                    }
-                }
+    let file_arg = env::args().nth(1);
+    let (file_path, file_contents) = match file_arg {
+        Some(arg1) => match fs::read_to_string(&arg1) {
+            Ok(source) => (arg1, source),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => (arg1, String::new()),
+            Err(err) => {
+                panic!("the err is {}", err);
             }
-            None => {
-                println!("provide the file path or file name");
-                ("".to_string(), "".to_string())
-            }
-        }
+        },
+        None => (String::new(), String::new()),
     };
+    let received_file = !file_path.is_empty();
     let (initial_window_width, initial_window_height) = match size() {
         Ok(dimensions) => dimensions,
         Err(err) => {
@@ -45,23 +38,17 @@ fn main() -> Result<(),Box<dyn Error>>{
         return Ok(());
     }
     execute!(std::io::stdout(), EnableBracketedPaste)?;
-    
 
     let (ui_event_tx, ui_event_rx) = mpsc::channel::<UIEvent>();
-    let lsp_ui_event_tx=ui_event_tx.clone();
-    let (parser, highlights_query, highlights_styles, mut lsp_handle) = if file_path.ends_with(".rs")
+    let (parser, highlights_query, highlights_styles) = if file_path.ends_with(".rs")
     {
-        let start = std::env::current_dir().expect("failed to get current directory");
-        let root_path = find_rust_project_root(&start);
-        let root_uri = root_path.as_deref().and_then(path_to_uri);
-        let lsp_handle = start_rust_lsp(root_uri, String::new(), lsp_ui_event_tx);
         let (parser, highlights_query, highlights_styles) =
             rust_syntax_highlighting_setup().map_or((None, None, None), |(parser, query, styles)| {
                 (Some(parser), Some(query), Some(styles))
             });
-        (parser, highlights_query, highlights_styles, Some(lsp_handle))
+        (parser, highlights_query, highlights_styles)
     } else {
-        (None, None, None, None)
+        (None, None, None)
     };
     let term_ui_event_tx=ui_event_tx.clone();
     thread::spawn(move || {
@@ -84,22 +71,30 @@ fn main() -> Result<(),Box<dyn Error>>{
             }
         }
     });
-    let mut app = App::new(
-        &file_contents,
-        (initial_window_width - 5) as usize,
-        (initial_window_height - 5) as usize,
-        true,
-        parser,
-        file_path,
-        highlights_query,
-        highlights_styles,
-        ui_event_rx,
-    );
+    let mut app = if received_file {
+        App::new(
+            &file_contents,
+            (initial_window_width - 5) as usize,
+            (initial_window_height - 5) as usize,
+            true,
+            parser,
+            file_path,
+            highlights_query,
+            highlights_styles,
+            ui_event_rx,
+        )
+    } else {
+        App::new_init(initial_window_width, initial_window_height, ui_event_rx)
+    };
+    let lsp_ui_event_tx = ui_event_tx.clone();
+    app.set_lsp_starter(Box::new(move || {
+        let start = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        let root_path = find_rust_project_root(&start);
+        let root_uri = root_path.as_deref().and_then(path_to_uri);
+        start_rust_lsp(root_uri, String::new(), lsp_ui_event_tx.clone())
+    }));
     ratatui::run(|terminal| app.run(terminal))?;
     execute!(std::io::stdout(), DisableBracketedPaste)?;
     execute!(std::io::stdout(), SetCursorStyle::DefaultUserShape)?;
-    if let Some(ref mut handle) = lsp_handle {
-        handle.shutdown();
-    }
     Ok(())
 }

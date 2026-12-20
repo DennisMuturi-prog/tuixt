@@ -124,14 +124,15 @@ impl App {
 
     pub(super) fn yank_current_line(&mut self) {
         let range = self.current_line_byte_range();
-        self.yank_buffer.clear();
+        let mut yanked = String::new();
         if !range.is_empty() {
             self.piece_tree
-                .get_sub_text(&mut self.yank_buffer, range.start, range.len());
+                .get_sub_text(&mut yanked, range.start, range.len());
         }
-        if !self.yank_buffer.ends_with('\n') {
-            self.yank_buffer.push('\n');
+        if !yanked.ends_with('\n') {
+            yanked.push('\n');
         }
+        self.yank_buffer = yanked;
         self.yank_is_linewise = true;
     }
 
@@ -139,14 +140,15 @@ impl App {
         let line_no = self.current_hard_line();
         let total_lines = self.piece_tree.get_line_feed_count() + 1;
         let line_range = self.current_line_byte_range();
-        self.yank_buffer.clear();
+        let mut yanked = String::new();
         if !line_range.is_empty() {
             self.piece_tree
-                .get_sub_text(&mut self.yank_buffer, line_range.start, line_range.len());
+                .get_sub_text(&mut yanked, line_range.start, line_range.len());
         }
-        if !self.yank_buffer.ends_with('\n') {
-            self.yank_buffer.push('\n');
+        if !yanked.ends_with('\n') {
+            yanked.push('\n');
         }
+        self.yank_buffer = yanked;
         self.yank_is_linewise = true;
 
         let mut delete_range = line_range;
@@ -483,18 +485,25 @@ impl App {
             .min(self.window_width.saturating_sub(1));
     }
     pub(super) fn refresh_to_append_content(&mut self, new_hard_lines_created: usize) {
-        self.buffer.truncate(
-            self.top_visible_line.hard_line_info.start_idx_in_global_buf - self.buffer_start_index,
+        let doc = &mut self.documents[self.active_document];
+        let keep_len = doc
+            .top_visible_line
+            .hard_line_info
+            .start_idx_in_global_buf
+            - doc.buffer_start_index;
+        doc.buffer.truncate(keep_len);
+        let buffer_before_append_len = doc.buffer.len();
+        doc.piece_tree.get_lines_text(
+            doc.top_visible_line.hard_line_info.hard_line_no,
+            doc.window_height + new_hard_lines_created,
+            &mut doc.buffer,
         );
-        let buffer_before_append_len = self.buffer.len();
-        self.piece_tree.get_lines_text(
-            self.top_visible_line.hard_line_info.hard_line_no,
-            self.window_height + new_hard_lines_created,
-            &mut self.buffer,
-        );
-        self.render_lines
-            .truncate(self.top_visible_line.hard_line_info.pos_into_render_lines);
-        self.no_of_hard_lines_queried = 0;
+        let truncate_render = doc
+            .top_visible_line
+            .hard_line_info
+            .pos_into_render_lines;
+        doc.render_lines.truncate(truncate_render);
+        doc.no_of_hard_lines_queried = 0;
         if self.wrap {
             let added_hard_lines = self.buffer[buffer_before_append_len..].lines().count();
             self.no_of_hard_lines_queried = added_hard_lines;
@@ -513,14 +522,15 @@ impl App {
         }
     }
     pub(super) fn refresh_content_for_current_visible_window(&mut self) {
-        self.buffer.clear();
-        self.piece_tree.get_lines_text(
-            self.top_visible_line.hard_line_info.hard_line_no,
-            self.window_height,
-            &mut self.buffer,
+        let doc = &mut self.documents[self.active_document];
+        doc.buffer.clear();
+        doc.piece_tree.get_lines_text(
+            doc.top_visible_line.hard_line_info.hard_line_no,
+            doc.window_height,
+            &mut doc.buffer,
         );
-        self.render_lines.clear();
-        self.no_of_hard_lines_queried = 0;
+        doc.render_lines.clear();
+        doc.no_of_hard_lines_queried = 0;
         if self.wrap {
             self.compute_line_starts_with_wrap();
         } else {
@@ -628,10 +638,11 @@ impl App {
     }
     pub(super) fn request_more_lines(&mut self) {
         let previous_buffer_len = self.buffer.len();
-        self.piece_tree.get_lines_text(
-            self.top_visible_line.hard_line_info.hard_line_no + self.no_of_hard_lines_queried,
-            self.window_height,
-            &mut self.buffer,
+        let doc = &mut self.documents[self.active_document];
+        doc.piece_tree.get_lines_text(
+            doc.top_visible_line.hard_line_info.hard_line_no + doc.no_of_hard_lines_queried,
+            doc.window_height,
+            &mut doc.buffer,
         );
         if self.wrap {
             if self.buffer.len() == previous_buffer_len {
@@ -861,29 +872,34 @@ impl App {
         }
         let mut offset = 0;
         let mut no_of_hard_lines = 0;
-        for line in self.buffer.lines() {
-            no_of_hard_lines += 1;
-            let txt_line = TextEditorLine {
-                start_in_buffer: offset,
-                length: line.len(),
-                line_type: LineType::Independent,
-                width: line.width(),
-            };
-            self.render_lines.push(txt_line);
-            offset += line.len();
-            if offset < self.buffer.len() && self.buffer.as_bytes()[offset] == b'\n' {
-                if let Some(last) = self.render_lines.last_mut() {
-                    last.length += 1;
-                }
-                offset += 1;
-            } else if offset < self.buffer.len() && self.buffer.as_bytes()[offset] == b'\r' {
-                offset += 2;
-                if let Some(last) = self.render_lines.last_mut() {
-                    last.length += 2;
+        {
+            let doc = &mut self.documents[self.active_document];
+            let buffer = &doc.buffer;
+            let render_lines = &mut doc.render_lines;
+            for line in buffer.lines() {
+                no_of_hard_lines += 1;
+                let txt_line = TextEditorLine {
+                    start_in_buffer: offset,
+                    length: line.len(),
+                    line_type: LineType::Independent,
+                    width: line.width(),
+                };
+                render_lines.push(txt_line);
+                offset += line.len();
+                if offset < buffer.len() && buffer.as_bytes()[offset] == b'\n' {
+                    if let Some(last) = render_lines.last_mut() {
+                        last.length += 1;
+                    }
+                    offset += 1;
+                } else if offset < buffer.len() && buffer.as_bytes()[offset] == b'\r' {
+                    offset += 2;
+                    if let Some(last) = render_lines.last_mut() {
+                        last.length += 2;
+                    }
                 }
             }
+            doc.no_of_hard_lines_queried = no_of_hard_lines;
         }
-        self.no_of_hard_lines_queried = no_of_hard_lines;
         self.push_trailing_empty_line_if_needed();
     }
 
@@ -1059,41 +1075,46 @@ impl App {
     pub(super) fn compute_extra_line_starts_with_no_wrap(&mut self, previous_buffer_len: usize) {
         let mut offset = previous_buffer_len;
         let mut no_of_hard_lines = 0;
-        let buf = &self.buffer[previous_buffer_len..];
-        if buf.is_empty() {
-            if self.render_lines.is_empty() {
-                self.render_lines.push(TextEditorLine {
-                    start_in_buffer: 0,
-                    length: 0,
-                    line_type: LineType::Empty,
-                    width: 0,
-                });
-            }
-            return;
-        }
-        for line in buf.lines() {
-            no_of_hard_lines += 1;
-            let txt_line = TextEditorLine {
-                start_in_buffer: offset,
-                length: line.len(),
-                line_type: LineType::Independent,
-                width: line.width(),
-            };
-            self.render_lines.push(txt_line);
-            offset += line.len();
-            if offset < self.buffer.len() && self.buffer.as_bytes()[offset] == b'\n' {
-                if let Some(last) = self.render_lines.last_mut() {
-                    last.length += 1;
+        {
+            let doc = &mut self.documents[self.active_document];
+            let buffer = &doc.buffer;
+            let render_lines = &mut doc.render_lines;
+            let buf = &buffer[previous_buffer_len..];
+            if buf.is_empty() {
+                if render_lines.is_empty() {
+                    render_lines.push(TextEditorLine {
+                        start_in_buffer: 0,
+                        length: 0,
+                        line_type: LineType::Empty,
+                        width: 0,
+                    });
                 }
-                offset += 1;
-            } else if offset < self.buffer.len() && self.buffer.as_bytes()[offset] == b'\r' {
-                offset += 2;
-                if let Some(last) = self.render_lines.last_mut() {
-                    last.length += 2;
+                return;
+            }
+            for line in buf.lines() {
+                no_of_hard_lines += 1;
+                let txt_line = TextEditorLine {
+                    start_in_buffer: offset,
+                    length: line.len(),
+                    line_type: LineType::Independent,
+                    width: line.width(),
+                };
+                render_lines.push(txt_line);
+                offset += line.len();
+                if offset < buffer.len() && buffer.as_bytes()[offset] == b'\n' {
+                    if let Some(last) = render_lines.last_mut() {
+                        last.length += 1;
+                    }
+                    offset += 1;
+                } else if offset < buffer.len() && buffer.as_bytes()[offset] == b'\r' {
+                    offset += 2;
+                    if let Some(last) = render_lines.last_mut() {
+                        last.length += 2;
+                    }
                 }
             }
+            doc.no_of_hard_lines_queried += no_of_hard_lines;
         }
-        self.no_of_hard_lines_queried += no_of_hard_lines;
         self.push_trailing_empty_line_if_needed();
     }
 }
