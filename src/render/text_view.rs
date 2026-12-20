@@ -5,7 +5,7 @@ use ratatui::{
     layout::{Margin, Position, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, Paragraph},
+    widgets::{Block, BorderType, Borders, Clear, Paragraph},
 };
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_truncate::UnicodeTruncateStr;
@@ -14,6 +14,7 @@ use unicode_width::UnicodeWidthStr;
 use super::decorations::{DOC_TEXT_COLOR, DecorationLayers};
 use crate::{
     text::{TextSource, TextStyleSpan},
+    theme,
     view::{BufferView, LineLayout, LineType, Viewport},
 };
 
@@ -35,12 +36,12 @@ impl Default for TextViewOptions {
         Self {
             title: None,
             border: true,
-            border_style: Style::default().fg(Color::Cyan),
+            border_style: Style::default().fg(theme::BORDER_FOCUS),
             title_style: Style::default()
-                .fg(Color::Cyan)
+                .fg(theme::ACCENT_BRIGHT)
                 .add_modifier(Modifier::BOLD),
-            background: Some(Color::Rgb(24, 28, 36)),
-            base_style: Style::default().fg(DOC_TEXT_COLOR),
+            background: Some(theme::OVERLAY),
+            base_style: Style::default().fg(DOC_TEXT_COLOR).bg(theme::OVERLAY),
             show_cursor: true,
             clear: true,
             line_numbers: false,
@@ -81,6 +82,7 @@ pub fn draw_lines(
     if options.border {
         let mut block = Block::default()
             .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
             .border_style(options.border_style);
         if let Some(bg) = options.background {
             block = block.style(Style::default().bg(bg));
@@ -90,10 +92,11 @@ pub fn draw_lines(
         }
         frame.render_widget(block, area);
     }
-    let mut paragraph = Paragraph::new(lines);
+    let mut paragraph_style = options.base_style;
     if let Some(bg) = options.background {
-        paragraph = paragraph.style(Style::default().bg(bg));
+        paragraph_style = paragraph_style.bg(bg);
     }
+    let paragraph = Paragraph::new(lines).style(paragraph_style);
     frame.render_widget(paragraph, inner);
 }
 

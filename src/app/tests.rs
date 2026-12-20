@@ -2730,3 +2730,152 @@ fn hover_documentation_supports_neovim_style_navigation_and_yank() {
     assert!(!app.active_document().yank_is_linewise);
     assert!(app.active_document().hover_popup.is_some());
 }
+
+#[test]
+fn gutter_expands_for_large_line_numbers_without_truncating() {
+    assert_eq!(App::gutter_width_for_line_count(999), 5);
+    assert_eq!(App::gutter_width_for_line_count(1_000), 6);
+    assert_eq!(App::gutter_width_for_line_count(9_999), 6);
+    assert_eq!(App::gutter_width_for_line_count(10_000), 7);
+
+    let mut content = String::new();
+    for line in 1..=10_005 {
+        content.push_str(&format!("line {line}\n"));
+    }
+    let (_tx, rx) = mpsc::channel();
+    let mut app = App::new(
+        &content,
+        80,
+        24,
+        false,
+        None,
+        "big.txt".to_string(),
+        None,
+        None,
+        rx,
+    );
+    app.compute_line_starts_with_no_wrap();
+
+    assert_eq!(app.editor_gutter_width(), 7);
+    assert_eq!(app.active_view().width, 85 - 7);
+
+    press_key(&mut app, KeyCode::Char('G'));
+    let gutter: Vec<String> = app
+        .get_line_numbers_gutter()
+        .iter()
+        .map(|line| {
+            line.spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect()
+        })
+        .collect();
+    assert!(
+        gutter
+            .iter()
+            .any(|line| line.trim_start().starts_with("10000")),
+        "large line numbers should be rendered in full: {gutter:?}"
+    );
+}
+
+#[test]
+fn opening_large_file_keeps_layout_highlighting_and_line_jumps_consistent() {
+    let dir = std::env::temp_dir().join(format!(
+        "tuixt-open-large-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("big.rs");
+    let mut content = String::new();
+    for line in 1..=1200 {
+        if line <= 19 {
+            // Long opening lines cross the gutter-width threshold and wrap,
+            // exercising the resize path when opening from the start screen.
+            content.push_str(&format!("// {}\n", "x".repeat(300)));
+        } else if line % 10 == 0 {
+            content.push_str(&format!(
+                "fn function_{line}() {{ let value_{line} = {line}; }}\n"
+            ));
+        } else {
+            content.push_str(&format!("// comment line {line}\n"));
+        }
+    }
+    std::fs::write(&path, &content).unwrap();
+
+    let (_tx, rx) = mpsc::channel();
+    let mut app = App::new_init(100, 24, rx);
+    app.open_file_in_tab(&path.to_string_lossy(), false)
+        .unwrap();
+
+    // Recomputing line starts must be idempotent; the gutter resize performed
+    // while opening must not leave a duplicated wrapped layout behind.
+    let render_lines = app.active_viewport().render_lines.len();
+    app.compute_line_starts_with_wrap();
+    assert_eq!(app.active_viewport().render_lines.len(), render_lines);
+
+    for _ in 0..1000 {
+        press_key(&mut app, KeyCode::Char('j'));
+    }
+
+    let top_line = app
+        .active_viewport()
+        .top_visible_line
+        .hard_line_info
+        .hard_line_no;
+    let mut expected_line = String::new();
+    app.active_buffer()
+        .tree()
+        .get_line_text(top_line, &mut expected_line);
+    let expected_line = expected_line.trim_end_matches(['\r', '\n']);
+    let displayed = app.get_display_content();
+    let first_line: String = displayed[0]
+        .spans
+        .iter()
+        .map(|span| span.content.as_ref())
+        .collect();
+    assert_eq!(first_line, expected_line);
+    assert!(
+        displayed[0]
+            .spans
+            .iter()
+            .any(|span| span.style.fg.is_some()),
+        "visible lines after a long scroll should keep syntax highlighting"
+    );
+
+    press_key(&mut app, KeyCode::Char('g'));
+    press_key(&mut app, KeyCode::Char('g'));
+    assert_eq!(app.active_view().cursor.index, 0);
+    assert_eq!(
+        app.active_viewport()
+            .top_visible_line
+            .hard_line_info
+            .hard_line_no,
+        0
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn init_screen_space_e_accepts_shifted_or_repeated_key_events() {
+    let (_tx, rx) = mpsc::channel();
+    let mut app = App::new_init(80, 24, rx);
+    app.explorer.root = std::env::temp_dir();
+
+    app.handle_key_event(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::SHIFT))
+        .unwrap();
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('E'), KeyModifiers::SHIFT))
+        .unwrap();
+    assert!(app.explorer.open);
+    assert_eq!(app.screen, Screen::Init);
+
+    app.handle_key_event(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::SHIFT))
+        .unwrap();
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE))
+        .unwrap();
+    assert!(!app.explorer.open);
+}

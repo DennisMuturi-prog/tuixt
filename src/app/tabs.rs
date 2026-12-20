@@ -22,7 +22,10 @@ pub(super) fn file_identity(path: &str) -> PathBuf {
 
 impl App {
     pub(super) fn content_window_width(&self) -> usize {
-        (self.terminal_width.saturating_sub(5) as usize).max(1)
+        (self
+            .terminal_width
+            .saturating_sub(self.editor_gutter_width()) as usize)
+            .max(1)
     }
 
     pub(super) fn content_window_height(&self) -> usize {
@@ -79,7 +82,9 @@ impl App {
         if self.documents.is_empty() || self.terminal_width < 11 || self.terminal_height < 11 {
             return;
         }
-        let expected_w = self.terminal_width.saturating_sub(5) as usize;
+        let expected_w = self
+            .terminal_width
+            .saturating_sub(self.editor_gutter_width()) as usize;
         let expected_h = self.terminal_height.saturating_sub(5) as usize;
         if self.active_view().width != expected_w || self.active_view().height != expected_h {
             let w = self.terminal_width;
@@ -193,6 +198,7 @@ impl App {
         self.documents.push(doc);
         self.active_document = self.documents.len() - 1;
         self.screen = Screen::Editor;
+        self.sync_active_document_size();
         if self.active_view().wrap {
             self.compute_line_starts_with_wrap();
         } else {

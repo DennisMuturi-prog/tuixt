@@ -4,13 +4,14 @@ use gen_lsp_types::{Documentation, MarkupKind};
 use ratatui::style::{Color, Modifier, Style};
 
 use crate::text::{ReadOnlyText, TextStyleSpan};
+use crate::theme;
 
-pub const DOC_TEXT_COLOR: Color = Color::Rgb(218, 224, 235);
-pub const DOC_CODE_COLOR: Color = Color::Rgb(155, 208, 255);
-pub const DOC_HEADING_COLOR: Color = Color::Yellow;
-pub const DOC_INLINE_CODE_COLOR: Color = Color::Rgb(160, 210, 255);
-pub const DOC_INLINE_CODE_BG: Color = Color::Rgb(34, 42, 56);
-pub const VISUAL_SELECTION_BG: Color = Color::Rgb(38, 79, 120);
+pub const DOC_TEXT_COLOR: Color = Color::Rgb(208, 216, 244);
+pub const DOC_CODE_COLOR: Color = Color::Rgb(158, 207, 255);
+pub const DOC_HEADING_COLOR: Color = theme::YELLOW;
+pub const DOC_INLINE_CODE_COLOR: Color = Color::Rgb(158, 207, 255);
+pub const DOC_INLINE_CODE_BG: Color = Color::Rgb(34, 43, 68);
+pub const VISUAL_SELECTION_BG: Color = Color::Rgb(46, 76, 132);
 
 pub fn doc_text_style() -> Style {
     Style::default().fg(DOC_TEXT_COLOR)

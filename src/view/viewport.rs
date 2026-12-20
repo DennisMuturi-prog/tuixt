@@ -308,6 +308,7 @@ impl Viewport {
     }
 
     pub fn compute_line_starts_with_no_wrap(&mut self, text: &dyn TextSource) {
+        self.render_lines.clear();
         if self.window_text.is_empty() {
             self.render_lines.push(TextEditorLine {
                 start_in_buffer: 0,
@@ -315,6 +316,7 @@ impl Viewport {
                 line_type: LineType::Empty,
                 width: 0,
             });
+            self.no_of_hard_lines_queried = 0;
             return;
         }
         let mut offset = 0;
@@ -347,6 +349,7 @@ impl Viewport {
     }
 
     pub fn compute_line_starts_with_wrap(&mut self, text: &dyn TextSource, width: usize) {
+        self.render_lines.clear();
         self.wrap_next_offset = 0;
         self.wrap_pending_line = None;
         if self.window_text.is_empty() {

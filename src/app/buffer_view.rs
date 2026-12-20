@@ -5,13 +5,32 @@ use unicode_width::UnicodeWidthStr;
 use super::*;
 
 impl App {
+    /// Gutter width for a document with `line_count` lines.
+    ///
+    /// The number column grows with the widest line number, with one leading
+    /// padding column followed by the separator column. Small files keep the
+    /// classic five-column gutter so the layout stays stable across most docs.
+    pub(super) fn gutter_width_for_line_count(line_count: usize) -> u16 {
+        let digits = line_count.max(1).to_string().len().clamp(3, 10);
+        (digits + 2) as u16
+    }
+
+    pub(super) fn editor_gutter_width(&self) -> u16 {
+        if self.documents.is_empty() {
+            return Self::gutter_width_for_line_count(1);
+        }
+        let line_count = self.active_buffer().tree().get_line_feed_count() + 1;
+        Self::gutter_width_for_line_count(line_count)
+    }
+
     pub(super) fn handle_resize(&mut self, width: u16, height: u16) {
         if height < 11 || width < 11 {
             return;
         }
 
+        let gutter_width = self.editor_gutter_width();
         let height = (height - 5) as usize;
-        let width = (width - 5) as usize;
+        let width = width.saturating_sub(gutter_width).max(1) as usize;
 
         let width_changed = self.active_view().width != width;
         let height_changed = self.active_view().height != height;
@@ -776,12 +795,12 @@ impl App {
     pub(super) fn compute_position_from_index_due_to_insertion(&mut self) {
         let mut sum = 0;
         let mut current_position = 0;
-        let local_index = self.active_view().cursor.index
-            - self
-                .active_viewport()
+        let local_index = self.active_view().cursor.index.saturating_sub(
+            self.active_viewport()
                 .top_visible_line
                 .hard_line_info
-                .start_idx_in_global_buf;
+                .start_idx_in_global_buf,
+        );
         let mut hard_lines_passed = 0;
         let last_pos = self.active_viewport().render_lines.len() - 1;
         for (pos, line) in self.active_viewport().render_lines.iter().enumerate().skip(
@@ -815,7 +834,7 @@ impl App {
                 .top_visible_line
                 .pos_into_render_lines;
         let current_line = self.active_viewport().render_lines[curr_pos_into_lines];
-        let offset_in_line = local_index - sum;
+        let offset_in_line = local_index.saturating_sub(sum);
         if matches!(current_line.line_type, LineType::Empty) {
             self.active_viewport_mut().line_column = 0;
         } else {
@@ -923,12 +942,12 @@ impl App {
                     .hard_line_no,
             );
         }
-        let local_index = self.active_view().cursor.index
-            - self
-                .active_viewport()
+        let local_index = self.active_view().cursor.index.saturating_sub(
+            self.active_viewport()
                 .top_visible_line
                 .hard_line_info
-                .start_idx_in_global_buf;
+                .start_idx_in_global_buf,
+        );
         hard_lines_passed = 0;
         let last_pos = self.active_viewport().render_lines.len() - 1;
         for (pos, line) in self.active_viewport().render_lines.iter().enumerate().skip(
@@ -953,7 +972,7 @@ impl App {
 
         let curr_pos_into_lines = i + current_position;
         let current_line = self.active_viewport().render_lines[curr_pos_into_lines];
-        let offset_in_line = local_index - sum;
+        let offset_in_line = local_index.saturating_sub(sum);
         if matches!(current_line.line_type, LineType::Empty) {
             self.active_viewport_mut().line_column = 0;
         } else {

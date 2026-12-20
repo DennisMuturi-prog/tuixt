@@ -4,21 +4,17 @@ use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
     Frame,
     layout::Rect,
-    style::{Color, Modifier, Style},
+    style::{Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, List, ListItem, ListState},
+    widgets::{Block, BorderType, Borders, Paragraph},
 };
 use unicode_truncate::UnicodeTruncateStr;
+use unicode_width::UnicodeWidthStr;
 
 use super::*;
 
 fn collect_explorer_rows(root: &Path, expanded: &HashSet<PathBuf>) -> Vec<ExplorerRow> {
-    fn visit(
-        dir: &Path,
-        depth: usize,
-        expanded: &HashSet<PathBuf>,
-        rows: &mut Vec<ExplorerRow>,
-    ) {
+    fn visit(dir: &Path, depth: usize, expanded: &HashSet<PathBuf>, rows: &mut Vec<ExplorerRow>) {
         let Ok(read_dir) = fs::read_dir(dir) else {
             return;
         };
@@ -80,8 +76,7 @@ impl App {
             .rows
             .get(self.explorer.selected)
             .map(|row| row.path.clone());
-        self.explorer.rows =
-            collect_explorer_rows(&self.explorer.root, &self.explorer.expanded);
+        self.explorer.rows = collect_explorer_rows(&self.explorer.root, &self.explorer.expanded);
         if let Some(path) = selected_path
             && let Some(idx) = self.explorer.rows.iter().position(|r| r.path == path)
         {
@@ -162,7 +157,7 @@ impl App {
     pub(super) fn handle_explorer_key(&mut self, key: KeyEvent) -> io::Result<()> {
         if self.explorer.pending_leader {
             self.explorer.pending_leader = false;
-            if matches!(key.code, KeyCode::Char('e')) {
+            if matches!(key.code, KeyCode::Char('e') | KeyCode::Char('E')) {
                 self.close_file_explorer();
             }
             return Ok(());
@@ -171,7 +166,12 @@ impl App {
             KeyCode::Esc | KeyCode::Char('q') => {
                 self.close_file_explorer();
             }
-            KeyCode::Char(' ') if key.modifiers.is_empty() => {
+            KeyCode::Char(' ')
+                if !key
+                    .modifiers
+                    .contains(crossterm::event::KeyModifiers::CONTROL)
+                    && !key.modifiers.contains(crossterm::event::KeyModifiers::ALT) =>
+            {
                 self.explorer.pending_leader = true;
             }
             KeyCode::Char('j') | KeyCode::Down => {
@@ -203,53 +203,20 @@ impl App {
     }
 
     pub(super) fn draw_file_explorer(&self, frame: &mut Frame, area: Rect) {
-        if area.width < 4 || area.height < 3 {
+        frame.render_widget(Block::default().style(Style::default().bg(theme::BG)), area);
+        if area.width < 6 || area.height < 4 {
             return;
         }
-        let inner_height = area.height.saturating_sub(2) as usize;
-        let selected = self.explorer.selected;
-        let start = if inner_height == 0 {
-            0
-        } else if selected >= inner_height {
-            selected + 1 - inner_height
-        } else {
-            0
-        };
-        let items: Vec<ListItem> = self
-            .explorer
-            .rows
-            .iter()
-            .enumerate()
-            .skip(start)
-            .take(inner_height)
-            .map(|(idx, row)| {
-                let marker = if row.is_dir {
-                    if row.expanded { "▾ " } else { "▸ " }
-                } else {
-                    "· "
-                };
-                let indent = "  ".repeat(row.depth);
-                let style = if row.is_dir {
-                    Style::default().fg(Color::LightBlue)
-                } else {
-                    Style::default().fg(Color::Rgb(205, 214, 244))
-                };
-                let line = Line::from(vec![
-                    Span::styled(indent, Style::default()),
-                    Span::styled(format!("{marker}{}", row.name), style),
-                ]);
-                if idx == selected {
-                    ListItem::new(line).style(
-                        Style::default()
-                            .bg(Color::Rgb(42, 68, 112))
-                            .fg(Color::White)
-                            .add_modifier(Modifier::BOLD),
-                    )
-                } else {
-                    ListItem::new(line)
-                }
-            })
-            .collect();
+
+        let card = Rect::new(
+            area.x + 1,
+            area.y + 1,
+            area.width.saturating_sub(2),
+            area.height.saturating_sub(2),
+        );
+        if card.width < 4 || card.height < 3 {
+            return;
+        }
 
         let root_name = self
             .explorer
@@ -258,33 +225,143 @@ impl App {
             .map(|n| n.to_string_lossy().to_string())
             .filter(|n| !n.is_empty())
             .unwrap_or_else(|| self.explorer.root.to_string_lossy().to_string());
-        let title = format!(" Explorer: {root_name} ");
+
         let block = Block::default()
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::Rgb(86, 126, 184)))
-            .title(Span::styled(
-                title,
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(theme::BORDER_FOCUS))
+            .title(Line::from(vec![
+                Span::styled(
+                    "  Explorer ",
+                    Style::default()
+                        .fg(theme::ACCENT_BRIGHT)
+                        .bg(theme::SURFACE)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("· {root_name} "),
+                    Style::default().fg(theme::TEXT_MUTED).bg(theme::SURFACE),
+                ),
+            ]))
+            .style(Style::default().bg(theme::SURFACE));
+        frame.render_widget(block, card);
+
+        let inner = Rect::new(
+            card.x + 1,
+            card.y + 1,
+            card.width.saturating_sub(2),
+            card.height.saturating_sub(2),
+        );
+        if inner.width == 0 || inner.height == 0 {
+            return;
+        }
+        let inner_height = inner.height as usize;
+        let inner_width = inner.width as usize;
+        let selected = self.explorer.selected;
+        let start = if inner_height == 0 || self.explorer.rows.is_empty() {
+            0
+        } else if selected >= inner_height {
+            selected + 1 - inner_height
+        } else {
+            0
+        };
+
+        let mut lines: Vec<Line> = Vec::with_capacity(inner_height);
+        if self.explorer.rows.is_empty() {
+            lines.push(Line::from(Span::styled(
+                "  No files here",
                 Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
-            ))
-            .style(Style::default().bg(Color::Rgb(20, 24, 32)));
-        frame.render_widget(Clear, area);
-        let list = List::new(items).block(block);
-        let mut state = ListState::default();
-        frame.render_stateful_widget(list, area, &mut state);
+                    .fg(theme::TEXT_DIM)
+                    .bg(theme::SURFACE)
+                    .add_modifier(Modifier::ITALIC),
+            )));
+        } else {
+            for (idx, row) in self
+                .explorer
+                .rows
+                .iter()
+                .enumerate()
+                .skip(start)
+                .take(inner_height)
+            {
+                let is_selected = idx == selected;
+                let row_bg = if is_selected {
+                    theme::SELECTION_BG
+                } else {
+                    theme::SURFACE
+                };
+                let lead = if is_selected { "▌ " } else { "  " };
+                let indent = "  ".repeat(row.depth);
+                let marker = if row.is_dir {
+                    if row.expanded { "▾ " } else { "▸ " }
+                } else {
+                    "· "
+                };
+                let marker_style = if row.is_dir {
+                    Style::default()
+                        .fg(if is_selected {
+                            theme::ACCENT_BRIGHT
+                        } else {
+                            theme::CYAN
+                        })
+                        .bg(row_bg)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default()
+                        .fg(if is_selected {
+                            theme::TEXT
+                        } else {
+                            theme::TEXT_DIM
+                        })
+                        .bg(row_bg)
+                };
+                let name_style = if is_selected {
+                    Style::default()
+                        .fg(theme::TEXT_BRIGHT)
+                        .bg(row_bg)
+                        .add_modifier(Modifier::BOLD)
+                } else if row.is_dir {
+                    Style::default().fg(theme::TEXT).bg(row_bg)
+                } else {
+                    Style::default().fg(theme::TEXT_MUTED).bg(row_bg)
+                };
+                let used = lead.width() + indent.width() + marker.width() + row.name.width();
+                let pad = inner_width.saturating_sub(used);
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        lead,
+                        Style::default()
+                            .fg(if is_selected {
+                                theme::ACCENT_BRIGHT
+                            } else {
+                                row_bg
+                            })
+                            .bg(row_bg)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(indent, Style::default().fg(theme::BORDER).bg(row_bg)),
+                    Span::styled(marker, marker_style),
+                    Span::styled(row.name.clone(), name_style),
+                    Span::styled(" ".repeat(pad), Style::default().bg(row_bg)),
+                ]));
+            }
+        }
+        let list = Paragraph::new(lines).style(Style::default().bg(theme::SURFACE));
+        frame.render_widget(list, inner);
 
         if let Some(ref err) = self.explorer.error
-            && area.height > 2
+            && inner.height > 0
         {
-            let max_w = area.width.saturating_sub(2) as usize;
-            let (shown, _) = err.as_str().unicode_truncate(max_w);
-            let err_area = Rect::new(area.x + 1, area.y + area.height - 2, max_w as u16, 1);
-            let paragraph = ratatui::widgets::Paragraph::new(Span::styled(
-                shown.to_string(),
-                Style::default().fg(Color::Red),
-            ));
-            frame.render_widget(Clear, err_area);
+            let max_w = inner_width as u16;
+            let (shown, _) = err.as_str().unicode_truncate(max_w as usize);
+            let err_area = Rect::new(inner.x, inner.y + inner.height - 1, max_w, 1);
+            let paragraph = ratatui::widgets::Paragraph::new(Line::from(vec![
+                Span::styled(" ✖ ", Style::default().fg(theme::RED).bg(theme::SURFACE)),
+                Span::styled(
+                    shown.to_string(),
+                    Style::default().fg(theme::RED).bg(theme::SURFACE),
+                ),
+            ]));
             frame.render_widget(paragraph, err_area);
         }
     }

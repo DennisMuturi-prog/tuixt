@@ -49,6 +49,7 @@ use crate::{
     piece_tree::PieceTree,
     rust_ide_features_setup::path_to_uri,
     surface::{FloatingPane, PaneKeyOutcome},
+    theme,
     view::{
         BufferView, HardLineInfo, LineType, Motion, NormalAction, NormalKeyParser, SearchInput,
         SearchInputOutcome, TopVisibleLine, Viewport,
@@ -370,11 +371,21 @@ impl App {
             file_path.clone(),
             initial_content,
         ));
+        let terminal_width = (window_width + 5) as u16;
+        let terminal_height = (window_height + 5) as u16;
+        let line_count = buffers
+            .get(buffer_id)
+            .expect("just inserted buffer")
+            .tree()
+            .get_line_feed_count()
+            + 1;
+        let gutter_width = Self::gutter_width_for_line_count(line_count);
+        let content_width = terminal_width.saturating_sub(gutter_width).max(1) as usize;
         let document = Document::new(
             buffer_id,
             buffers.get(buffer_id).unwrap().text(),
             initial_content,
-            window_width,
+            content_width,
             window_height,
             wrap,
             parser,
@@ -384,8 +395,8 @@ impl App {
         );
         Self {
             exit: false,
-            terminal_width: (window_width + 5) as u16,
-            terminal_height: (window_height + 5) as u16,
+            terminal_width,
+            terminal_height,
             screen: Screen::Editor,
             documents: vec![document],
             active_document: 0,

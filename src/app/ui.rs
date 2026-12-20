@@ -6,7 +6,7 @@ use ratatui::{
     prelude::Rect,
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap},
+    widgets::{Block, BorderType, Borders, Clear, List, ListItem, Paragraph, Wrap},
 };
 use unicode_truncate::UnicodeTruncateStr;
 use unicode_width::UnicodeWidthStr;
@@ -23,17 +23,43 @@ impl App {
     pub(super) fn draw(&mut self, frame: &mut Frame) {
         let area = frame.area();
         if area.width < 11 || area.height < 11 {
-            let msg =
-                Paragraph::new("Terminal too small, please resize").alignment(Alignment::Center);
+            frame.render_widget(
+                Block::default().style(Style::default().bg(theme::BG_DEEP).fg(theme::TEXT)),
+                area,
+            );
+            let msg = Paragraph::new(vec![
+                Line::from(Span::styled(
+                    "◇ tuixt",
+                    Style::default()
+                        .fg(theme::ACCENT)
+                        .add_modifier(Modifier::BOLD),
+                )),
+                Line::from(""),
+                Line::from(Span::styled(
+                    "Terminal too small",
+                    Style::default()
+                        .fg(theme::TEXT_BRIGHT)
+                        .add_modifier(Modifier::BOLD),
+                )),
+                Line::from(Span::styled(
+                    "Please resize the window",
+                    Style::default().fg(theme::TEXT_MUTED),
+                )),
+            ])
+            .alignment(Alignment::Center);
             frame.render_widget(msg, area);
             return;
+        }
+        if self.screen == Screen::Editor && !self.documents.is_empty() {
+            // Line-number thresholds can change the gutter width while editing.
+            self.sync_active_document_size();
         }
         if self.screen == Screen::Init || self.documents.is_empty() {
             if self.explorer.open {
                 let explorer_width = (area.width / 3)
-                    .clamp(18, 36)
+                    .clamp(20, 38)
                     .min(area.width.saturating_sub(24));
-                if explorer_width >= 12 {
+                if explorer_width >= 14 {
                     let split = Layout::default()
                         .direction(Direction::Horizontal)
                         .constraints([Constraint::Length(explorer_width), Constraint::Min(1)])
@@ -46,6 +72,9 @@ impl App {
             self.draw_init_screen(frame, area);
             return;
         }
+
+        frame.render_widget(Block::default().style(Style::default().bg(theme::BG)), area);
+
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
@@ -55,21 +84,13 @@ impl App {
             ])
             .split(area);
 
-        let title_block = Block::default()
-            .borders(Borders::BOTTOM)
-            .style(Style::default());
-        let line_numbers_block = Block::default()
-            .borders(Borders::RIGHT)
-            .style(Style::default());
-
-        let title = Paragraph::new(Line::from(self.tab_bar_spans())).block(title_block);
-        frame.render_widget(title, chunks[0]);
+        self.draw_top_bar(frame, chunks[0]);
 
         let explorer_area = if self.explorer.open {
             let explorer_width = (chunks[1].width / 3)
-                .clamp(18, 36)
+                .clamp(20, 38)
                 .min(chunks[1].width.saturating_sub(12));
-            if explorer_width >= 12 {
+            if explorer_width >= 14 {
                 let split = Layout::default()
                     .direction(Direction::Horizontal)
                     .constraints([Constraint::Length(explorer_width), Constraint::Min(1)])
@@ -85,359 +106,86 @@ impl App {
         if let Some((exp_area, _)) = explorer_area {
             self.draw_file_explorer(frame, exp_area);
         }
+
+        frame.render_widget(
+            Block::default().style(Style::default().bg(theme::BG)),
+            editor_area,
+        );
+        let gutter_width = self.editor_gutter_width();
         let text_section = Layout::default()
             .direction(Direction::Horizontal)
-            .constraints([Constraint::Length(5), Constraint::Min(1)])
+            .constraints([Constraint::Length(gutter_width), Constraint::Min(1)])
             .split(editor_area);
 
+        frame.render_widget(
+            Block::default().style(Style::default().bg(theme::BG_GUTTER)),
+            text_section[0],
+        );
         let line_numbers = Paragraph::new(self.get_line_numbers_gutter())
-            .block(line_numbers_block)
-            .alignment(Alignment::Right);
+            .style(Style::default().bg(theme::BG_GUTTER));
+        frame.render_widget(line_numbers, text_section[0]);
+
         let editor_lines = self.get_display_content();
         let editor_options = crate::render::TextViewOptions {
             title: None,
             border: false,
-            background: None,
+            background: Some(theme::BG),
+            base_style: Style::default().fg(theme::TEXT).bg(theme::BG),
             show_cursor: false,
             clear: false,
             line_numbers: false,
             ..Default::default()
         };
         crate::render::draw_lines(frame, text_section[1], editor_lines, &editor_options);
-        frame.render_widget(line_numbers, text_section[0]);
+
         if matches!(
             self.active_document().mode,
             Mode::Insert | Mode::Normal | Mode::Visual
         ) && !self.explorer.open
             && !self.close_tab_confirm
             && self.active_document().hover_popup.is_none()
+            && self.active_document().help_popup.is_none()
             && !matches!(
                 self.active_file().code_actions,
                 CodeActionUiState::Open(_) | CodeActionUiState::Pending { .. }
             )
         {
             frame.set_cursor_position(Position::new(
-                // Draw the cursor at the current position in the input field.
-                // This position is can be controlled via the left and right arrow key
                 text_section[1].x + self.active_viewport().column_number as u16,
-                // Move one line down, from the border to the input line
                 text_section[1].y + self.active_viewport().row_number as u16,
             ))
         }
-        let footer_chunks = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([
-                Constraint::Percentage(30),
-                Constraint::Percentage(40),
-                Constraint::Percentage(30),
-            ])
-            .split(chunks[2]);
 
-        let mut no_of_hard_lines_passed = 0;
-        for render_line in self
-            .active_viewport()
-            .render_lines
-            .iter()
-            .skip(
-                self.active_viewport()
-                    .top_visible_line
-                    .pos_into_render_lines,
-            )
-            .take(self.active_viewport().row_number)
-        {
-            match render_line.line_type {
-                LineType::Independent => {
-                    no_of_hard_lines_passed += 1;
-                }
-                LineType::End => {
-                    no_of_hard_lines_passed += 1;
-                }
-                LineType::Empty => {
-                    no_of_hard_lines_passed += 1;
-                }
-                _ => {}
-            }
-        }
-
-        let current_navigation_text = vec![
-            // The first half of the text
-            match self.active_document().mode {
-                Mode::Normal => Span::styled("Normal Mode", Style::default().fg(Color::Green)),
-                Mode::Insert => Span::styled("Insert Mode", Style::default().fg(Color::Yellow)),
-                Mode::Exiting => Span::styled("Exiting", Style::default().fg(Color::LightRed)),
-                Mode::Visual => Span::styled("Visual mode", Style::default().fg(Color::LightRed)),
-            }
-            .to_owned(),
-            // A white divider bar to separate the two sections
-            Span::styled(" | ", Style::default().fg(Color::White)),
-            // The final section of the text, with hints on what the user is editing
-            Span::styled(
-                format!(
-                    "column {} row {} index:{}",
-                    self.active_viewport().line_column + 1,
-                    no_of_hard_lines_passed
-                        + self
-                            .active_viewport()
-                            .top_visible_line
-                            .hard_line_info
-                            .hard_line_no
-                        + 1,
-                    self.active_view().cursor.index
-                ),
-                Style::default().fg(Color::Green),
-            ),
-        ];
-        let logs_footer = self.build_logs_footer();
-        let logs_footer = Paragraph::new(logs_footer).block(Block::default().borders(Borders::ALL));
-        let mode_footer = Paragraph::new(Line::from(current_navigation_text))
-            .block(Block::default().borders(Borders::ALL));
-        let current_keys_hint = {
-            if let Some(input) = &self.active_document().search_input {
-                Span::styled(
-                    format!("{}{}", if input.forward { '/' } else { '?' }, input.query),
-                    Style::default().fg(Color::Yellow),
-                )
-            } else if self.explorer.open {
-                Span::styled(
-                    "(j/k) move / (Enter) open / (h/l) collapse/expand / (Space e/Esc) close",
-                    Style::default().fg(Color::Cyan),
-                )
-            } else if self.close_tab_confirm {
-                Span::styled(
-                    "(y) save & close / (n/q) discard / (Esc) cancel",
-                    Style::default().fg(Color::LightRed),
-                )
-            } else if self.active_document().help_popup.is_some() {
-                Span::styled(
-                    "(h/j/k/l/w/b) move / (gg/G) ends / (v/y) visual-yank / (/) search / (q/Esc/F1) close",
-                    Style::default().fg(Color::Cyan),
-                )
-            } else if self.active_document().hover_popup.is_some() {
-                Span::styled(
-                    "(h/j/k/l/w/b) move / (gg/G) ends / (v/y) visual-yank / (/) search / (f/t/{/}) / (q/Esc) close",
-                    Style::default().fg(Color::Cyan),
-                )
-            } else if matches!(self.active_document().mode, Mode::Normal | Mode::Visual)
-                && matches!(self.active_file().code_actions, CodeActionUiState::Open(_))
-            {
-                Span::styled(
-                    "(j/k/↑/↓) select / (Enter) apply / (ESC) close",
-                    Style::default().fg(Color::Red),
-                )
-            } else if matches!(self.active_document().mode, Mode::Normal | Mode::Visual)
-                && matches!(
-                    self.active_file().code_actions,
-                    CodeActionUiState::Pending { .. }
-                )
-            {
-                Span::styled("(ESC) cancel", Style::default().fg(Color::Yellow))
-            } else {
-                match self.active_document().mode {
-                    Mode::Normal => match self.active_document().pending_operator {
-                        Some(PendingOperator::Leader) => Span::styled(
-                            "<Space> ... (e) explorer / (l) lsp / (c) close tab",
-                            Style::default().fg(Color::Yellow),
-                        ),
-                        Some(PendingOperator::Goto) => Span::styled(
-                            "g ... (d) definition / (t) next tab / (T) previous tab",
-                            Style::default().fg(Color::Yellow),
-                        ),
-                        Some(PendingOperator::LeaderLsp) => Span::styled(
-                            "<Space>l ... (a) actions / (f) format",
-                            Style::default().fg(Color::Yellow),
-                        ),
-                        Some(PendingOperator::Delete) => Span::styled(
-                            "d ... (d) delete line",
-                            Style::default().fg(Color::Yellow),
-                        ),
-                        Some(PendingOperator::Yank) => {
-                            Span::styled("y ... (y) yank line", Style::default().fg(Color::Yellow))
-                        }
-                        Some(PendingOperator::NextBracket) => Span::styled(
-                            "] ... (d) next diagnostic",
-                            Style::default().fg(Color::Yellow),
-                        ),
-                        Some(PendingOperator::PrevBracket) => Span::styled(
-                            "[ ... (d) previous diagnostic",
-                            Style::default().fg(Color::Yellow),
-                        ),
-                        None => Span::styled(
-                            "(i) insert / (v) visual / (<Space>e) files / (gt) tabs / (C-s) save",
-                            Style::default().fg(Color::Red),
-                        ),
-                    },
-                    Mode::Insert => {
-                        if matches!(self.active_file().completion, CompletionUiState::Open(_)) {
-                            Span::styled(
-                                "(↑/↓) select / (F2) focus docs / (PgUp/PgDn) docs / (Enter/Tab) accept / (ESC) close",
-                                Style::default().fg(Color::Cyan),
-                            )
-                        } else {
-                            Span::styled(
-                                "(ESC) normal / (Ctrl+Space) complete",
-                                Style::default().fg(Color::Red),
-                            )
-                        }
-                    }
-                    Mode::Exiting => Span::styled(
-                        "(y) save & quit / (n/q) quit",
-                        Style::default().fg(Color::LightRed),
-                    ),
-                    Mode::Visual => match self.active_document().pending_operator {
-                        Some(PendingOperator::Leader) => Span::styled(
-                            "<Space> ... (e) explorer / (l) lsp / (c) close tab",
-                            Style::default().fg(Color::Yellow),
-                        ),
-                        Some(PendingOperator::Goto) => Span::styled(
-                            "g ... (d) definition / (t) next tab / (T) previous tab",
-                            Style::default().fg(Color::Yellow),
-                        ),
-                        Some(PendingOperator::LeaderLsp) => Span::styled(
-                            "<Space>l ... (a) actions / (f) format",
-                            Style::default().fg(Color::Yellow),
-                        ),
-                        Some(PendingOperator::Delete) => Span::styled(
-                            "d ... (d) delete line",
-                            Style::default().fg(Color::Yellow),
-                        ),
-                        Some(PendingOperator::Yank) => {
-                            Span::styled("y ... (y) yank line", Style::default().fg(Color::Yellow))
-                        }
-                        Some(PendingOperator::NextBracket) => Span::styled(
-                            "] ... (d) next diagnostic",
-                            Style::default().fg(Color::Yellow),
-                        ),
-                        Some(PendingOperator::PrevBracket) => Span::styled(
-                            "[ ... (d) previous diagnostic",
-                            Style::default().fg(Color::Yellow),
-                        ),
-                        None => Span::styled(
-                            "(d) delete / (y) yank / (c) change / (<Space>l) lsp / (ESC) normal",
-                            Style::default().fg(Color::Red),
-                        ),
-                    },
-                }
-            }
-        };
-
-        let key_notes_footer = Paragraph::new(Line::from(current_keys_hint))
-            .block(Block::default().borders(Borders::ALL));
-
-        frame.render_widget(mode_footer, footer_chunks[0]);
-        frame.render_widget(logs_footer, footer_chunks[1]);
-        frame.render_widget(key_notes_footer, footer_chunks[2]);
+        let current_line = self.current_hard_line() + 1;
+        let current_col = self.active_viewport().line_column + 1;
+        self.draw_footer(frame, chunks[2], current_line, current_col);
 
         if let Mode::Exiting = self.active_document().mode {
-            let lines = vec![
-                Line::from(""),
-                Line::from(Span::styled(
-                    "Save changes before exiting?",
-                    Style::default()
-                        .fg(Color::White)
-                        .add_modifier(Modifier::BOLD),
-                )),
-                Line::from(""),
-                Line::from(vec![
-                    Span::styled(
-                        "(y)",
-                        Style::default()
-                            .fg(Color::Green)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(
-                        " Save & quit   ",
-                        Style::default().fg(Color::Rgb(218, 224, 235)),
-                    ),
-                    Span::styled(
-                        "(n/q)",
-                        Style::default()
-                            .fg(Color::Yellow)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(
-                        " Discard & quit",
-                        Style::default().fg(Color::Rgb(218, 224, 235)),
-                    ),
-                ]),
-            ];
-            let popup_width = 44u16.min(area.width);
-            let popup_height = 6u16.min(area.height);
-            let x = area.x + (area.width.saturating_sub(popup_width)) / 2;
-            let y = area.y + (area.height.saturating_sub(popup_height)) / 2;
-            let exit_pop_up_area = Rect::new(x, y, popup_width, popup_height);
-            let popup_block = Block::default()
-                .title(Span::styled(
-                    " Exit ",
-                    Style::default()
-                        .fg(Color::LightRed)
-                        .add_modifier(Modifier::BOLD),
-                ))
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::LightRed))
-                .style(Style::default().bg(Color::Rgb(24, 28, 36)));
-
-            let exit_paragraph = Paragraph::new(lines)
-                .alignment(Alignment::Center)
-                .block(popup_block)
-                .wrap(Wrap { trim: false });
-            frame.render_widget(Clear, exit_pop_up_area);
-            frame.render_widget(exit_paragraph, exit_pop_up_area);
+            Self::draw_confirm_dialog(
+                frame,
+                area,
+                " Exit ",
+                "Save changes before exiting?",
+                "(y)",
+                "Save & quit",
+                "(n/q)",
+                "Discard & quit",
+                theme::RED,
+            );
         }
 
         if self.close_tab_confirm {
-            let lines = vec![
-                Line::from(""),
-                Line::from(Span::styled(
-                    "Save changes before closing this tab?",
-                    Style::default()
-                        .fg(Color::White)
-                        .add_modifier(Modifier::BOLD),
-                )),
-                Line::from(""),
-                Line::from(vec![
-                    Span::styled(
-                        "(y)",
-                        Style::default()
-                            .fg(Color::Green)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(
-                        " Save & close   ",
-                        Style::default().fg(Color::Rgb(218, 224, 235)),
-                    ),
-                    Span::styled(
-                        "(n/q)",
-                        Style::default()
-                            .fg(Color::Yellow)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(
-                        " Discard & close",
-                        Style::default().fg(Color::Rgb(218, 224, 235)),
-                    ),
-                ]),
-            ];
-            let popup_width = 48u16.min(area.width);
-            let popup_height = 6u16.min(area.height);
-            let x = area.x + (area.width.saturating_sub(popup_width)) / 2;
-            let y = area.y + (area.height.saturating_sub(popup_height)) / 2;
-            let popup_area = Rect::new(x, y, popup_width, popup_height);
-            let popup_block = Block::default()
-                .title(Span::styled(
-                    " Close Tab ",
-                    Style::default()
-                        .fg(Color::LightRed)
-                        .add_modifier(Modifier::BOLD),
-                ))
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::LightRed))
-                .style(Style::default().bg(Color::Rgb(24, 28, 36)));
-            let paragraph = Paragraph::new(lines)
-                .alignment(Alignment::Center)
-                .block(popup_block)
-                .wrap(Wrap { trim: false });
-            frame.render_widget(Clear, popup_area);
-            frame.render_widget(paragraph, popup_area);
+            Self::draw_confirm_dialog(
+                frame,
+                area,
+                " Close Tab ",
+                "Save changes before closing this tab?",
+                "(y)",
+                "Save & close",
+                "(n/q)",
+                "Discard & close",
+                theme::ORANGE,
+            );
         }
 
         if matches!(self.active_document().mode, Mode::Insert)
@@ -468,6 +216,636 @@ impl App {
             self.draw_show_message_popup(frame, area, request);
         }
     }
+
+    fn draw_top_bar(&self, frame: &mut Frame, area: Rect) {
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Length(1)])
+            .split(area);
+        let tab_area = rows[0];
+        let crumb_area = rows[1];
+        let width = tab_area.width as usize;
+
+        frame.render_widget(
+            Block::default().style(Style::default().bg(theme::BG_HEADER)),
+            tab_area,
+        );
+        frame.render_widget(
+            Block::default().style(Style::default().bg(theme::BG_BREADCRUMB)),
+            crumb_area,
+        );
+
+        // ── Tab strip ──────────────────────────────────────────────────
+        let mut spans = vec![
+            Span::styled(
+                "  ◆ ",
+                Style::default()
+                    .fg(theme::ACCENT)
+                    .bg(theme::BG_HEADER)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "tuixt",
+                Style::default()
+                    .fg(theme::TEXT_BRIGHT)
+                    .bg(theme::BG_HEADER)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "  │  ",
+                Style::default().fg(theme::BORDER).bg(theme::BG_HEADER),
+            ),
+        ];
+        spans.extend(self.tab_bar_spans());
+        let left_width: usize = spans.iter().map(|s| s.content.width()).sum();
+
+        let lang = Self::language_label(&self.active_file().file_path);
+        let tab_count = self.documents.len();
+        let right = vec![
+            Span::styled(
+                format!(" {lang} "),
+                Style::default()
+                    .fg(theme::CYAN)
+                    .bg(theme::BADGE_BG)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(
+                    "  {} tab{}  ",
+                    tab_count,
+                    if tab_count == 1 { "" } else { "s" }
+                ),
+                Style::default().fg(theme::TEXT_MUTED).bg(theme::BG_HEADER),
+            ),
+        ];
+        let right_width: usize = right.iter().map(|s| s.content.width()).sum();
+        if left_width + right_width < width {
+            spans.push(Span::styled(
+                " ".repeat(width - left_width - right_width),
+                Style::default().bg(theme::BG_HEADER),
+            ));
+            spans.extend(right);
+        }
+        frame.render_widget(
+            Paragraph::new(Line::from(spans)).style(Style::default().bg(theme::BG_HEADER)),
+            tab_area,
+        );
+
+        // ── Breadcrumb / context strip ─────────────────────────────────
+        let mut crumbs = vec![Span::styled(
+            "  ",
+            Style::default().bg(theme::BG_BREADCRUMB),
+        )];
+        let file_path = &self.active_file().file_path;
+        if file_path.is_empty() {
+            crumbs.push(Span::styled(
+                "untitled",
+                Style::default()
+                    .fg(theme::TEXT_BRIGHT)
+                    .bg(theme::BG_BREADCRUMB)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        } else {
+            let path = Path::new(file_path);
+            let components: Vec<String> = path
+                .components()
+                .filter(|component| {
+                    !matches!(
+                        component,
+                        std::path::Component::RootDir | std::path::Component::CurDir
+                    )
+                })
+                .map(|c| c.as_os_str().to_string_lossy().to_string())
+                .collect();
+            let components = if components.is_empty() {
+                vec![file_path.clone()]
+            } else {
+                components
+            };
+            for (idx, component) in components.iter().enumerate() {
+                let is_last = idx + 1 == components.len();
+                if idx > 0 {
+                    crumbs.push(Span::styled(
+                        "  ›  ",
+                        Style::default().fg(theme::BORDER).bg(theme::BG_BREADCRUMB),
+                    ));
+                }
+                let style = if is_last {
+                    Style::default()
+                        .fg(theme::TEXT_BRIGHT)
+                        .bg(theme::BG_BREADCRUMB)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default()
+                        .fg(theme::TEXT_MUTED)
+                        .bg(theme::BG_BREADCRUMB)
+                };
+                crumbs.push(Span::styled(component.clone(), style));
+            }
+        }
+        let dirty = self
+            .buffers
+            .get(self.active_document().buffer_id)
+            .is_some_and(|buffer| buffer.is_dirty());
+        if dirty {
+            crumbs.push(Span::styled(
+                "  ● unsaved",
+                Style::default()
+                    .fg(theme::ORANGE)
+                    .bg(theme::BG_BREADCRUMB)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+        let crumb_left: usize = crumbs.iter().map(|s| s.content.width()).sum();
+        let mut right = Vec::new();
+        if let Some(ref info) = self.server_info {
+            right.push(Span::styled(
+                "● ",
+                Style::default().fg(theme::GREEN).bg(theme::BG_BREADCRUMB),
+            ));
+            right.push(Span::styled(
+                info.name.clone(),
+                Style::default()
+                    .fg(theme::TEXT_MUTED)
+                    .bg(theme::BG_BREADCRUMB),
+            ));
+            right.push(Span::styled(
+                "   ",
+                Style::default().bg(theme::BG_BREADCRUMB),
+            ));
+        }
+        right.push(Span::styled(
+            "UTF-8  ·  LF  ",
+            Style::default()
+                .fg(theme::TEXT_DIM)
+                .bg(theme::BG_BREADCRUMB),
+        ));
+        let right_width: usize = right.iter().map(|s| s.content.width()).sum();
+        let width = crumb_area.width as usize;
+        if crumb_left + right_width < width {
+            crumbs.push(Span::styled(
+                " ".repeat(width - crumb_left - right_width),
+                Style::default().bg(theme::BG_BREADCRUMB),
+            ));
+            crumbs.extend(right);
+        }
+        frame.render_widget(
+            Paragraph::new(Line::from(crumbs)).style(Style::default().bg(theme::BG_BREADCRUMB)),
+            crumb_area,
+        );
+    }
+
+    fn language_label(path: &str) -> &'static str {
+        match Path::new(path)
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .map(|ext| ext.to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("rs") => "RUST",
+            Some("toml") => "TOML",
+            Some("md") => "MARKDOWN",
+            Some("json") => "JSON",
+            Some("js" | "jsx") => "JAVASCRIPT",
+            Some("ts" | "tsx") => "TYPESCRIPT",
+            Some("py") => "PYTHON",
+            Some("c" | "h") => "C",
+            Some("cpp" | "cc" | "hpp") => "C++",
+            Some("go") => "GO",
+            Some("sh" | "bash" | "zsh") => "SHELL",
+            Some("yaml" | "yml") => "YAML",
+            Some("html") => "HTML",
+            Some("css") => "CSS",
+            Some("txt") => "TEXT",
+            _ => "PLAIN",
+        }
+    }
+
+    fn draw_footer(&self, frame: &mut Frame, area: Rect, current_line: usize, current_col: usize) {
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Length(1),
+            ])
+            .split(area);
+        let width = area.width as usize;
+
+        // ── Status line ────────────────────────────────────────────────
+        let status_area = rows[0];
+        frame.render_widget(
+            Block::default().style(Style::default().bg(theme::BG_HEADER)),
+            status_area,
+        );
+        let (mode_label, mode_color) = match self.active_document().mode {
+            Mode::Normal => (" NORMAL ", theme::ACCENT),
+            Mode::Insert => (" INSERT ", theme::GREEN),
+            Mode::Visual => (" VISUAL ", theme::PURPLE),
+            Mode::Exiting => (" EXITING ", theme::RED),
+        };
+        let mut left = vec![
+            Span::styled(
+                mode_label,
+                Style::default()
+                    .fg(theme::BG_DEEP)
+                    .bg(mode_color)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("  ", Style::default().bg(theme::BG_HEADER)),
+        ];
+        let file_name = if self.active_file().file_path.is_empty() {
+            "untitled".to_string()
+        } else {
+            Path::new(&self.active_file().file_path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| self.active_file().file_path.clone())
+        };
+        left.push(Span::styled(
+            file_name,
+            Style::default()
+                .fg(theme::TEXT_BRIGHT)
+                .bg(theme::BG_HEADER)
+                .add_modifier(Modifier::BOLD),
+        ));
+        if self
+            .buffers
+            .get(self.active_document().buffer_id)
+            .is_some_and(|buffer| buffer.is_dirty())
+        {
+            left.push(Span::styled(
+                " ●",
+                Style::default()
+                    .fg(theme::ORANGE)
+                    .bg(theme::BG_HEADER)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+
+        let (errors, warnings) = self.diagnostic_counts();
+        let mut right = Vec::new();
+        if errors > 0 {
+            right.push(Span::styled(
+                format!("✖ {errors}"),
+                Style::default()
+                    .fg(theme::RED)
+                    .bg(theme::BG_HEADER)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+        if warnings > 0 {
+            if !right.is_empty() {
+                right.push(Span::styled("  ", Style::default().bg(theme::BG_HEADER)));
+            }
+            right.push(Span::styled(
+                format!("▲ {warnings}"),
+                Style::default()
+                    .fg(theme::YELLOW)
+                    .bg(theme::BG_HEADER)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+        if right.is_empty() {
+            right.push(Span::styled(
+                "✓ clean",
+                Style::default().fg(theme::GREEN).bg(theme::BG_HEADER),
+            ));
+        }
+        right.push(Span::styled(
+            "  │  ",
+            Style::default().fg(theme::BORDER).bg(theme::BG_HEADER),
+        ));
+        right.push(Span::styled(
+            format!("Ln {current_line}, Col {current_col}"),
+            Style::default().fg(theme::TEXT).bg(theme::BG_HEADER),
+        ));
+        right.push(Span::styled(
+            "  │  ",
+            Style::default().fg(theme::BORDER).bg(theme::BG_HEADER),
+        ));
+        right.push(Span::styled(
+            format!("{}  ", Self::language_label(&self.active_file().file_path)),
+            Style::default().fg(theme::CYAN).bg(theme::BG_HEADER),
+        ));
+
+        let left_width: usize = left.iter().map(|s| s.content.width()).sum();
+        let right_width: usize = right.iter().map(|s| s.content.width()).sum();
+        if left_width + right_width < width {
+            left.push(Span::styled(
+                " ".repeat(width - left_width - right_width),
+                Style::default().bg(theme::BG_HEADER),
+            ));
+            left.extend(right);
+        }
+        frame.render_widget(
+            Paragraph::new(Line::from(left)).style(Style::default().bg(theme::BG_HEADER)),
+            status_area,
+        );
+
+        // ── Message / diagnostics line ─────────────────────────────────
+        let message_area = rows[1];
+        frame.render_widget(
+            Block::default().style(Style::default().bg(theme::SURFACE)),
+            message_area,
+        );
+        let logs = self.build_logs_footer();
+        let mut message_spans = vec![Span::styled("  ", Style::default().bg(theme::SURFACE))];
+        if logs.spans.is_empty() {
+            message_spans.push(Span::styled(
+                "Ready",
+                Style::default()
+                    .fg(theme::TEXT_DIM)
+                    .bg(theme::SURFACE)
+                    .add_modifier(Modifier::ITALIC),
+            ));
+        } else {
+            message_spans.extend(logs.spans);
+        }
+        frame.render_widget(
+            Paragraph::new(Line::from(message_spans)).style(Style::default().bg(theme::SURFACE)),
+            message_area,
+        );
+
+        // ── Key hints line ─────────────────────────────────────────────
+        let hint_area = rows[2];
+        frame.render_widget(
+            Block::default().style(Style::default().bg(theme::BG_BREADCRUMB)),
+            hint_area,
+        );
+        let hint_line = self.footer_hint_line();
+        frame.render_widget(
+            Paragraph::new(hint_line).style(Style::default().bg(theme::BG_BREADCRUMB)),
+            hint_area,
+        );
+    }
+
+    fn footer_hint_line(&self) -> Line<'static> {
+        if let Some(input) = &self.active_document().search_input {
+            let prefix = if input.forward { "/" } else { "?" };
+            return Line::from(vec![
+                Span::styled("  ", Style::default().bg(theme::BG_BREADCRUMB)),
+                Span::styled(
+                    format!("{prefix} "),
+                    Style::default()
+                        .fg(theme::YELLOW)
+                        .bg(theme::BG_BREADCRUMB)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    input.query.clone(),
+                    Style::default()
+                        .fg(theme::TEXT_BRIGHT)
+                        .bg(theme::BG_BREADCRUMB),
+                ),
+                Span::styled(
+                    "▏",
+                    Style::default().fg(theme::YELLOW).bg(theme::BG_BREADCRUMB),
+                ),
+            ]);
+        }
+
+        let (text, accent): (String, Color) = if self.explorer.open {
+            (
+                "(j/k) move / (Enter) open / (h/l) collapse/expand / (Space e/Esc) close"
+                    .to_string(),
+                theme::CYAN,
+            )
+        } else if self.close_tab_confirm {
+            (
+                "(y) save & close / (n/q) discard / (Esc) cancel".to_string(),
+                theme::RED,
+            )
+        } else if self.active_document().help_popup.is_some() {
+            (
+                "(h/j/k/l/w/b) move / (gg/G) ends / (v/y) visual-yank / (/) search / (q/Esc/F1) close"
+                    .to_string(),
+                theme::CYAN,
+            )
+        } else if self.active_document().hover_popup.is_some() {
+            (
+                "(h/j/k/l/w/b) move / (gg/G) ends / (v/y) visual-yank / (/) search / (f/t/{/}) / (q/Esc) close"
+                    .to_string(),
+                theme::CYAN,
+            )
+        } else if matches!(self.active_document().mode, Mode::Normal | Mode::Visual)
+            && matches!(self.active_file().code_actions, CodeActionUiState::Open(_))
+        {
+            (
+                "(j/k/↑/↓) select / (Enter) apply / (Esc) close".to_string(),
+                theme::PURPLE,
+            )
+        } else if matches!(self.active_document().mode, Mode::Normal | Mode::Visual)
+            && matches!(
+                self.active_file().code_actions,
+                CodeActionUiState::Pending { .. }
+            )
+        {
+            ("(Esc) cancel".to_string(), theme::YELLOW)
+        } else {
+            match self.active_document().mode {
+                Mode::Normal => match self.active_document().pending_operator {
+                    Some(PendingOperator::Leader) => (
+                        "<Space> ... (e) explorer / (l) lsp / (c) close tab".to_string(),
+                        theme::YELLOW,
+                    ),
+                    Some(PendingOperator::Goto) => (
+                        "g ... (d) definition / (t) next tab / (T) previous tab".to_string(),
+                        theme::YELLOW,
+                    ),
+                    Some(PendingOperator::LeaderLsp) => (
+                        "<Space>l ... (a) actions / (f) format".to_string(),
+                        theme::YELLOW,
+                    ),
+                    Some(PendingOperator::Delete) => {
+                        ("d ... (d) delete line".to_string(), theme::YELLOW)
+                    }
+                    Some(PendingOperator::Yank) => {
+                        ("y ... (y) yank line".to_string(), theme::YELLOW)
+                    }
+                    Some(PendingOperator::NextBracket) => {
+                        ("] ... (d) next diagnostic".to_string(), theme::YELLOW)
+                    }
+                    Some(PendingOperator::PrevBracket) => {
+                        ("[ ... (d) previous diagnostic".to_string(), theme::YELLOW)
+                    }
+                    None => (
+                        "(i) insert / (v) visual / (<Space>e) files / (gt) tabs / (C-s) save"
+                            .to_string(),
+                        theme::ACCENT,
+                    ),
+                },
+                Mode::Insert => {
+                    if matches!(self.active_file().completion, CompletionUiState::Open(_)) {
+                        (
+                            "(↑/↓) select / (F2) focus docs / (Enter/Tab) accept / (Esc) close"
+                                .to_string(),
+                            theme::CYAN,
+                        )
+                    } else {
+                        (
+                            "(Esc) normal / (Ctrl+Space) complete".to_string(),
+                            theme::GREEN,
+                        )
+                    }
+                }
+                Mode::Exiting => ("(y) save & quit / (n/q) quit".to_string(), theme::RED),
+                Mode::Visual => match self.active_document().pending_operator {
+                    Some(PendingOperator::Leader) => (
+                        "<Space> ... (e) explorer / (l) lsp / (c) close tab".to_string(),
+                        theme::YELLOW,
+                    ),
+                    Some(PendingOperator::Goto) => (
+                        "g ... (d) definition / (t) next tab / (T) previous tab".to_string(),
+                        theme::YELLOW,
+                    ),
+                    Some(PendingOperator::LeaderLsp) => (
+                        "<Space>l ... (a) actions / (f) format".to_string(),
+                        theme::YELLOW,
+                    ),
+                    Some(PendingOperator::Delete) => {
+                        ("d ... (d) delete line".to_string(), theme::YELLOW)
+                    }
+                    Some(PendingOperator::Yank) => {
+                        ("y ... (y) yank line".to_string(), theme::YELLOW)
+                    }
+                    Some(PendingOperator::NextBracket) => {
+                        ("] ... (d) next diagnostic".to_string(), theme::YELLOW)
+                    }
+                    Some(PendingOperator::PrevBracket) => {
+                        ("[ ... (d) previous diagnostic".to_string(), theme::YELLOW)
+                    }
+                    None => (
+                        "(d) delete / (y) yank / (c) change / (<Space>l) lsp / (Esc) normal"
+                            .to_string(),
+                        theme::PURPLE,
+                    ),
+                },
+            }
+        };
+        Self::style_hint_line(&text, accent)
+    }
+
+    fn style_hint_line(text: &str, accent: Color) -> Line<'static> {
+        let bg = theme::BG_BREADCRUMB;
+        let mut spans = vec![Span::styled("  ", Style::default().bg(bg))];
+        let key_style = Style::default()
+            .fg(accent)
+            .bg(bg)
+            .add_modifier(Modifier::BOLD);
+        let desc_style = Style::default().fg(theme::TEXT_MUTED).bg(bg);
+        let mut rest = text;
+        while !rest.is_empty() {
+            let Some(pos) = rest.find(['(', '<']) else {
+                spans.push(Span::styled(rest.to_string(), desc_style));
+                break;
+            };
+            if pos > 0 {
+                spans.push(Span::styled(rest[..pos].to_string(), desc_style));
+            }
+            let close = if rest[pos..].starts_with('(') {
+                ')'
+            } else {
+                '>'
+            };
+            if let Some(rel_end) = rest[pos + 1..].find(close) {
+                let end = pos + 1 + rel_end + 1;
+                spans.push(Span::styled(rest[pos..end].to_string(), key_style));
+                rest = &rest[end..];
+            } else {
+                spans.push(Span::styled(rest.to_string(), desc_style));
+                break;
+            }
+        }
+        Line::from(spans)
+    }
+
+    pub(super) fn popup_shadow(frame: &mut Frame, rect: Rect) {
+        let area = frame.area();
+        let x = rect.x.saturating_add(1);
+        let y = rect.y.saturating_add(1);
+        let max_x = area.x.saturating_add(area.width);
+        let max_y = area.y.saturating_add(area.height);
+        if x >= max_x || y >= max_y || rect.width == 0 || rect.height == 0 {
+            return;
+        }
+        let width = rect.width.min(max_x.saturating_sub(x));
+        let height = rect.height.min(max_y.saturating_sub(y));
+        if width > 0 && height > 0 {
+            frame.render_widget(
+                Block::default().style(Style::default().bg(theme::SHADOW)),
+                Rect::new(x, y, width, height),
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_confirm_dialog(
+        frame: &mut Frame,
+        area: Rect,
+        title: &str,
+        question: &str,
+        save_key: &str,
+        save_label: &str,
+        discard_key: &str,
+        discard_label: &str,
+        accent: Color,
+    ) {
+        let popup_width = (question.width() as u16 + 10)
+            .max(68)
+            .min(area.width.saturating_sub(2))
+            .max(20);
+        let popup_height = 8u16.min(area.height);
+        let x = area.x + area.width.saturating_sub(popup_width) / 2;
+        let y = area.y + area.height.saturating_sub(popup_height) / 2;
+        let popup_rect = Rect::new(x, y, popup_width, popup_height);
+        Self::popup_shadow(frame, popup_rect);
+
+        let lines = vec![
+            Line::from(""),
+            Line::from(Span::styled(
+                question.to_string(),
+                Style::default()
+                    .fg(theme::TEXT_BRIGHT)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            Line::from(""),
+            Line::from(vec![
+                Span::styled(format!(" {save_key} "), theme::key_style(theme::GREEN)),
+                Span::styled(
+                    format!(" {save_label}     "),
+                    Style::default().fg(theme::TEXT),
+                ),
+                Span::styled(format!(" {discard_key} "), theme::key_style(theme::YELLOW)),
+                Span::styled(
+                    format!(" {discard_label} "),
+                    Style::default().fg(theme::TEXT),
+                ),
+            ]),
+            Line::from(""),
+            Line::from(Span::styled(
+                "Enter / Y confirm   ·   N / Q discard   ·   Esc cancel",
+                Style::default().fg(theme::TEXT_DIM),
+            )),
+        ];
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(accent))
+            .title(Span::styled(
+                title.to_string(),
+                Style::default().fg(accent).add_modifier(Modifier::BOLD),
+            ))
+            .style(Style::default().bg(theme::OVERLAY));
+        let paragraph = Paragraph::new(lines)
+            .alignment(Alignment::Center)
+            .block(block)
+            .wrap(Wrap { trim: false });
+        frame.render_widget(Clear, popup_rect);
+        frame.render_widget(paragraph, popup_rect);
+    }
+
     pub(super) fn draw_hover_popup(&mut self, frame: &mut Frame, area: Rect) {
         if let Some(ref mut pane) = self.active_document_mut().hover_popup {
             Self::draw_read_only_surface(frame, area, pane, "Documentation", 76, 14);
@@ -501,19 +879,25 @@ impl App {
         );
         let title = match pane.search_prompt() {
             Some((query, forward)) => {
-                format!("{label} [RO] {}{}", if forward { '/' } else { '?' }, query)
+                format!(
+                    " {label} [RO]  {}{} ",
+                    if forward { '/' } else { '?' },
+                    query
+                )
             }
-            None => format!("{label} [RO]"),
+            None => format!(" {label} [RO] "),
         };
+        Self::popup_shadow(frame, popup_rect);
         let options = crate::render::TextViewOptions {
             title: Some(title),
             border: true,
-            border_style: Style::default().fg(Color::Cyan),
+            border_style: Style::default().fg(theme::BORDER_FOCUS),
             title_style: Style::default()
-                .fg(Color::Cyan)
+                .fg(theme::ACCENT_BRIGHT)
+                .bg(theme::OVERLAY)
                 .add_modifier(Modifier::BOLD),
-            background: Some(Color::Rgb(24, 28, 36)),
-            base_style: crate::render::decorations::doc_text_style(),
+            background: Some(theme::OVERLAY),
+            base_style: crate::render::decorations::doc_text_style().bg(theme::OVERLAY),
             show_cursor: true,
             clear: true,
             line_numbers: false,
@@ -532,14 +916,8 @@ impl App {
     pub(super) fn tab_bar_spans(&self) -> Vec<Span<'static>> {
         let mut spans = Vec::new();
         for (idx, doc) in self.documents.iter().enumerate() {
-            if idx > 0 {
-                spans.push(Span::styled(
-                    "│",
-                    Style::default().fg(Color::Rgb(70, 80, 100)),
-                ));
-            }
             let name = if doc.file.file_path.is_empty() {
-                "[No Name]".to_string()
+                "untitled".to_string()
             } else {
                 Path::new(&doc.file.file_path)
                     .file_name()
@@ -547,56 +925,85 @@ impl App {
                     .map(|s| s.to_string())
                     .unwrap_or_else(|| doc.file.file_path.clone())
             };
-            let dirty_mark = if self
+            let (truncated, _) = name.unicode_truncate(22);
+            let name = if truncated.len() < name.len() {
+                format!("{truncated}…")
+            } else {
+                name
+            };
+            let dirty = self
                 .buffers
                 .get(doc.buffer_id)
-                .is_some_and(|buffer| buffer.is_dirty())
-            {
-                " [+]"
+                .is_some_and(|buffer| buffer.is_dirty());
+            if idx == self.active_document {
+                spans.push(Span::styled(
+                    "▌",
+                    Style::default()
+                        .fg(theme::ACCENT)
+                        .bg(theme::TAB_ACTIVE_BG)
+                        .add_modifier(Modifier::BOLD),
+                ));
+                spans.push(Span::styled(
+                    format!(" {name} "),
+                    Style::default()
+                        .fg(theme::TEXT_BRIGHT)
+                        .bg(theme::TAB_ACTIVE_BG)
+                        .add_modifier(Modifier::BOLD),
+                ));
+                if dirty {
+                    spans.push(Span::styled(
+                        "●",
+                        Style::default()
+                            .fg(theme::YELLOW)
+                            .bg(theme::TAB_ACTIVE_BG)
+                            .add_modifier(Modifier::BOLD),
+                    ));
+                }
+                spans.push(Span::styled(" ", Style::default().bg(theme::TAB_ACTIVE_BG)));
             } else {
-                ""
-            };
-            let label = format!(" {name}{dirty_mark} ");
-            let style = if idx == self.active_document {
-                Style::default()
-                    .bg(Color::Rgb(42, 68, 112))
-                    .fg(Color::White)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(Color::Rgb(170, 180, 198))
-            };
-            spans.push(Span::styled(label, style));
+                spans.push(Span::styled(
+                    format!("  {name} "),
+                    Style::default().fg(theme::TEXT_MUTED).bg(theme::BG_HEADER),
+                ));
+                if dirty {
+                    spans.push(Span::styled(
+                        "●",
+                        Style::default().fg(theme::ORANGE).bg(theme::BG_HEADER),
+                    ));
+                }
+            }
+            spans.push(Span::styled(" ", Style::default().bg(theme::BG_HEADER)));
         }
         spans
     }
     pub(super) fn completion_kind_badge(kind: Option<CompletionItemKind>) -> (&'static str, Color) {
         match kind {
-            Some(CompletionItemKind::Function) => ("fn ", Color::Blue),
-            Some(CompletionItemKind::Method) => ("mth", Color::Cyan),
-            Some(CompletionItemKind::Constructor) => ("new", Color::LightCyan),
-            Some(CompletionItemKind::Field) => ("fld", Color::Magenta),
-            Some(CompletionItemKind::Property) => ("prp", Color::Magenta),
-            Some(CompletionItemKind::EnumMember) => ("mem", Color::LightMagenta),
-            Some(CompletionItemKind::Variable) => ("var", Color::Green),
-            Some(CompletionItemKind::Constant) => ("cst", Color::LightGreen),
-            Some(CompletionItemKind::Value) => ("val", Color::Green),
-            Some(CompletionItemKind::Struct) => ("str", Color::Yellow),
-            Some(CompletionItemKind::Class) => ("cls", Color::Yellow),
-            Some(CompletionItemKind::Interface) => ("trt", Color::LightYellow),
-            Some(CompletionItemKind::Enum) => ("enm", Color::Yellow),
-            Some(CompletionItemKind::TypeParameter) => ("typ", Color::LightYellow),
-            Some(CompletionItemKind::Module) => ("mod", Color::LightBlue),
-            Some(CompletionItemKind::File) => ("fil", Color::LightBlue),
-            Some(CompletionItemKind::Folder) => ("dir", Color::LightBlue),
-            Some(CompletionItemKind::Keyword) => ("kw ", Color::LightRed),
-            Some(CompletionItemKind::Operator) => ("op ", Color::LightRed),
-            Some(CompletionItemKind::Snippet) => ("snp", Color::LightCyan),
-            Some(CompletionItemKind::Unit) => ("unt", Color::Gray),
-            Some(CompletionItemKind::Color) => ("clr", Color::LightMagenta),
-            Some(CompletionItemKind::Reference) => ("ref", Color::Gray),
-            Some(CompletionItemKind::Event) => ("evt", Color::LightYellow),
-            Some(CompletionItemKind::Text) => ("txt", Color::Gray),
-            Some(CompletionItemKind::Custom(_)) | None => (" · ", Color::DarkGray),
+            Some(CompletionItemKind::Function) => ("fn ", theme::ACCENT),
+            Some(CompletionItemKind::Method) => ("mth", theme::CYAN),
+            Some(CompletionItemKind::Constructor) => ("new", theme::TEAL),
+            Some(CompletionItemKind::Field) => ("fld", theme::PURPLE),
+            Some(CompletionItemKind::Property) => ("prp", theme::PURPLE),
+            Some(CompletionItemKind::EnumMember) => ("mem", theme::PURPLE),
+            Some(CompletionItemKind::Variable) => ("var", theme::GREEN),
+            Some(CompletionItemKind::Constant) => ("cst", theme::TEAL),
+            Some(CompletionItemKind::Value) => ("val", theme::GREEN),
+            Some(CompletionItemKind::Struct) => ("str", theme::YELLOW),
+            Some(CompletionItemKind::Class) => ("cls", theme::YELLOW),
+            Some(CompletionItemKind::Interface) => ("trt", theme::YELLOW),
+            Some(CompletionItemKind::Enum) => ("enm", theme::YELLOW),
+            Some(CompletionItemKind::TypeParameter) => ("typ", theme::ORANGE),
+            Some(CompletionItemKind::Module) => ("mod", theme::CYAN),
+            Some(CompletionItemKind::File) => ("fil", theme::CYAN),
+            Some(CompletionItemKind::Folder) => ("dir", theme::CYAN),
+            Some(CompletionItemKind::Keyword) => ("kw ", theme::RED),
+            Some(CompletionItemKind::Operator) => ("op ", theme::RED),
+            Some(CompletionItemKind::Snippet) => ("snp", theme::TEAL),
+            Some(CompletionItemKind::Unit) => ("unt", theme::TEXT_MUTED),
+            Some(CompletionItemKind::Color) => ("clr", theme::PINK),
+            Some(CompletionItemKind::Reference) => ("ref", theme::TEXT_MUTED),
+            Some(CompletionItemKind::Event) => ("evt", theme::ORANGE),
+            Some(CompletionItemKind::Text) => ("txt", theme::TEXT_MUTED),
+            Some(CompletionItemKind::Custom(_)) | None => (" · ", theme::TEXT_DIM),
         }
     }
     pub(super) fn is_completion_deprecated(item: &CompletionItem) -> bool {
@@ -672,9 +1079,9 @@ impl App {
             return;
         }
         const MAX_VISIBLE: usize = 10;
-        let surface_bg = Color::Rgb(24, 28, 36);
-        let selected_bg = Color::Rgb(42, 68, 112);
-        let border_color = Color::Rgb(86, 126, 184);
+        let surface_bg = theme::OVERLAY;
+        let selected_bg = theme::SELECTION_BG;
+        let border_color = theme::BORDER_FOCUS;
         let prefix = self.identifier_prefix_at_cursor();
         let prefix_lower: String = prefix.chars().flat_map(|c| c.to_lowercase()).collect();
 
@@ -723,13 +1130,13 @@ impl App {
                 let row_bg = if is_selected { selected_bg } else { surface_bg };
                 let (badge, badge_color) = Self::completion_kind_badge(item.kind);
                 let mut base_fg = if is_selected {
-                    Color::White
+                    theme::TEXT_BRIGHT
                 } else {
-                    Color::Rgb(220, 226, 236)
+                    theme::TEXT
                 };
                 let mut label_style = Style::default().bg(row_bg).fg(base_fg);
                 if deprecated {
-                    base_fg = Color::DarkGray;
+                    base_fg = theme::TEXT_DIM;
                     label_style = Style::default()
                         .bg(row_bg)
                         .fg(base_fg)
@@ -738,8 +1145,20 @@ impl App {
                     label_style = label_style.add_modifier(Modifier::BOLD);
                 }
 
+                let lead = if is_selected { "▌" } else { " " };
+                let lead_color = if is_selected {
+                    theme::ACCENT_BRIGHT
+                } else {
+                    theme::TEXT_DIM
+                };
                 let mut spans = vec![
-                    Span::styled(" ", Style::default().bg(row_bg)),
+                    Span::styled(
+                        lead,
+                        Style::default()
+                            .bg(row_bg)
+                            .fg(lead_color)
+                            .add_modifier(Modifier::BOLD),
+                    ),
                     Span::styled(
                         badge,
                         Style::default()
@@ -763,9 +1182,9 @@ impl App {
                         .map(|(idx, _)| idx)
                         .unwrap_or(item.label.len());
                     let highlight_fg = if is_selected {
-                        Color::Yellow
+                        theme::YELLOW
                     } else {
-                        Color::Cyan
+                        theme::CYAN
                     };
                     spans.push(Span::styled(
                         &item.label[..split_byte],
@@ -787,9 +1206,9 @@ impl App {
                     && !ld_detail.is_empty()
                 {
                     let muted = Style::default().bg(row_bg).fg(if is_selected {
-                        Color::Rgb(200, 212, 232)
+                        theme::TEXT
                     } else {
-                        Color::Rgb(128, 138, 156)
+                        theme::TEXT_MUTED
                     });
                     spans.push(Span::styled(ld_detail.as_str(), muted));
                     used_width += ld_detail.width();
@@ -801,9 +1220,9 @@ impl App {
                         let (shown, shown_w) = detail.unicode_truncate(max_detail_w);
                         let pad = inner_width.saturating_sub(used_width + shown_w + 1).max(1);
                         let detail_fg = if is_selected {
-                            Color::Rgb(190, 206, 230)
+                            theme::TEXT_MUTED
                         } else {
-                            Color::Rgb(118, 128, 146)
+                            theme::TEXT_DIM
                         };
                         spans.push(Span::styled(" ".repeat(pad), Style::default().bg(row_bg)));
                         spans.push(Span::styled(
@@ -825,15 +1244,18 @@ impl App {
         let list = List::new(items).block(
             Block::default()
                 .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
                 .border_style(Style::default().fg(border_color))
                 .title(Span::styled(
                     title,
                     Style::default()
-                        .fg(Color::Cyan)
+                        .fg(theme::ACCENT_BRIGHT)
+                        .bg(surface_bg)
                         .add_modifier(Modifier::BOLD),
                 ))
                 .style(Style::default().bg(surface_bg)),
         );
+        Self::popup_shadow(frame, popup_rect);
         frame.render_widget(Clear, popup_rect);
         frame.render_widget(list, popup_rect);
 
@@ -851,7 +1273,7 @@ impl App {
             .fg(badge_color)
             .add_modifier(Modifier::BOLD);
         let label_style = Style::default()
-            .fg(Color::White)
+            .fg(theme::TEXT_BRIGHT)
             .add_modifier(Modifier::BOLD);
         builder.push_line_segments(&[
             (badge, badge_style),
@@ -861,9 +1283,9 @@ impl App {
         if let Some(ref detail) = item.detail
             && !detail.is_empty()
         {
-            builder.push_styled_line(detail, Style::default().fg(Color::Rgb(155, 208, 255)));
+            builder.push_styled_line(detail, Style::default().fg(theme::ACCENT_BRIGHT));
         }
-        let divider_style = Style::default().fg(Color::Rgb(60, 72, 92));
+        let divider_style = Style::default().fg(theme::BORDER);
         if let Some(ref doc) = item.documentation {
             if inner_width > 0 {
                 builder.push_styled_line(&"─".repeat(inner_width), divider_style);
@@ -877,7 +1299,7 @@ impl App {
             builder.push_styled_line(
                 "Loading documentation...",
                 Style::default()
-                    .fg(Color::DarkGray)
+                    .fg(theme::TEXT_DIM)
                     .add_modifier(Modifier::ITALIC),
             );
         }
@@ -889,8 +1311,8 @@ impl App {
         area: Rect,
         popup_rect: Rect,
     ) {
-        let surface_bg = Color::Rgb(24, 28, 36);
-        let border_color = Color::Rgb(86, 126, 184);
+        let surface_bg = theme::OVERLAY;
+        let border_color = theme::BORDER_FOCUS;
 
         let area_right = area.x + area.width;
         let area_bottom = area.y + area.height;
@@ -986,19 +1408,21 @@ impl App {
             }),
             border: true,
             border_style: Style::default().fg(if doc_focused {
-                Color::Yellow
+                theme::YELLOW
             } else {
                 border_color
             }),
             title_style: Style::default()
-                .fg(Color::Cyan)
+                .fg(theme::ACCENT_BRIGHT)
+                .bg(surface_bg)
                 .add_modifier(Modifier::BOLD),
             background: Some(surface_bg),
-            base_style: crate::render::decorations::doc_text_style(),
+            base_style: crate::render::decorations::doc_text_style().bg(surface_bg),
             show_cursor: false,
             clear: true,
             line_numbers: false,
         };
+        Self::popup_shadow(frame, doc_rect);
         crate::render::draw_text_view(
             frame,
             doc_rect,
@@ -1036,7 +1460,10 @@ impl App {
         let y = area.y + (area.height.saturating_sub(popup_height)) / 2;
         let popup_rect = Rect::new(x, y, popup_width, popup_height);
         let mut lines = vec![
-            Line::from(Self::sanitize_single_line(&request.message)),
+            Line::from(Span::styled(
+                Self::sanitize_single_line(&request.message),
+                Style::default().fg(theme::TEXT_BRIGHT),
+            )),
             Line::from(""),
         ];
         let start = request
@@ -1052,30 +1479,38 @@ impl App {
             let idx = start + offset;
             let style = if idx == request.selected {
                 Style::default()
-                    .bg(Color::Rgb(42, 68, 112))
-                    .fg(Color::White)
+                    .bg(theme::SELECTION_BG)
+                    .fg(theme::TEXT_BRIGHT)
                     .add_modifier(Modifier::BOLD)
             } else {
-                Style::default()
+                Style::default().fg(theme::TEXT).bg(theme::OVERLAY)
             };
             lines.push(Line::from(Span::styled(
-                format!("{} {}", idx + 1, action.title),
+                format!(" {} {}", idx + 1, action.title),
                 style,
             )));
         }
         lines.push(Line::from(Span::styled(
             hint,
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(theme::TEXT_DIM),
         )));
         let widget = Paragraph::new(lines)
             .block(
                 Block::default()
                     .borders(Borders::ALL)
-                    .border_style(Style::default().fg(Color::Cyan))
-                    .title(" LSP Message ")
-                    .style(Style::default().bg(Color::Rgb(24, 28, 36))),
+                    .border_type(BorderType::Rounded)
+                    .border_style(Style::default().fg(theme::BORDER_FOCUS))
+                    .title(Span::styled(
+                        " LSP Message ",
+                        Style::default()
+                            .fg(theme::ACCENT_BRIGHT)
+                            .add_modifier(Modifier::BOLD),
+                    ))
+                    .style(theme::overlay_style()),
             )
+            .style(theme::overlay_style())
             .wrap(Wrap { trim: false });
+        Self::popup_shadow(frame, popup_rect);
         frame.render_widget(Clear, popup_rect);
         frame.render_widget(widget, popup_rect);
     }
@@ -1093,18 +1528,18 @@ impl App {
         let mut lines = vec![Line::from(Span::styled(
             loading_text,
             Style::default()
-                .fg(Color::Cyan)
+                .fg(theme::ACCENT_BRIGHT)
                 .add_modifier(Modifier::BOLD),
         ))];
         if let Some(item) = self.lsp_progress.first() {
             lines.push(Line::from(Span::styled(
                 Self::format_progress_item(item),
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(theme::TEXT_MUTED),
             )));
         }
         lines.push(Line::from(Span::styled(
             "Press Esc to cancel",
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(theme::TEXT_DIM),
         )));
 
         let max_line_w = lines
@@ -1119,13 +1554,23 @@ impl App {
         let y = area.y + (area.height.saturating_sub(popup_height)) / 2;
         let popup_rect = Rect::new(x, y, popup_width, popup_height);
 
-        let widget = Paragraph::new(lines).alignment(Alignment::Center).block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::Cyan))
-                .title(" Code Actions ")
-                .style(Style::default().bg(Color::Rgb(24, 28, 36))),
-        );
+        let widget = Paragraph::new(lines)
+            .alignment(Alignment::Center)
+            .style(theme::overlay_style())
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_type(BorderType::Rounded)
+                    .border_style(Style::default().fg(theme::BORDER_FOCUS))
+                    .title(Span::styled(
+                        " Code Actions ",
+                        Style::default()
+                            .fg(theme::ACCENT_BRIGHT)
+                            .add_modifier(Modifier::BOLD),
+                    ))
+                    .style(theme::overlay_style()),
+            );
+        Self::popup_shadow(frame, popup_rect);
         frame.render_widget(Clear, popup_rect);
         frame.render_widget(widget, popup_rect);
     }
@@ -1181,55 +1626,76 @@ impl App {
                 let is_selected = idx == state.selected;
                 let disabled = Self::code_action_disabled_reason(action);
                 let mut spans = Vec::new();
+                let row_bg = if is_selected {
+                    theme::SELECTION_BG
+                } else {
+                    theme::OVERLAY
+                };
                 if let Some(kind) = Self::code_action_kind_label(action) {
                     let kind_color = if is_selected {
-                        Color::Cyan
+                        theme::ACCENT_BRIGHT
                     } else if kind.starts_with("quickfix") {
-                        Color::Yellow
+                        theme::YELLOW
                     } else if kind.starts_with("refactor") {
-                        Color::Magenta
+                        theme::PURPLE
                     } else {
-                        Color::Cyan
+                        theme::CYAN
                     };
                     spans.push(Span::styled(
                         format!("[{kind}] "),
-                        Style::default().fg(kind_color),
+                        Style::default()
+                            .fg(kind_color)
+                            .bg(row_bg)
+                            .add_modifier(Modifier::BOLD),
                     ));
                 }
                 let title_style = if disabled.is_some() {
-                    Style::default().fg(Color::DarkGray)
-                } else {
+                    Style::default().fg(theme::TEXT_DIM).bg(row_bg)
+                } else if is_selected {
                     Style::default()
+                        .fg(theme::TEXT_BRIGHT)
+                        .bg(row_bg)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(theme::TEXT).bg(row_bg)
                 };
                 spans.push(Span::styled(Self::code_action_title(action), title_style));
                 if Self::is_code_action_preferred(action) {
-                    spans.push(Span::styled(" *", Style::default().fg(Color::Green)));
+                    spans.push(Span::styled(
+                        " ★",
+                        Style::default().fg(theme::GREEN).bg(row_bg),
+                    ));
                 }
                 if let Some(reason) = disabled {
                     spans.push(Span::styled(
                         format!(" (disabled: {reason})"),
-                        Style::default().fg(Color::DarkGray),
+                        Style::default().fg(theme::TEXT_DIM).bg(row_bg),
                     ));
                 }
-                let row_style = if is_selected {
-                    Style::default()
-                        .bg(Color::Rgb(42, 68, 112))
-                        .fg(Color::White)
-                        .add_modifier(Modifier::BOLD)
+                let row_style = Style::default().bg(row_bg).fg(if is_selected {
+                    theme::TEXT_BRIGHT
                 } else {
-                    Style::default()
-                };
+                    theme::TEXT
+                });
                 ListItem::new(Line::from(spans)).style(row_style)
             })
             .collect();
 
-        let title = format!("Code Actions ({})", state.actions.len());
+        let title = format!(" Code Actions ({}) ", state.actions.len());
         let list = List::new(items).block(
             Block::default()
                 .borders(Borders::ALL)
-                .title(title)
-                .style(Style::default().bg(Color::Rgb(24, 28, 36))),
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(theme::BORDER_FOCUS))
+                .title(Span::styled(
+                    title,
+                    Style::default()
+                        .fg(theme::ACCENT_BRIGHT)
+                        .add_modifier(Modifier::BOLD),
+                ))
+                .style(theme::overlay_style()),
         );
+        Self::popup_shadow(frame, popup_rect);
         frame.render_widget(Clear, popup_rect);
         frame.render_widget(list, popup_rect);
     }
@@ -1383,7 +1849,7 @@ impl App {
             if errors > 0 {
                 spans.push(Span::styled(
                     format!("E:{errors}"),
-                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                    Style::default().fg(theme::RED).add_modifier(Modifier::BOLD),
                 ));
             }
             if warnings > 0 {
@@ -1393,7 +1859,7 @@ impl App {
                 spans.push(Span::styled(
                     format!("W:{warnings}"),
                     Style::default()
-                        .fg(Color::Yellow)
+                        .fg(theme::YELLOW)
                         .add_modifier(Modifier::BOLD),
                 ));
             }
@@ -1404,10 +1870,10 @@ impl App {
                 spans.push(Span::raw(" | "));
             }
             let color = match severity {
-                MessageType::Error => Color::Red,
-                MessageType::Warning => Color::Yellow,
-                MessageType::Info | MessageType::Log | MessageType::Custom(_) => Color::Green,
-                MessageType::Debug => Color::Blue,
+                MessageType::Error => theme::RED,
+                MessageType::Warning => theme::YELLOW,
+                MessageType::Info | MessageType::Log | MessageType::Custom(_) => theme::GREEN,
+                MessageType::Debug => theme::ACCENT,
             };
             let single_line_msg = Self::sanitize_single_line(msg);
             spans.push(Span::styled(single_line_msg, Style::default().fg(color)));
@@ -1420,7 +1886,12 @@ impl App {
             if !spans.is_empty() {
                 spans.push(Span::raw(" | "));
             }
-            let color = Self::diagnostic_color(diag.severity.unwrap_or(DiagnosticSeverity::Error));
+            let color = match diag.severity.unwrap_or(DiagnosticSeverity::Error) {
+                DiagnosticSeverity::Error => theme::RED,
+                DiagnosticSeverity::Warning => theme::YELLOW,
+                DiagnosticSeverity::Information => theme::CYAN,
+                DiagnosticSeverity::Hint | DiagnosticSeverity::Custom(_) => theme::TEXT_MUTED,
+            };
             let msg_text = Self::diagnostic_message_text(diag);
             let single_line_msg = Self::sanitize_single_line(msg_text);
             spans.push(Span::styled(single_line_msg, Style::default().fg(color)));
@@ -1439,7 +1910,7 @@ impl App {
                 .join(" | ");
             spans.push(Span::styled(
                 progress_text,
-                Style::default().fg(Color::Cyan),
+                Style::default().fg(theme::CYAN),
             ));
             return Line::from(spans);
         }
@@ -1450,7 +1921,7 @@ impl App {
             }
             spans.push(Span::styled(
                 &server_info.name,
-                Style::default().fg(Color::Green),
+                Style::default().fg(theme::GREEN),
             ));
         }
 
@@ -1459,10 +1930,10 @@ impl App {
                 spans.push(Span::raw(" | "));
             }
             let color = match log.severity {
-                MessageType::Error => Color::Red,
-                MessageType::Warning => Color::Yellow,
-                MessageType::Info | MessageType::Log | MessageType::Custom(_) => Color::Green,
-                MessageType::Debug => Color::Blue,
+                MessageType::Error => theme::RED,
+                MessageType::Warning => theme::YELLOW,
+                MessageType::Info | MessageType::Log | MessageType::Custom(_) => theme::GREEN,
+                MessageType::Debug => theme::ACCENT,
             };
             let single_line_log = Self::sanitize_single_line(&log.message);
             spans.push(Span::styled(single_line_log, Style::default().fg(color)));
@@ -1470,7 +1941,7 @@ impl App {
         {
             spans.push(Span::styled(
                 "LSP starting...",
-                Style::default().fg(Color::Yellow),
+                Style::default().fg(theme::YELLOW),
             ));
         }
 
@@ -1485,7 +1956,14 @@ impl App {
             + 1;
         let mut gutter = Vec::with_capacity(self.active_view().height);
 
-        for line in self
+        let active_row = self.active_viewport().row_number;
+        let show_active = !self.explorer.open;
+        let number_width = (self.editor_gutter_width() as usize)
+            .saturating_sub(1)
+            .max(1);
+        let blank_number = " ".repeat(number_width);
+
+        for (visible_idx, line) in self
             .active_viewport()
             .render_lines
             .iter()
@@ -1495,38 +1973,75 @@ impl App {
                     .pos_into_render_lines,
             )
             .take(self.active_view().height)
+            .enumerate()
         {
-            let line_style = self
+            let is_current = show_active && visible_idx == active_row;
+            let row_bg = if is_current {
+                theme::BG_ACTIVE_GUTTER
+            } else {
+                theme::BG_GUTTER
+            };
+            let diag_style = self
                 .line_diagnostic_severity(line_number_display - 1)
                 .map(|sev| {
                     Style::default()
                         .fg(Self::diagnostic_color(sev))
+                        .bg(row_bg)
                         .add_modifier(Modifier::BOLD)
                 });
 
-            match line.line_type {
-                LineType::Independent | LineType::Empty => {
-                    let num_str = line_number_display.to_string();
-                    gutter.push(match line_style {
-                        Some(style) => Line::from(Span::styled(num_str, style)),
-                        None => Line::from(num_str),
-                    });
-                    line_number_display += 1;
+            let number_style = diag_style.unwrap_or_else(|| {
+                if is_current {
+                    Style::default()
+                        .fg(theme::ACCENT_BRIGHT)
+                        .bg(row_bg)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(theme::TEXT_DIM).bg(row_bg)
                 }
-                LineType::Start => {
-                    let num_str = line_number_display.to_string();
-                    gutter.push(match line_style {
-                        Some(style) => Line::from(Span::styled(num_str, style)),
-                        None => Line::from(num_str),
-                    });
-                }
-                LineType::Between => {
-                    gutter.push(Line::from(" "));
-                }
-                LineType::End => {
-                    line_number_display += 1;
-                    gutter.push(Line::from(" "));
-                }
+            });
+            let (number_span, next_line) = match line.line_type {
+                LineType::Independent | LineType::Empty => (
+                    Span::styled(
+                        format!("{line_number_display:>number_width$}"),
+                        number_style,
+                    ),
+                    Some(line_number_display + 1),
+                ),
+                LineType::Start => (
+                    Span::styled(
+                        format!("{line_number_display:>number_width$}"),
+                        number_style,
+                    ),
+                    None,
+                ),
+                LineType::Between => (
+                    Span::styled(
+                        blank_number.clone(),
+                        Style::default().bg(row_bg).fg(theme::TEXT_DIM),
+                    ),
+                    None,
+                ),
+                LineType::End => (
+                    Span::styled(
+                        blank_number.clone(),
+                        Style::default().bg(row_bg).fg(theme::TEXT_DIM),
+                    ),
+                    Some(line_number_display + 1),
+                ),
+            };
+            let sep = if is_current { "▌" } else { "│" };
+            let sep_style = if is_current {
+                Style::default()
+                    .fg(theme::ACCENT)
+                    .bg(row_bg)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(theme::BORDER).bg(row_bg)
+            };
+            gutter.push(Line::from(vec![number_span, Span::styled(sep, sep_style)]));
+            if let Some(next) = next_line {
+                line_number_display = next;
             }
         }
         gutter
@@ -1572,7 +2087,21 @@ impl App {
     }
     fn editor_decoration_layers(&self) -> crate::render::DecorationLayers {
         let mut layers = crate::render::DecorationLayers::new();
-        let query_range = self.get_query_range(self.visible_start_byte());
+        let visible_start = self.visible_start_byte();
+        let visible_end =
+            self.active_viewport().buffer_start_index + self.active_viewport().window_text.len();
+        if !self.explorer.open {
+            let line_range = self.current_line_byte_range();
+            let start = max(line_range.start, visible_start);
+            let end = min(line_range.end, visible_end);
+            if start < end {
+                layers.push(vec![crate::text::TextStyleSpan::new(
+                    start..end,
+                    Style::default().bg(theme::BG_ACTIVE_LINE),
+                )]);
+            }
+        }
+        let query_range = self.get_query_range(visible_start);
         let highlights_available = self.active_file().highlights_query.is_some()
             && self.active_file().syntax_tree.is_some()
             && self.active_file().highlight_styles.is_some();
@@ -1596,9 +2125,6 @@ impl App {
                 crate::render::syntax_spans(&self.active_file().highlight_cache.borrow().ranges);
             layers.push(syntax);
         }
-        let visible_start = self.visible_start_byte();
-        let visible_end =
-            self.active_viewport().buffer_start_index + self.active_viewport().window_text.len();
         let diagnostics: Vec<(Color, Range<usize>)> = self
             .visible_diagnostic_ranges(visible_start, visible_end)
             .into_iter()
@@ -1613,6 +2139,21 @@ impl App {
 
     pub(super) fn get_display_content(&self) -> Vec<Line<'static>> {
         let layers = self.editor_decoration_layers();
-        crate::render::viewport_lines(self.active_viewport(), self.active_view(), &layers)
+        let mut lines =
+            crate::render::viewport_lines(self.active_viewport(), self.active_view(), &layers);
+        if !self.explorer.open {
+            let row = self.active_viewport().row_number;
+            if let Some(line) = lines.get_mut(row) {
+                let width = self.active_view().width;
+                let used = line.width();
+                if used < width {
+                    line.spans.push(Span::styled(
+                        " ".repeat(width - used),
+                        Style::default().bg(theme::BG_ACTIVE_LINE),
+                    ));
+                }
+            }
+        }
+        lines
     }
 }

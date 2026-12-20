@@ -6,4 +6,5 @@ pub mod render;
 pub mod rust_ide_features_setup;
 pub mod surface;
 pub mod text;
+pub mod theme;
 pub mod view;
