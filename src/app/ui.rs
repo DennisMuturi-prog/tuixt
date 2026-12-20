@@ -14,13 +14,13 @@ use unicode_width::UnicodeWidthStr;
 use super::*;
 
 impl App {
-    pub(super) fn draw_synchronized(&self, terminal: &mut DefaultTerminal) -> io::Result<()> {
+    pub(super) fn draw_synchronized(&mut self, terminal: &mut DefaultTerminal) -> io::Result<()> {
         execute!(terminal.backend_mut(), BeginSynchronizedUpdate)?;
         let res = terminal.draw(|frame| self.draw(frame)).map(|_| ());
         let _ = execute!(terminal.backend_mut(), EndSynchronizedUpdate);
         res
     }
-    pub(super) fn draw(&self, frame: &mut Frame) {
+    pub(super) fn draw(&mut self, frame: &mut Frame) {
         let area = frame.area();
         if area.width < 11 || area.height < 11 {
             let msg =
@@ -36,10 +36,7 @@ impl App {
                 if explorer_width >= 12 {
                     let split = Layout::default()
                         .direction(Direction::Horizontal)
-                        .constraints([
-                            Constraint::Length(explorer_width),
-                            Constraint::Min(1),
-                        ])
+                        .constraints([Constraint::Length(explorer_width), Constraint::Min(1)])
                         .split(area);
                     self.draw_file_explorer(frame, split[0]);
                     self.draw_init_screen(frame, split[1]);
@@ -75,10 +72,7 @@ impl App {
             if explorer_width >= 12 {
                 let split = Layout::default()
                     .direction(Direction::Horizontal)
-                    .constraints([
-                        Constraint::Length(explorer_width),
-                        Constraint::Min(1),
-                    ])
+                    .constraints([Constraint::Length(explorer_width), Constraint::Min(1)])
                     .split(chunks[1]);
                 Some((split[0], split[1]))
             } else {
@@ -99,24 +93,35 @@ impl App {
         let line_numbers = Paragraph::new(self.get_line_numbers_gutter())
             .block(line_numbers_block)
             .alignment(Alignment::Right);
-        let text_content = Paragraph::new(self.get_display_content());
-        frame.render_widget(text_content, text_section[1]);
+        let editor_lines = self.get_display_content();
+        let editor_options = crate::render::TextViewOptions {
+            title: None,
+            border: false,
+            background: None,
+            show_cursor: false,
+            clear: false,
+            line_numbers: false,
+            ..Default::default()
+        };
+        crate::render::draw_lines(frame, text_section[1], editor_lines, &editor_options);
         frame.render_widget(line_numbers, text_section[0]);
-        if matches!(self.mode, Mode::Insert | Mode::Normal | Mode::Visual)
-            && !self.explorer.open
+        if matches!(
+            self.active_document().mode,
+            Mode::Insert | Mode::Normal | Mode::Visual
+        ) && !self.explorer.open
             && !self.close_tab_confirm
-            && self.hover_popup.is_none()
+            && self.active_document().hover_popup.is_none()
             && !matches!(
-                self.code_actions,
+                self.active_file().code_actions,
                 CodeActionUiState::Open(_) | CodeActionUiState::Pending { .. }
             )
         {
             frame.set_cursor_position(Position::new(
                 // Draw the cursor at the current position in the input field.
                 // This position is can be controlled via the left and right arrow key
-                text_section[1].x + self.column_number as u16,
+                text_section[1].x + self.active_viewport().column_number as u16,
                 // Move one line down, from the border to the input line
-                text_section[1].y + self.row_number as u16,
+                text_section[1].y + self.active_viewport().row_number as u16,
             ))
         }
         let footer_chunks = Layout::default()
@@ -130,10 +135,15 @@ impl App {
 
         let mut no_of_hard_lines_passed = 0;
         for render_line in self
+            .active_viewport()
             .render_lines
             .iter()
-            .skip(self.top_visible_line.pos_into_render_lines)
-            .take(self.row_number)
+            .skip(
+                self.active_viewport()
+                    .top_visible_line
+                    .pos_into_render_lines,
+            )
+            .take(self.active_viewport().row_number)
         {
             match render_line.line_type {
                 LineType::Independent => {
@@ -151,7 +161,7 @@ impl App {
 
         let current_navigation_text = vec![
             // The first half of the text
-            match self.mode {
+            match self.active_document().mode {
                 Mode::Normal => Span::styled("Normal Mode", Style::default().fg(Color::Green)),
                 Mode::Insert => Span::styled("Insert Mode", Style::default().fg(Color::Yellow)),
                 Mode::Exiting => Span::styled("Exiting", Style::default().fg(Color::LightRed)),
@@ -164,9 +174,15 @@ impl App {
             Span::styled(
                 format!(
                     "column {} row {} index:{}",
-                    self.line_column + 1,
-                    no_of_hard_lines_passed + self.top_visible_line.hard_line_info.hard_line_no + 1,
-                    self.index
+                    self.active_viewport().line_column + 1,
+                    no_of_hard_lines_passed
+                        + self
+                            .active_viewport()
+                            .top_visible_line
+                            .hard_line_info
+                            .hard_line_no
+                        + 1,
+                    self.active_view().cursor.index
                 ),
                 Style::default().fg(Color::Green),
             ),
@@ -176,7 +192,12 @@ impl App {
         let mode_footer = Paragraph::new(Line::from(current_navigation_text))
             .block(Block::default().borders(Borders::ALL));
         let current_keys_hint = {
-            if self.explorer.open {
+            if let Some(input) = &self.active_document().search_input {
+                Span::styled(
+                    format!("{}{}", if input.forward { '/' } else { '?' }, input.query),
+                    Style::default().fg(Color::Yellow),
+                )
+            } else if self.explorer.open {
                 Span::styled(
                     "(j/k) move / (Enter) open / (h/l) collapse/expand / (Space e/Esc) close",
                     Style::default().fg(Color::Cyan),
@@ -186,25 +207,33 @@ impl App {
                     "(y) save & close / (n/q) discard / (Esc) cancel",
                     Style::default().fg(Color::LightRed),
                 )
-            } else if self.hover_popup.is_some() {
+            } else if self.active_document().help_popup.is_some() {
                 Span::styled(
-                    "(j/k/↑/↓) scroll / (PgUp/PgDn) page / (Esc/q) close",
+                    "(h/j/k/l/w/b) move / (gg/G) ends / (v/y) visual-yank / (/) search / (q/Esc/F1) close",
                     Style::default().fg(Color::Cyan),
                 )
-            } else if matches!(self.mode, Mode::Normal | Mode::Visual)
-                && matches!(self.code_actions, CodeActionUiState::Open(_))
+            } else if self.active_document().hover_popup.is_some() {
+                Span::styled(
+                    "(h/j/k/l/w/b) move / (gg/G) ends / (v/y) visual-yank / (/) search / (f/t/{/}) / (q/Esc) close",
+                    Style::default().fg(Color::Cyan),
+                )
+            } else if matches!(self.active_document().mode, Mode::Normal | Mode::Visual)
+                && matches!(self.active_file().code_actions, CodeActionUiState::Open(_))
             {
                 Span::styled(
                     "(j/k/↑/↓) select / (Enter) apply / (ESC) close",
                     Style::default().fg(Color::Red),
                 )
-            } else if matches!(self.mode, Mode::Normal | Mode::Visual)
-                && matches!(self.code_actions, CodeActionUiState::Pending { .. })
+            } else if matches!(self.active_document().mode, Mode::Normal | Mode::Visual)
+                && matches!(
+                    self.active_file().code_actions,
+                    CodeActionUiState::Pending { .. }
+                )
             {
                 Span::styled("(ESC) cancel", Style::default().fg(Color::Yellow))
             } else {
-                match self.mode {
-                    Mode::Normal => match self.pending_operator {
+                match self.active_document().mode {
+                    Mode::Normal => match self.active_document().pending_operator {
                         Some(PendingOperator::Leader) => Span::styled(
                             "<Space> ... (e) explorer / (l) lsp / (c) close tab",
                             Style::default().fg(Color::Yellow),
@@ -238,9 +267,9 @@ impl App {
                         ),
                     },
                     Mode::Insert => {
-                        if matches!(self.completion, CompletionUiState::Open(_)) {
+                        if matches!(self.active_file().completion, CompletionUiState::Open(_)) {
                             Span::styled(
-                                "(↑/↓) select / (PgUp/PgDn) docs / (Enter/Tab) accept / (ESC) close",
+                                "(↑/↓) select / (F2) focus docs / (PgUp/PgDn) docs / (Enter/Tab) accept / (ESC) close",
                                 Style::default().fg(Color::Cyan),
                             )
                         } else {
@@ -254,7 +283,7 @@ impl App {
                         "(y) save & quit / (n/q) quit",
                         Style::default().fg(Color::LightRed),
                     ),
-                    Mode::Visual => match self.pending_operator {
+                    Mode::Visual => match self.active_document().pending_operator {
                         Some(PendingOperator::Leader) => Span::styled(
                             "<Space> ... (e) explorer / (l) lsp / (c) close tab",
                             Style::default().fg(Color::Yellow),
@@ -298,7 +327,7 @@ impl App {
         frame.render_widget(logs_footer, footer_chunks[1]);
         frame.render_widget(key_notes_footer, footer_chunks[2]);
 
-        if let Mode::Exiting = self.mode {
+        if let Mode::Exiting = self.active_document().mode {
             let lines = vec![
                 Line::from(""),
                 Line::from(Span::styled(
@@ -411,15 +440,15 @@ impl App {
             frame.render_widget(paragraph, popup_area);
         }
 
-        if matches!(self.mode, Mode::Insert)
+        if matches!(self.active_document().mode, Mode::Insert)
             && !self.explorer.open
-            && let CompletionUiState::Open(ref completion) = self.completion
+            && matches!(self.active_file().completion, CompletionUiState::Open(_))
         {
-            self.draw_completion_popup(frame, area, text_section[1], completion);
+            self.draw_completion_popup(frame, area, text_section[1]);
         }
 
-        if matches!(self.mode, Mode::Normal | Mode::Visual) {
-            match self.code_actions {
+        if matches!(self.active_document().mode, Mode::Normal | Mode::Visual) {
+            match self.active_file().code_actions {
                 CodeActionUiState::Open(ref state) => {
                     self.draw_code_actions_popup(frame, area, state);
                 }
@@ -429,49 +458,76 @@ impl App {
                 _ => {}
             }
         }
-        if let Some(ref popup) = self.hover_popup {
-            self.draw_hover_popup(frame, area, popup);
+        if self.active_document().hover_popup.is_some() {
+            self.draw_hover_popup(frame, area);
+        }
+        if self.active_document().help_popup.is_some() {
+            self.draw_help_popup(frame, area);
         }
         if let Some(ref request) = self.show_message_request {
             self.draw_show_message_popup(frame, area, request);
         }
     }
-    pub(super) fn draw_hover_popup(
-        &self,
+    pub(super) fn draw_hover_popup(&mut self, frame: &mut Frame, area: Rect) {
+        if let Some(ref mut pane) = self.active_document_mut().hover_popup {
+            Self::draw_read_only_surface(frame, area, pane, "Documentation", 76, 14);
+        }
+    }
+    pub(super) fn draw_help_popup(&mut self, frame: &mut Frame, area: Rect) {
+        if let Some(ref mut pane) = self.active_document_mut().help_popup {
+            Self::draw_read_only_surface(frame, area, pane, "Help", 78, 30);
+        }
+    }
+    fn draw_read_only_surface(
         frame: &mut Frame,
         area: Rect,
-        popup: &HoverPopupState,
+        pane: &mut FloatingPane,
+        label: &str,
+        max_width: usize,
+        max_height: usize,
     ) {
-        let doc_lines = Self::format_doc_lines(&popup.documentation);
-        let max_content_w = doc_lines
-            .iter()
-            .map(|line| line.width())
-            .max()
-            .unwrap_or(28)
-            .clamp(28, 76) as u16;
+        let max_content_w =
+            crate::render::max_line_width(pane.buffer.text()).clamp(28, max_width) as u16;
+        let body_height =
+            crate::text::TextSource::line_count(pane.buffer.text()).clamp(1, max_height) as u16;
         let popup_width = (max_content_w + 4).min(area.width);
-        let body_height = (doc_lines.len() as u16).clamp(1, 14);
         let popup_height = (body_height + 2).min(area.height);
         let x = area.x + (area.width.saturating_sub(popup_width)) / 2;
         let y = area.y + (area.height.saturating_sub(popup_height)) / 2;
         let popup_rect = Rect::new(x, y, popup_width, popup_height);
-        let paragraph = Paragraph::new(doc_lines)
-            .wrap(Wrap { trim: false })
-            .scroll((popup.scroll, 0))
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .border_style(Style::default().fg(Color::Cyan))
-                    .title(Span::styled(
-                        " Documentation ",
-                        Style::default()
-                            .fg(Color::Cyan)
-                            .add_modifier(Modifier::BOLD),
-                    ))
-                    .style(Style::default().bg(Color::Rgb(24, 28, 36))),
-            );
-        frame.render_widget(Clear, popup_rect);
-        frame.render_widget(paragraph, popup_rect);
+        pane.resize(
+            popup_width.saturating_sub(2).max(1) as usize,
+            popup_height.saturating_sub(2).max(1) as usize,
+        );
+        let title = match pane.search_prompt() {
+            Some((query, forward)) => {
+                format!("{label} [RO] {}{}", if forward { '/' } else { '?' }, query)
+            }
+            None => format!("{label} [RO]"),
+        };
+        let options = crate::render::TextViewOptions {
+            title: Some(title),
+            border: true,
+            border_style: Style::default().fg(Color::Cyan),
+            title_style: Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+            background: Some(Color::Rgb(24, 28, 36)),
+            base_style: crate::render::decorations::doc_text_style(),
+            show_cursor: true,
+            clear: true,
+            line_numbers: false,
+        };
+        if let Some(position) = crate::render::draw_text_view(
+            frame,
+            popup_rect,
+            &pane.view,
+            pane.buffer.text(),
+            pane.buffer.styles(),
+            &options,
+        ) {
+            frame.set_cursor_position(position);
+        }
     }
     pub(super) fn tab_bar_spans(&self) -> Vec<Span<'static>> {
         let mut spans = Vec::new();
@@ -482,16 +538,24 @@ impl App {
                     Style::default().fg(Color::Rgb(70, 80, 100)),
                 ));
             }
-            let name = if doc.file_path.is_empty() {
+            let name = if doc.file.file_path.is_empty() {
                 "[No Name]".to_string()
             } else {
-                Path::new(&doc.file_path)
+                Path::new(&doc.file.file_path)
                     .file_name()
                     .and_then(|n| n.to_str())
                     .map(|s| s.to_string())
-                    .unwrap_or_else(|| doc.file_path.clone())
+                    .unwrap_or_else(|| doc.file.file_path.clone())
             };
-            let dirty_mark = if doc.dirty { " [+]" } else { "" };
+            let dirty_mark = if self
+                .buffers
+                .get(doc.buffer_id)
+                .is_some_and(|buffer| buffer.is_dirty())
+            {
+                " [+]"
+            } else {
+                ""
+            };
             let label = format!(" {name}{dirty_mark} ");
             let style = if idx == self.active_document {
                 Style::default()
@@ -547,36 +611,10 @@ impl App {
                 .and_then(|ld| ld.description.as_deref())
         })
     }
-    pub(super) fn format_inline_markdown_spans(
-        line: &str,
-        base_style: Style,
-    ) -> Vec<Span<'static>> {
-        let mut spans = Vec::new();
-        let mut rest = line;
-        let code_style = base_style
-            .fg(Color::Rgb(160, 210, 255))
-            .bg(Color::Rgb(34, 42, 56));
-        while let Some(start) = rest.find('`') {
-            if start > 0 {
-                spans.push(Span::styled(rest[..start].to_string(), base_style));
-            }
-            let after_start = &rest[start + 1..];
-            if let Some(end) = after_start.find('`') {
-                if end > 0 {
-                    spans.push(Span::styled(after_start[..end].to_string(), code_style));
-                }
-                rest = &after_start[end + 1..];
-            } else {
-                spans.push(Span::styled(rest[start..].to_string(), base_style));
-                return spans;
-            }
-        }
-        if !rest.is_empty() {
-            spans.push(Span::styled(rest.to_string(), base_style));
-        }
-        spans
-    }
-    pub(super) fn formatted_doc_lines_cached(&self, doc: &Documentation) -> Rc<Vec<Line<'static>>> {
+    pub(super) fn formatted_doc_text_cached(
+        &self,
+        doc: &Documentation,
+    ) -> Rc<crate::text::ReadOnlyText> {
         let (raw, is_markdown) = match doc {
             Documentation::String(s) => (s.as_str(), false),
             Documentation::MarkupContent(mc) => (
@@ -585,63 +623,21 @@ impl App {
             ),
         };
         {
-            let cache = self.doc_lines_cache.borrow();
+            let cache = self.active_file().doc_lines_cache.borrow();
             if let Some(cached) = cache.as_ref()
                 && cached.raw == raw
                 && cached.is_markdown == is_markdown
             {
-                return Rc::clone(&cached.lines);
+                return Rc::clone(&cached.text);
             }
         }
-        let lines = Rc::new(Self::format_doc_lines(doc));
-        *self.doc_lines_cache.borrow_mut() = Some(DocLinesCache {
+        let text = Rc::new(crate::render::decorations::documentation_to_read_only(doc));
+        *self.active_file().doc_lines_cache.borrow_mut() = Some(DocLinesCache {
             raw: raw.to_string(),
             is_markdown,
-            lines: Rc::clone(&lines),
+            text: Rc::clone(&text),
         });
-        lines
-    }
-    pub(super) fn format_doc_lines(doc: &Documentation) -> Vec<Line<'static>> {
-        let (raw, is_markdown) = match doc {
-            Documentation::String(s) => (s.as_str(), false),
-            Documentation::MarkupContent(mc) => (
-                mc.value.as_str(),
-                mc.kind == gen_lsp_types::MarkupKind::Markdown,
-            ),
-        };
-        let mut lines = Vec::new();
-        let mut in_code_block = false;
-        let text_style = Style::default().fg(Color::Rgb(218, 224, 235));
-        let code_line_style = Style::default().fg(Color::Rgb(155, 208, 255));
-        let heading_style = Style::default()
-            .fg(Color::Yellow)
-            .add_modifier(Modifier::BOLD);
-
-        for raw_line in raw.lines() {
-            if is_markdown && raw_line.trim_start().starts_with("```") {
-                in_code_block = !in_code_block;
-                continue;
-            }
-            if in_code_block {
-                lines.push(Line::from(Span::styled(
-                    raw_line.to_string(),
-                    code_line_style,
-                )));
-                continue;
-            }
-            if is_markdown && let Some(stripped) = raw_line.trim_start().strip_prefix('#') {
-                let heading = stripped.trim_start_matches('#').trim_start();
-                lines.push(Line::from(Span::styled(heading.to_string(), heading_style)));
-                continue;
-            }
-            if is_markdown {
-                let spans = Self::format_inline_markdown_spans(raw_line, text_style);
-                lines.push(Line::from(spans));
-            } else {
-                lines.push(Line::from(Span::styled(raw_line.to_string(), text_style)));
-            }
-        }
-        lines
+        text
     }
     pub(super) fn completion_item_inner_width(item: &CompletionItem) -> usize {
         let label_detail_w = item
@@ -668,13 +664,10 @@ impl App {
             .unwrap_or(18)
             .clamp(22, 62)
     }
-    pub(super) fn draw_completion_popup(
-        &self,
-        frame: &mut Frame,
-        area: Rect,
-        text_area: Rect,
-        completion: &CompletionState,
-    ) {
+    pub(super) fn draw_completion_popup(&mut self, frame: &mut Frame, area: Rect, text_area: Rect) {
+        let CompletionUiState::Open(ref completion) = self.active_file().completion else {
+            return;
+        };
         if completion.filtered_indices.is_empty() {
             return;
         }
@@ -688,23 +681,26 @@ impl App {
         let visible_count = completion.filtered_indices.len().min(MAX_VISIBLE);
         let popup_height = (visible_count as u16 + 2).min(area.height);
 
-        let max_inner_width = self.completion_popup_inner_width.unwrap_or_else(|| {
-            completion
-                .filtered_indices
-                .iter()
-                .skip(completion.scroll_offset)
-                .take(visible_count)
-                .filter_map(|&idx| completion.all_items.get(idx))
-                .map(Self::completion_item_inner_width)
-                .max()
-                .unwrap_or(18)
-                .clamp(22, 62)
-        }) as u16;
+        let max_inner_width = self
+            .active_file()
+            .completion_popup_inner_width
+            .unwrap_or_else(|| {
+                completion
+                    .filtered_indices
+                    .iter()
+                    .skip(completion.scroll_offset)
+                    .take(visible_count)
+                    .filter_map(|&idx| completion.all_items.get(idx))
+                    .map(Self::completion_item_inner_width)
+                    .max()
+                    .unwrap_or(18)
+                    .clamp(22, 62)
+            }) as u16;
         let popup_width = (max_inner_width + 2).min(area.width);
         let inner_width = popup_width.saturating_sub(2) as usize;
 
-        let cursor_x = text_area.x + self.column_number as u16;
-        let cursor_y = text_area.y + self.row_number as u16;
+        let cursor_x = text_area.x + self.active_viewport().column_number as u16;
+        let cursor_y = text_area.y + self.active_viewport().row_number as u16;
 
         let x = cursor_x.min(area.x + area.width.saturating_sub(popup_width));
         let y = if cursor_y + 1 + popup_height <= area.y + area.height {
@@ -841,30 +837,58 @@ impl App {
         frame.render_widget(Clear, popup_rect);
         frame.render_widget(list, popup_rect);
 
-        self.draw_completion_doc_pane(frame, area, popup_rect, completion);
+        self.draw_completion_doc_pane(frame, area, popup_rect);
+    }
+    pub(super) fn build_completion_doc_buffer(
+        item: &CompletionItem,
+        show_loading: bool,
+        inner_width: usize,
+    ) -> crate::text::ReadOnlyText {
+        use crate::render::decorations::{StyledTextBuilder, documentation_to_read_only};
+        let mut builder = StyledTextBuilder::new();
+        let (badge, badge_color) = Self::completion_kind_badge(item.kind);
+        let badge_style = Style::default()
+            .fg(badge_color)
+            .add_modifier(Modifier::BOLD);
+        let label_style = Style::default()
+            .fg(Color::White)
+            .add_modifier(Modifier::BOLD);
+        builder.push_line_segments(&[
+            (badge, badge_style),
+            (" ", Style::default()),
+            (item.label.as_str(), label_style),
+        ]);
+        if let Some(ref detail) = item.detail
+            && !detail.is_empty()
+        {
+            builder.push_styled_line(detail, Style::default().fg(Color::Rgb(155, 208, 255)));
+        }
+        let divider_style = Style::default().fg(Color::Rgb(60, 72, 92));
+        if let Some(ref doc) = item.documentation {
+            if inner_width > 0 {
+                builder.push_styled_line(&"─".repeat(inner_width), divider_style);
+            }
+            let formatted = documentation_to_read_only(doc);
+            builder.push_styled_text(&formatted);
+        } else if show_loading {
+            if inner_width > 0 {
+                builder.push_styled_line(&"─".repeat(inner_width), divider_style);
+            }
+            builder.push_styled_line(
+                "Loading documentation...",
+                Style::default()
+                    .fg(Color::DarkGray)
+                    .add_modifier(Modifier::ITALIC),
+            );
+        }
+        builder.finish()
     }
     pub(super) fn draw_completion_doc_pane(
-        &self,
+        &mut self,
         frame: &mut Frame,
         area: Rect,
         popup_rect: Rect,
-        completion: &CompletionState,
     ) {
-        let Some(&item_idx) = completion.filtered_indices.get(completion.selected) else {
-            return;
-        };
-        let Some(item) = completion.all_items.get(item_idx) else {
-            return;
-        };
-        let is_resolving = completion.pending_resolve_idx == Some(item_idx);
-        let show_loading = is_resolving
-            && self
-                .completion_resolve_started_at
-                .is_some_and(|started| started.elapsed() >= DOC_LOADING_DELAY);
-        if item.documentation.is_none() && item.detail.is_none() && !show_loading {
-            return;
-        }
-
         let surface_bg = Color::Rgb(24, 28, 36);
         let border_color = Color::Rgb(86, 126, 184);
 
@@ -922,79 +946,67 @@ impl App {
             return;
         };
 
-        let inner_width = doc_rect.width.saturating_sub(2) as usize;
-        let (badge, badge_color) = Self::completion_kind_badge(item.kind);
-        let mut lines: Vec<Line<'static>> = Vec::new();
-
-        // Header line with badge + label
-        lines.push(Line::from(vec![
-            Span::styled(
-                badge,
-                Style::default()
-                    .fg(badge_color)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw(" "),
-            Span::styled(
-                item.label.clone(),
-                Style::default()
-                    .fg(Color::White)
-                    .add_modifier(Modifier::BOLD),
-            ),
-        ]));
-
-        // Signature / detail line
-        if let Some(ref detail) = item.detail
-            && !detail.is_empty()
-        {
-            lines.push(Line::from(Span::styled(
-                detail.clone(),
-                Style::default().fg(Color::Rgb(155, 208, 255)),
-            )));
-        }
-
-        // Divider + body
-        if let Some(ref doc) = item.documentation {
-            if inner_width > 0 {
-                lines.push(Line::from(Span::styled(
-                    "─".repeat(inner_width),
-                    Style::default().fg(Color::Rgb(60, 72, 92)),
-                )));
+        let (item, show_loading) = {
+            let CompletionUiState::Open(ref completion) = self.active_file().completion else {
+                return;
+            };
+            let Some(&item_idx) = completion.filtered_indices.get(completion.selected) else {
+                return;
+            };
+            let Some(item) = completion.all_items.get(item_idx) else {
+                return;
+            };
+            let is_resolving = completion.pending_resolve_idx == Some(item_idx);
+            let show_loading = is_resolving
+                && self
+                    .active_file()
+                    .completion_resolve_started_at
+                    .is_some_and(|started| started.elapsed() >= DOC_LOADING_DELAY);
+            if item.documentation.is_none() && item.detail.is_none() && !show_loading {
+                return;
             }
-            let doc_lines = self.formatted_doc_lines_cached(doc);
-            lines.extend(doc_lines.iter().cloned());
-        } else if show_loading {
-            if inner_width > 0 {
-                lines.push(Line::from(Span::styled(
-                    "─".repeat(inner_width),
-                    Style::default().fg(Color::Rgb(60, 72, 92)),
-                )));
-            }
-            lines.push(Line::from(Span::styled(
-                "Loading documentation...",
-                Style::default()
-                    .fg(Color::DarkGray)
-                    .add_modifier(Modifier::ITALIC),
-            )));
-        }
+            (item.clone(), show_loading)
+        };
 
-        let paragraph = Paragraph::new(lines)
-            .wrap(Wrap { trim: false })
-            .scroll((completion.doc_scroll, 0))
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .border_style(Style::default().fg(border_color))
-                    .title(Span::styled(
-                        " Docs ",
-                        Style::default()
-                            .fg(Color::Cyan)
-                            .add_modifier(Modifier::BOLD),
-                    ))
-                    .style(Style::default().bg(surface_bg)),
-            );
-        frame.render_widget(Clear, doc_rect);
-        frame.render_widget(paragraph, doc_rect);
+        let inner_width = doc_rect.width.saturating_sub(2).max(1) as usize;
+        let inner_height = doc_rect.height.saturating_sub(2).max(1) as usize;
+        let doc_text = Self::build_completion_doc_buffer(&item, show_loading, inner_width);
+
+        let CompletionUiState::Open(ref mut completion) = self.active_file_mut().completion else {
+            return;
+        };
+        let doc_focused = completion.doc_focused;
+        completion.doc_view.resize(inner_width, inner_height);
+        completion.doc_view.ensure_visible(&doc_text);
+        let options = crate::render::TextViewOptions {
+            title: Some(if doc_focused {
+                "Docs [RO] (focused)".to_string()
+            } else {
+                "Docs [RO]".to_string()
+            }),
+            border: true,
+            border_style: Style::default().fg(if doc_focused {
+                Color::Yellow
+            } else {
+                border_color
+            }),
+            title_style: Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+            background: Some(surface_bg),
+            base_style: crate::render::decorations::doc_text_style(),
+            show_cursor: false,
+            clear: true,
+            line_numbers: false,
+        };
+        crate::render::draw_text_view(
+            frame,
+            doc_rect,
+            &completion.doc_view,
+            &doc_text,
+            doc_text.styles(),
+            &options,
+        );
     }
     pub(super) fn draw_show_message_popup(
         &self,
@@ -1247,7 +1259,7 @@ impl App {
     pub(super) fn line_diagnostic_severity(&self, line_no: usize) -> Option<DiagnosticSeverity> {
         let line_u32 = line_no as u32;
         let first_candidate = self.first_diagnostic_candidate(line_u32);
-        self.diagnostics[first_candidate..]
+        self.active_file().diagnostics[first_candidate..]
             .iter()
             .take_while(|d| d.range.start.line <= line_u32)
             .filter(|d| d.range.end.line >= line_u32)
@@ -1255,9 +1267,9 @@ impl App {
             .min_by_key(|sev| Self::diagnostic_severity_rank(Some(*sev)))
     }
     pub(super) fn diagnostic_at_cursor_or_line(&self) -> Option<&Diagnostic> {
-        let cursor_pos = self.byte_offset_to_lsp_position(self.index);
+        let cursor_pos = self.byte_offset_to_lsp_position(self.active_view().cursor.index);
         let first_candidate = self.first_diagnostic_candidate(cursor_pos.line);
-        self.diagnostics[first_candidate..]
+        self.active_file().diagnostics[first_candidate..]
             .iter()
             .take_while(|d| d.range.start.line <= cursor_pos.line)
             .filter(|d| {
@@ -1277,7 +1289,7 @@ impl App {
     pub(super) fn diagnostic_counts(&self) -> (usize, usize) {
         let mut errors = 0;
         let mut warnings = 0;
-        for d in &self.diagnostics {
+        for d in &self.active_file().diagnostics {
             match d.severity {
                 Some(DiagnosticSeverity::Error) | None => errors += 1,
                 Some(DiagnosticSeverity::Warning) => warnings += 1,
@@ -1291,14 +1303,14 @@ impl App {
         visible_start: usize,
         visible_end: usize,
     ) -> Vec<(DiagnosticSeverity, Range<usize>)> {
-        let tree_len = self.piece_tree.get_tree_len();
+        let tree_len = self.active_buffer().tree().get_tree_len();
         let start_line = self.byte_offset_to_lsp_position(visible_start).line;
         let end_line = self
             .byte_offset_to_lsp_position(visible_end.min(tree_len))
             .line;
         let first_candidate = self.first_diagnostic_candidate(start_line);
         let mut ranges = Vec::new();
-        for d in self.diagnostics[first_candidate..]
+        for d in self.active_file().diagnostics[first_candidate..]
             .iter()
             .take_while(|d| d.range.start.line <= end_line)
             .filter(|d| d.range.end.line >= start_line)
@@ -1306,7 +1318,7 @@ impl App {
             let start = self.lsp_position_to_byte_offset(d.range.start);
             let mut end = self.lsp_position_to_byte_offset(d.range.end);
             if end <= start {
-                let rest = self.piece_tree.get_bytes_starting_at(start);
+                let rest = self.active_buffer().tree().get_bytes_starting_at(start);
                 let step = std::str::from_utf8(rest)
                     .ok()
                     .and_then(|s| s.chars().next().map(char::len_utf8))
@@ -1346,7 +1358,7 @@ impl App {
         if self.documents.is_empty() {
             return false;
         }
-        self.lsp_status_message.is_none()
+        self.active_file().lsp_status_message.is_none()
             && self.lsp_progress.is_empty()
             && self.diagnostic_at_cursor_or_line().is_none()
     }
@@ -1387,7 +1399,7 @@ impl App {
             }
         }
 
-        if let Some((ref msg, severity)) = self.lsp_status_message {
+        if let Some((ref msg, severity)) = self.active_file().lsp_status_message {
             if !spans.is_empty() {
                 spans.push(Span::raw(" | "));
             }
@@ -1442,7 +1454,7 @@ impl App {
             ));
         }
 
-        if let Some(log) = self.server_logs.back() {
+        if let Some(log) = self.latest_visible_server_log() {
             if !spans.is_empty() {
                 spans.push(Span::raw(" | "));
             }
@@ -1454,7 +1466,8 @@ impl App {
             };
             let single_line_log = Self::sanitize_single_line(&log.message);
             spans.push(Span::styled(single_line_log, Style::default().fg(color)));
-        } else if spans.is_empty() && language_id_for_path(&self.file_path).is_some() {
+        } else if spans.is_empty() && language_id_for_path(&self.active_file().file_path).is_some()
+        {
             spans.push(Span::styled(
                 "LSP starting...",
                 Style::default().fg(Color::Yellow),
@@ -1464,14 +1477,24 @@ impl App {
         Line::from(spans)
     }
     pub(super) fn get_line_numbers_gutter(&self) -> Vec<Line<'_>> {
-        let mut line_number_display = self.top_visible_line.hard_line_info.hard_line_no + 1;
-        let mut gutter = Vec::with_capacity(self.window_height);
+        let mut line_number_display = self
+            .active_viewport()
+            .top_visible_line
+            .hard_line_info
+            .hard_line_no
+            + 1;
+        let mut gutter = Vec::with_capacity(self.active_view().height);
 
         for line in self
+            .active_viewport()
             .render_lines
             .iter()
-            .skip(self.top_visible_line.pos_into_render_lines)
-            .take(self.window_height)
+            .skip(
+                self.active_viewport()
+                    .top_visible_line
+                    .pos_into_render_lines,
+            )
+            .take(self.active_view().height)
         {
             let line_style = self
                 .line_diagnostic_severity(line_number_display - 1)
@@ -1510,9 +1533,9 @@ impl App {
     }
     fn compute_highlight_ranges(&self, query_range: Range<usize>) -> Vec<(Style, Range<usize>)> {
         let (Some(highlights_query), Some(syntax_tree), Some(highlight_styles)) = (
-            self.highlights_query.as_ref(),
-            self.syntax_tree.as_ref(),
-            self.highlight_styles.as_ref(),
+            self.active_file().highlights_query.as_ref(),
+            self.active_file().syntax_tree.as_ref(),
+            self.active_file().highlight_styles.as_ref(),
         ) else {
             return Vec::new();
         };
@@ -1521,7 +1544,7 @@ impl App {
         let mut binding = |node: TSNode<'_>| -> CursorTextIter {
             let range_of_node = node.byte_range();
             CursorTextIter {
-                piece_tree: &self.piece_tree,
+                piece_tree: self.active_buffer().tree(),
                 current_pos: range_of_node.start,
                 end: range_of_node.end,
             }
@@ -1529,7 +1552,7 @@ impl App {
         let mut captures =
             query_cursor.captures(highlights_query, syntax_tree.root_node(), &mut binding);
         let mut styles_and_ranges =
-            Vec::with_capacity((self.window_height * self.window_width) / 5);
+            Vec::with_capacity((self.active_view().height * self.active_view().width) / 5);
 
         while let Some((mat, capture_index)) = captures.next() {
             let capture = mat.captures()[*capture_index];
@@ -1547,221 +1570,49 @@ impl App {
         });
         styles_and_ranges
     }
-    pub(super) fn get_display_content(&self) -> Vec<Line<'_>> {
-        let mut curr_idx = self.visible_start_byte();
-        let highlights_available = self.highlights_query.is_some()
-            && self.syntax_tree.is_some()
-            && self.highlight_styles.is_some();
+    fn editor_decoration_layers(&self) -> crate::render::DecorationLayers {
+        let mut layers = crate::render::DecorationLayers::new();
+        let query_range = self.get_query_range(self.visible_start_byte());
+        let highlights_available = self.active_file().highlights_query.is_some()
+            && self.active_file().syntax_tree.is_some()
+            && self.active_file().highlight_styles.is_some();
         if highlights_available {
-            let query_range = self.get_query_range(curr_idx);
             let cache_matches = {
-                let cache = self.highlight_cache.borrow();
-                cache.generation == self.highlight_generation
+                let cache = self.active_file().highlight_cache.borrow();
+                cache.generation == self.active_file().highlight_generation
                     && cache.start == query_range.start
                     && cache.end == query_range.end
             };
             if !cache_matches {
                 let ranges = self.compute_highlight_ranges(query_range.clone());
-                *self.highlight_cache.borrow_mut() = HighlightCache {
-                    generation: self.highlight_generation,
+                *self.active_file().highlight_cache.borrow_mut() = HighlightCache {
+                    generation: self.active_file().highlight_generation,
                     start: query_range.start,
                     end: query_range.end,
                     ranges,
                 };
             }
+            let syntax =
+                crate::render::syntax_spans(&self.active_file().highlight_cache.borrow().ranges);
+            layers.push(syntax);
         }
-        let highlight_cache = self.highlight_cache.borrow();
-        let styles_and_ranges: &[(Style, Range<usize>)] = if highlights_available {
-            &highlight_cache.ranges
-        } else {
-            &[]
-        };
-        let visible_end = self.buffer_start_index + self.buffer.len();
-        let diag_ranges = self.visible_diagnostic_ranges(curr_idx, visible_end);
-        let mut visible_lines = Vec::with_capacity(self.render_lines.len());
-        let mut i = 0;
-        let mut active_styles: Vec<(Style, usize)> = Vec::new();
-        for line in self
-            .render_lines
-            .iter()
-            .skip(self.top_visible_line.pos_into_render_lines)
-            .take(self.window_height)
-        {
-            match line.line_type {
-                LineType::Empty => {
-                    visible_lines.push(Line::from(""));
-                }
-                _ => {
-                    let line_end = line.start_in_buffer + line.length;
-                    let display_len =
-                        if matches!(line.line_type, LineType::Independent | LineType::End) {
-                            let raw = &self.buffer[line.start_in_buffer..line_end];
-                            let ending_len = if raw.ends_with("\r\n") {
-                                2
-                            } else if raw.ends_with('\n') {
-                                1
-                            } else {
-                                0
-                            };
-                            line.length - ending_len
-                        } else {
-                            line.length
-                        };
-                    if self.wrap {
-                        let highlighted_line = self.get_syntax_highlighted_render_line(
-                            &mut i,
-                            &mut active_styles,
-                            styles_and_ranges,
-                            &diag_ranges,
-                            curr_idx,
-                            curr_idx + display_len,
-                        );
-                        visible_lines.push(highlighted_line);
-                        curr_idx += line.length;
-                        continue;
-                    }
-                    let display_end = line.start_in_buffer + display_len;
-                    if line.width <= self.start_of_line {
-                        visible_lines.push(Line::from(""));
-                        curr_idx += line.length;
-                        continue;
-                    }
-                    let suffix_width = line.width - self.start_of_line;
-                    let (suffix, _) = self.buffer[line.start_in_buffer..display_end]
-                        .unicode_truncate_start(suffix_width);
-                    let prefix_difference = display_len - suffix.len();
-
-                    let (final_trim, _) = suffix.unicode_truncate(self.window_width);
-                    let highlighted_line = self.get_syntax_highlighted_render_line(
-                        &mut i,
-                        &mut active_styles,
-                        styles_and_ranges,
-                        &diag_ranges,
-                        curr_idx + prefix_difference,
-                        curr_idx + prefix_difference + final_trim.len(),
-                    );
-                    visible_lines.push(highlighted_line);
-                    curr_idx += line.length;
-                }
-            }
+        let visible_start = self.visible_start_byte();
+        let visible_end =
+            self.active_viewport().buffer_start_index + self.active_viewport().window_text.len();
+        let diagnostics: Vec<(Color, Range<usize>)> = self
+            .visible_diagnostic_ranges(visible_start, visible_end)
+            .into_iter()
+            .map(|(severity, range)| (Self::diagnostic_color(severity), range))
+            .collect();
+        layers.push(crate::render::diagnostic_spans(&diagnostics));
+        if let Some(range) = self.visual_selection_range() {
+            layers.push(crate::render::visual_selection_spans(range));
         }
-        visible_lines
+        layers
     }
-    pub(super) fn get_visual_highlighted_spans(
-        &self,
-        style: Option<&Style>,
-        diag_color: Option<Color>,
-        text_range: Range<usize>,
-    ) -> Vec<Span<'_>> {
-        fn make_span<'a>(
-            slice: &'a str,
-            style: Option<&Style>,
-            bg: Option<Color>,
-            diag_color: Option<Color>,
-        ) -> Span<'a> {
-            let mut s = style.copied().unwrap_or_default();
-            if let Some(c) = bg {
-                s = s.bg(c);
-            }
-            if let Some(dc) = diag_color {
-                s = s.add_modifier(Modifier::UNDERLINED).underline_color(dc);
-            }
-            if style.is_none() && bg.is_none() && diag_color.is_none() {
-                Span::from(slice)
-            } else {
-                Span::styled(slice, s)
-            }
-        }
 
-        if let Some(visual_range) = self.local_visual_range()
-            && let Some(overlap) = get_overlap(&text_range, &visual_range)
-        {
-            let highlight_color = Color::Rgb(38, 79, 120);
-            let mut spans = Vec::with_capacity(3);
-            if text_range.start < overlap.start {
-                spans.push(make_span(
-                    &self.buffer[text_range.start..overlap.start],
-                    style,
-                    None,
-                    diag_color,
-                ));
-            }
-            spans.push(make_span(
-                &self.buffer[overlap.clone()],
-                style,
-                Some(highlight_color),
-                diag_color,
-            ));
-            if overlap.end < text_range.end {
-                spans.push(make_span(
-                    &self.buffer[overlap.end..text_range.end],
-                    style,
-                    None,
-                    diag_color,
-                ));
-            }
-            spans
-        } else {
-            vec![make_span(&self.buffer[text_range], style, None, diag_color)]
-        }
-    }
-    pub(super) fn get_syntax_highlighted_render_line<'a>(
-        &'a self,
-        i: &mut usize,
-        active_styles: &mut Vec<(Style, usize)>,
-        styles_and_ranges: &[(Style, Range<usize>)],
-        diag_ranges: &[(DiagnosticSeverity, Range<usize>)],
-        start_curr_idx: usize,
-        end_idx: usize,
-    ) -> Line<'a> {
-        let mut curr_idx = start_curr_idx;
-        let mut spans: Vec<Span<'_>> = Vec::with_capacity(10);
-
-        while curr_idx < end_idx {
-            active_styles.retain(|&(_, end)| end > curr_idx);
-
-            while *i < styles_and_ranges.len() && styles_and_ranges[*i].1.start <= curr_idx {
-                let (style, ref range) = styles_and_ranges[*i];
-                if range.end > curr_idx {
-                    active_styles.push((style, range.end));
-                }
-                *i += 1;
-            }
-
-            let mut next_stop = end_idx;
-            if let Some(&(_, min_end)) = active_styles.iter().min_by_key(|&&(_, end)| end) {
-                next_stop = min(next_stop, min_end);
-            }
-            if *i < styles_and_ranges.len() {
-                next_stop = min(next_stop, styles_and_ranges[*i].1.start);
-            }
-            for (_, dr) in diag_ranges {
-                if dr.start > curr_idx && dr.start < next_stop {
-                    next_stop = dr.start;
-                }
-                if dr.end > curr_idx && dr.end < next_stop {
-                    next_stop = dr.end;
-                }
-            }
-
-            let diag_color = diag_ranges
-                .iter()
-                .filter(|(_, dr)| dr.start <= curr_idx && dr.end > curr_idx)
-                .map(|(sev, _)| *sev)
-                .min_by_key(|sev| Self::diagnostic_severity_rank(Some(*sev)))
-                .map(Self::diagnostic_color);
-
-            let local_start = curr_idx - self.buffer_start_index;
-            let local_end = next_stop - self.buffer_start_index;
-            let visual_highlighted_spans = self.get_visual_highlighted_spans(
-                active_styles.last().map(|a| &a.0),
-                diag_color,
-                local_start..local_end,
-            );
-            spans.extend(visual_highlighted_spans);
-            curr_idx = next_stop;
-        }
-
-        Line::from(spans)
+    pub(super) fn get_display_content(&self) -> Vec<Line<'static>> {
+        let layers = self.editor_decoration_layers();
+        crate::render::viewport_lines(self.active_viewport(), self.active_view(), &layers)
     }
 }

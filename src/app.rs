@@ -19,13 +19,12 @@ use crossterm::{
 use gen_lsp_types::{
     CodeAction, CodeActionContext, CodeActionKind, CodeActionParams, CodeActionResponse,
     CodeActionTriggerKind, Command, CompletionItem, CompletionItemKind, CompletionItemTag,
-    CompletionItemTextEdit, CompletionTriggerKind, Contents, DefinitionParams,
-    DefinitionProvider, Diagnostic, DiagnosticSeverity,
-    DidChangeTextDocumentParams, DidCloseTextDocumentParams, DidOpenTextDocumentParams,
-    DidSaveTextDocumentParams, DocumentChange, DocumentFormattingParams, Documentation, Edit,
-    ExecuteCommandParams, Hover, HoverParams, HoverProvider, Location, MarkupContent, MarkupKind,
-    MessageActionItem, MessageType, PartialResultParams, Position as LspPosition,
-    ProgressToken, Range as LspRange, ServerCapabilities, ServerInfo,
+    CompletionItemTextEdit, CompletionTriggerKind, Contents, DefinitionParams, DefinitionProvider,
+    Diagnostic, DiagnosticSeverity, DidChangeTextDocumentParams, DidCloseTextDocumentParams,
+    DidOpenTextDocumentParams, DidSaveTextDocumentParams, DocumentChange, DocumentFormattingParams,
+    Documentation, Edit, ExecuteCommandParams, Hover, HoverParams, HoverProvider, Location,
+    MarkupContent, MarkupKind, MessageActionItem, MessageType, PartialResultParams,
+    Position as LspPosition, ProgressToken, Range as LspRange, ServerCapabilities, ServerInfo,
     TextDocumentContentChangeEvent, TextDocumentContentChangePartial,
     TextDocumentContentChangeWholeDocument, TextDocumentIdentifier, TextDocumentItem,
     TextDocumentPositionParams, TextDocumentSync, TextDocumentSyncKind, TextEdit, Uri,
@@ -42,58 +41,35 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_truncate::UnicodeTruncateStr;
 use url::Url;
 
+use file_state::FileState;
+
 use crate::{
+    buffer::{BufferId, BufferStore},
     lsp_feat::{LspRequestKind, ToLspMessage},
     piece_tree::PieceTree,
     rust_ide_features_setup::path_to_uri,
+    surface::{FloatingPane, PaneKeyOutcome},
+    view::{
+        BufferView, HardLineInfo, LineType, Motion, NormalAction, NormalKeyParser, SearchInput,
+        SearchInputOutcome, TopVisibleLine, Viewport,
+    },
 };
 
 pub struct Document {
     mode: Mode,
-    column_number: usize,
-    row_number: usize,
-    index: usize,
-    buffer_start_index: usize,
-    buffer: String,
-    piece_tree: PieceTree,
-    render_lines: Vec<TextEditorLine>,
-    no_of_hard_lines_queried: usize,
-    wrap: bool,
-    window_height: usize,
-    window_width: usize,
-    line_column: usize,
-    col_hint: usize,
-    start_of_line: usize,
-    undo_states: VecDeque<UndoRedoState>,
-    redo_states: VecDeque<UndoRedoState>,
-    top_visible_line: TopVisibleLine,
-    parser: Option<Parser>,
-    syntax_tree: Option<Tree>,
-    highlights_query: Option<Query>,
-    highlight_generation: u64,
-    highlight_cache: RefCell<HighlightCache>,
-    doc_lines_cache: RefCell<Option<DocLinesCache>>,
-    file_path: String,
-    highlight_styles: Option<Vec<Style>>,
-    start_of_visual_highlight: usize,
+    view: BufferView,
+    viewport: Viewport,
+    buffer_id: BufferId,
+    file: FileState,
     yank_buffer: String,
     yank_is_linewise: bool,
     pending_operator: Option<PendingOperator>,
-    document_uri: Option<Uri>,
-    document_version: i32,
-    document_opened: bool,
-    completion: CompletionUiState,
-    code_actions: CodeActionUiState,
-    formatting_pending_version: Option<i32>,
-    lsp_status_message: Option<(String, MessageType)>,
-    diagnostics: Vec<Diagnostic>,
-    diagnostic_prefix_max_end: Vec<u32>,
-    completion_resolve_started_at: Option<Instant>,
-    completion_popup_inner_width: Option<usize>,
-    dirty: bool,
-    wrap_next_offset: usize,
-    wrap_pending_line: Option<WrapPendingLine>,
-    hover_popup: Option<HoverPopupState>,
+    hover_popup: Option<FloatingPane>,
+    help_popup: Option<FloatingPane>,
+    keymap: NormalKeyParser,
+    search_query: Option<String>,
+    search_direction_forward: bool,
+    search_input: Option<SearchInput>,
 }
 
 pub struct App {
@@ -103,6 +79,7 @@ pub struct App {
     screen: Screen,
     documents: Vec<Document>,
     active_document: usize,
+    buffers: BufferStore,
     ui_event_rx: Receiver<UIEvent>,
     to_lsp_tx: Option<Sender<ToLspMessage>>,
     server_capabilities: Option<ServerCapabilities>,
@@ -119,17 +96,47 @@ pub struct App {
     close_tab_confirm: bool,
 }
 
-impl std::ops::Deref for App {
-    type Target = Document;
-
-    fn deref(&self) -> &Self::Target {
+impl App {
+    pub(super) fn active_document(&self) -> &Document {
         &self.documents[self.active_document]
     }
-}
 
-impl std::ops::DerefMut for App {
-    fn deref_mut(&mut self) -> &mut Self::Target {
+    pub(super) fn active_document_mut(&mut self) -> &mut Document {
         &mut self.documents[self.active_document]
+    }
+
+    pub(super) fn active_buffer(&self) -> &crate::buffer::Buffer {
+        let id = self.active_document().buffer_id;
+        self.buffers.get(id).expect("active tab has a buffer")
+    }
+
+    pub(super) fn active_buffer_mut(&mut self) -> &mut crate::buffer::Buffer {
+        let id = self.active_document().buffer_id;
+        self.buffers.get_mut(id).expect("active tab has a buffer")
+    }
+
+    pub(super) fn active_view(&self) -> &BufferView {
+        &self.active_document().view
+    }
+
+    pub(super) fn active_view_mut(&mut self) -> &mut BufferView {
+        &mut self.active_document_mut().view
+    }
+
+    pub(super) fn active_viewport(&self) -> &Viewport {
+        &self.active_document().viewport
+    }
+
+    pub(super) fn active_viewport_mut(&mut self) -> &mut Viewport {
+        &mut self.active_document_mut().viewport
+    }
+
+    pub(in crate::app) fn active_file(&self) -> &FileState {
+        &self.active_document().file
+    }
+
+    pub(in crate::app) fn active_file_mut(&mut self) -> &mut FileState {
+        &mut self.active_document_mut().file
     }
 }
 
@@ -199,6 +206,7 @@ impl Default for FileExplorer {
 
 const LOG_REDRAW_INTERVAL: Duration = Duration::from_millis(50);
 const DOC_LOADING_DELAY: Duration = Duration::from_millis(120);
+const SERVER_LOG_TTL: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum EventRedrawKind {
@@ -227,10 +235,6 @@ struct CodeActionState {
     scroll_offset: usize,
     version: i32,
 }
-struct HoverPopupState {
-    documentation: Documentation,
-    scroll: u16,
-}
 struct ShowMessageRequestState {
     id: RequestId,
     message: String,
@@ -240,6 +244,19 @@ struct ShowMessageRequestState {
 struct ServerLog {
     message: String,
     severity: MessageType,
+    received_at: Instant,
+    document_id: Option<BufferId>,
+}
+
+impl ServerLog {
+    fn new(message: impl Into<String>, severity: MessageType) -> Self {
+        Self {
+            message: message.into(),
+            severity,
+            received_at: Instant::now(),
+            document_id: None,
+        }
+    }
 }
 struct LspProgressItem {
     token: ProgressToken,
@@ -260,7 +277,9 @@ struct CompletionState {
     selected: usize,
     scroll_offset: usize,
     triggered_by_char: bool,
-    doc_scroll: u16,
+    doc_view: BufferView,
+    doc_focused: bool,
+    doc_keymap: NormalKeyParser,
     pending_resolve_idx: Option<usize>,
     resolved_indices: HashSet<usize>,
 }
@@ -284,94 +303,50 @@ struct HighlightCache {
 struct DocLinesCache {
     raw: String,
     is_markdown: bool,
-    lines: Rc<Vec<ratatui::text::Line<'static>>>,
-}
-
-#[derive(Clone, Copy)]
-struct WrapPendingLine {
-    content_end: usize,
-    ending_len: usize,
-}
-
-#[derive(Default, Clone, Copy, PartialEq)]
-struct TopVisibleLine {
-    pos_into_render_lines: usize,
-    hard_line_info: HardLineInfo,
-}
-
-#[derive(Default, Clone, Copy, PartialEq)]
-struct HardLineInfo {
-    start_idx_in_global_buf: usize,
-    hard_line_no: usize,
-    pos_into_render_lines: usize,
+    text: Rc<crate::text::ReadOnlyText>,
 }
 
 impl Document {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
+        buffer_id: BufferId,
+        text: &dyn crate::text::TextSource,
         initial_content: &str,
         window_width: usize,
         window_height: usize,
         wrap: bool,
-        mut parser: Option<Parser>,
+        parser: Option<Parser>,
         file_path: String,
         highlights_query: Option<Query>,
         highlight_styles: Option<Vec<Style>>,
     ) -> Self {
         let window_width = window_width.max(1);
         let window_height = window_height.max(1);
-        let piece_tree = PieceTree::new(initial_content);
-        let mut buffer = String::with_capacity(window_height * window_width);
-        piece_tree.get_lines_text(0, window_height, &mut buffer);
-        let lines = Vec::with_capacity(window_height);
-        let syntax_tree = parser.as_mut().and_then(|p| p.parse(initial_content, None));
-        let document_uri = file_path_to_uri(&file_path);
-        Self {
-            piece_tree,
-            buffer,
-            render_lines: lines,
-            window_height,
-            window_width,
-            wrap,
-            start_of_line: 0,
+        let mut viewport = Viewport::default();
+        viewport.window_text.reserve(window_height * window_width);
+        text.copy_lines(0, window_height, &mut viewport.window_text);
+        let file = FileState::new(
+            initial_content,
             parser,
-            syntax_tree,
-            highlight_generation: 1,
-            highlight_cache: RefCell::new(HighlightCache::default()),
-            doc_lines_cache: RefCell::new(None),
-            mode: Mode::Normal,
-            column_number: 0,
-            row_number: 0,
-            index: 0,
-            buffer_start_index: 0,
-            no_of_hard_lines_queried: 0,
-            line_column: 0,
-            col_hint: 0,
-            undo_states: VecDeque::with_capacity(100),
-            redo_states: VecDeque::with_capacity(100),
-            top_visible_line: TopVisibleLine::default(),
             file_path,
             highlights_query,
             highlight_styles,
-            start_of_visual_highlight: 0,
+        );
+        Self {
+            buffer_id,
+            viewport,
+            view: BufferView::new(window_width, window_height, wrap),
+            file,
+            mode: Mode::Normal,
             yank_buffer: String::new(),
             yank_is_linewise: false,
             pending_operator: None,
-            document_uri,
-            document_version: 0,
-            document_opened: false,
-            completion: CompletionUiState::Closed,
-            code_actions: CodeActionUiState::Closed,
-            formatting_pending_version: None,
-            lsp_status_message: None,
-            diagnostics: Vec::new(),
-            diagnostic_prefix_max_end: Vec::new(),
-            completion_resolve_started_at: None,
-            completion_popup_inner_width: None,
-            dirty: false,
-            wrap_next_offset: 0,
-            wrap_pending_line: None,
             hover_popup: None,
+            help_popup: None,
+            keymap: NormalKeyParser::default(),
+            search_query: None,
+            search_direction_forward: true,
+            search_input: None,
         }
     }
 }
@@ -390,7 +365,14 @@ impl App {
         highlight_styles: Option<Vec<Style>>,
         ui_event_rx: Receiver<UIEvent>,
     ) -> Self {
+        let mut buffers = BufferStore::new();
+        let buffer_id = buffers.insert(crate::buffer::Buffer::editable(
+            file_path.clone(),
+            initial_content,
+        ));
         let document = Document::new(
+            buffer_id,
+            buffers.get(buffer_id).unwrap().text(),
             initial_content,
             window_width,
             window_height,
@@ -407,6 +389,7 @@ impl App {
             screen: Screen::Editor,
             documents: vec![document],
             active_document: 0,
+            buffers,
             ui_event_rx,
             to_lsp_tx: None,
             server_capabilities: None,
@@ -436,6 +419,7 @@ impl App {
             screen: Screen::Init,
             documents: Vec::new(),
             active_document: 0,
+            buffers: BufferStore::new(),
             ui_event_rx,
             to_lsp_tx: None,
             server_capabilities: None,
@@ -463,7 +447,7 @@ impl App {
 
     pub fn run(&mut self, terminal: &mut DefaultTerminal) -> Result<(), Box<dyn Error>> {
         if self.screen == Screen::Editor && !self.documents.is_empty() {
-            if self.wrap {
+            if self.active_view().wrap {
                 self.compute_line_starts_with_wrap();
             } else {
                 self.compute_line_starts_with_no_wrap();
@@ -482,15 +466,17 @@ impl App {
                 throttled_redraw_at = None;
             }
             let doc_deadline = self.pending_doc_loading_deadline();
-            let wake_deadline = match (throttled_redraw_at, doc_deadline) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
-            };
+            let log_deadline = self.pending_server_log_expiry();
+            let wake_deadline = [throttled_redraw_at, doc_deadline, log_deadline]
+                .into_iter()
+                .flatten()
+                .min();
             let (redraw_kind, timed_out) = self.handle_events_with_deadline(wake_deadline)?;
             if timed_out {
                 let now = Instant::now();
                 if throttled_redraw_at.is_some_and(|t| now >= t)
                     || doc_deadline.is_some_and(|t| now >= t)
+                    || log_deadline.is_some_and(|t| now >= t)
                 {
                     needs_redraw = true;
                     throttled_redraw_at = None;
@@ -549,9 +535,9 @@ impl App {
                 if self.screen == Screen::Editor
                     && !self.documents.is_empty()
                     && !self.explorer.open
-                    && matches!(self.mode, Mode::Insert)
+                    && matches!(self.active_document().mode, Mode::Insert)
                 {
-                    self.insert(self.index, &pasted_string);
+                    self.insert(self.active_view().cursor.index, &pasted_string);
                 } else {
                     return Ok(EventRedrawKind::None);
                 }
@@ -574,10 +560,7 @@ impl App {
                 self.lsp_did_open();
             }
             UIEvent::LspSetupFailed(setup_failure_msg) => {
-                self.push_server_log(ServerLog {
-                    message: setup_failure_msg,
-                    severity: MessageType::Error,
-                });
+                self.push_server_log(ServerLog::new(setup_failure_msg, MessageType::Error));
                 return Ok(if self.logs_footer_shows_server_logs() {
                     EventRedrawKind::Throttled
                 } else {
@@ -585,7 +568,7 @@ impl App {
                 });
             }
             UIEvent::LspLogs { message, severity } => {
-                self.push_server_log(ServerLog { message, severity });
+                self.push_server_log(ServerLog::new(message, severity));
                 return Ok(if self.logs_footer_shows_server_logs() {
                     EventRedrawKind::Throttled
                 } else {
@@ -598,10 +581,7 @@ impl App {
                 severity,
                 actions,
             } => {
-                self.push_server_log(ServerLog {
-                    message: message.clone(),
-                    severity,
-                });
+                self.push_server_log(ServerLog::new(message.clone(), severity));
                 let actions = actions.unwrap_or_default();
                 if actions.is_empty() {
                     if let Some(ref tx) = self.to_lsp_tx {
@@ -654,23 +634,35 @@ impl App {
                 if self.documents.is_empty() || self.screen != Screen::Editor {
                     return Ok(EventRedrawKind::None);
                 }
-                if !matches!(self.mode, Mode::Insert)
-                    || matches!(self.completion, CompletionUiState::Closed)
+                if !matches!(self.active_document().mode, Mode::Insert)
+                    || matches!(self.active_file().completion, CompletionUiState::Closed)
                 {
                     return Ok(EventRedrawKind::None);
                 }
-                let old_state = std::mem::replace(&mut self.completion, CompletionUiState::Closed);
+                let old_state = std::mem::replace(
+                    &mut self.active_file_mut().completion,
+                    CompletionUiState::Closed,
+                );
                 let (
                     triggered_by_char,
                     prev_selected_key,
                     prev_selected,
                     prev_scroll_offset,
-                    prev_doc_scroll,
+                    prev_doc_view,
+                    prev_doc_focused,
+                    prev_doc_keymap,
                     prev_resolved,
                 ) = match old_state {
-                    CompletionUiState::Pending { triggered_by_char } => {
-                        (triggered_by_char, None, 0, 0, 0, HashMap::new())
-                    }
+                    CompletionUiState::Pending { triggered_by_char } => (
+                        triggered_by_char,
+                        None,
+                        0,
+                        0,
+                        BufferView::default(),
+                        false,
+                        NormalKeyParser::default(),
+                        HashMap::new(),
+                    ),
                     CompletionUiState::Open(prev) => {
                         let selected_key = prev
                             .filtered_indices
@@ -691,11 +683,22 @@ impl App {
                             selected_key,
                             prev.selected,
                             prev.scroll_offset,
-                            prev.doc_scroll,
+                            prev.doc_view,
+                            prev.doc_focused,
+                            prev.doc_keymap,
                             resolved_map,
                         )
                     }
-                    CompletionUiState::Closed => (false, None, 0, 0, 0, HashMap::new()),
+                    CompletionUiState::Closed => (
+                        false,
+                        None,
+                        0,
+                        0,
+                        BufferView::default(),
+                        false,
+                        NormalKeyParser::default(),
+                        HashMap::new(),
+                    ),
                 };
                 let mut items = items;
                 let mut resolved_indices = HashSet::new();
@@ -742,7 +745,8 @@ impl App {
                             })
                         })
                         .unwrap_or(0);
-                    let (doc_scroll, scroll_offset) = if selected == prev_selected
+                    let (doc_view, doc_focused, doc_keymap, scroll_offset) = if selected
+                        == prev_selected
                         || prev_selected_key.as_ref().is_some_and(|key| {
                             filtered_indices
                                 .get(selected)
@@ -759,15 +763,20 @@ impl App {
                         } else {
                             prev_scroll_offset
                         };
-                        (prev_doc_scroll, scroll_offset)
+                        (
+                            prev_doc_view,
+                            prev_doc_focused,
+                            prev_doc_keymap,
+                            scroll_offset,
+                        )
                     } else {
-                        (0, 0)
+                        (BufferView::default(), false, NormalKeyParser::default(), 0)
                     };
-                    self.completion_popup_inner_width = Some(
+                    self.active_file_mut().completion_popup_inner_width = Some(
                         Self::compute_completion_popup_inner_width(&items, &filtered_indices),
                     );
-                    self.completion_resolve_started_at = None;
-                    self.completion = CompletionUiState::Open(CompletionState {
+                    self.active_file_mut().completion_resolve_started_at = None;
+                    self.active_file_mut().completion = CompletionUiState::Open(CompletionState {
                         all_items: items,
                         filtered_indices,
                         lowercase_filter_keys,
@@ -775,7 +784,9 @@ impl App {
                         selected,
                         scroll_offset,
                         triggered_by_char,
-                        doc_scroll,
+                        doc_view,
+                        doc_focused,
+                        doc_keymap,
                         pending_resolve_idx: None,
                         resolved_indices,
                     });
@@ -857,10 +868,13 @@ impl App {
                     }
                     LspRequestKind::CompletionResolve => {
                         let had_visible_loading = self
+                            .active_file()
                             .completion_resolve_started_at
                             .is_some_and(|started| started.elapsed() >= DOC_LOADING_DELAY);
-                        self.completion_resolve_started_at = None;
-                        if let CompletionUiState::Open(ref mut state) = self.completion {
+                        self.active_file_mut().completion_resolve_started_at = None;
+                        if let CompletionUiState::Open(ref mut state) =
+                            self.active_file_mut().completion
+                        {
                             state.pending_resolve_idx = None;
                         }
                         return Ok(if had_visible_loading {
@@ -870,10 +884,10 @@ impl App {
                         });
                     }
                     LspRequestKind::CodeAction | LspRequestKind::CodeActionResolve => {
-                        self.code_actions = CodeActionUiState::Closed;
+                        self.active_file_mut().code_actions = CodeActionUiState::Closed;
                     }
                     LspRequestKind::Formatting => {
-                        self.formatting_pending_version = None;
+                        self.active_file_mut().formatting_pending_version = None;
                     }
                     LspRequestKind::Definition | LspRequestKind::Hover => {}
                     LspRequestKind::ExecuteCommand => {}
@@ -882,17 +896,6 @@ impl App {
             }
         }
         Ok(EventRedrawKind::Immediate)
-    }
-
-    fn local_visual_range(&self) -> Option<Range<usize>> {
-        let global = self.visual_selection_range()?;
-        let buf_end = self.buffer_start_index + self.buffer.len();
-        let local_start = global.start.saturating_sub(self.buffer_start_index);
-        let local_end = global
-            .end
-            .min(buf_end)
-            .saturating_sub(self.buffer_start_index);
-        (local_start < local_end).then_some(local_start..local_end)
     }
 }
 
@@ -928,15 +931,6 @@ enum Mode {
     Exiting,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum LineType {
-    Independent,
-    Start,
-    Between,
-    End,
-    Empty,
-}
-
 #[derive(Clone, Copy)]
 struct ByteEdit {
     start_byte: usize,
@@ -952,14 +946,6 @@ struct UndoRedoState {
     index: usize,
     edit: ByteEdit,
 }
-#[derive(Clone, Copy, Debug)]
-pub struct TextEditorLine {
-    start_in_buffer: usize,
-    length: usize,
-    line_type: LineType,
-    width: usize,
-}
-
 struct CursorTextIter<'a> {
     piece_tree: &'a PieceTree,
     current_pos: usize,
@@ -1031,13 +1017,6 @@ pub fn build_rust_capture_styles(query: &Query) -> Vec<Style> {
         .iter()
         .map(|name| style_for_capture(name))
         .collect()
-}
-
-fn get_overlap<T: Ord + Copy>(r1: &Range<T>, r2: &Range<T>) -> Option<Range<T>> {
-    let start = max(r1.start, r2.start);
-    let end = min(r1.end, r2.end);
-
-    if start < end { Some(start..end) } else { None }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1154,6 +1133,7 @@ fn file_path_to_uri(file_path: &str) -> Option<Uri> {
 mod buffer_view;
 mod editing;
 mod explorer;
+mod file_state;
 mod init_screen;
 mod lsp_client;
 mod tabs;

@@ -127,7 +127,7 @@ impl App {
                 let msg = format!("Open failed: {err}");
                 self.explorer.error = Some(msg.clone());
                 if !self.documents.is_empty() {
-                    self.lsp_status_message = Some((msg, MessageType::Error));
+                    self.active_file_mut().lsp_status_message = Some((msg, MessageType::Error));
                 }
             }
         }

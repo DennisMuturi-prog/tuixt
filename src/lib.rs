@@ -1,4 +1,9 @@
-pub mod piece_tree;
 pub mod app;
-pub mod rust_ide_features_setup;
+pub mod buffer;
 pub mod lsp_feat;
+pub mod piece_tree;
+pub mod render;
+pub mod rust_ide_features_setup;
+pub mod surface;
+pub mod text;
+pub mod view;

@@ -13,60 +13,65 @@ impl App {
         if self.documents.is_empty() || self.screen != Screen::Editor {
             return None;
         }
-        let CompletionUiState::Open(ref state) = self.completion else {
+        let CompletionUiState::Open(ref state) = self.active_file().completion else {
             return None;
         };
         let &selected_idx = state.filtered_indices.get(state.selected)?;
         if state.pending_resolve_idx != Some(selected_idx) {
             return None;
         }
-        let started = self.completion_resolve_started_at?;
+        let started = self.active_file().completion_resolve_started_at?;
         let deadline = started + DOC_LOADING_DELAY;
         (Instant::now() < deadline).then_some(deadline)
     }
     pub(super) fn byte_offset_to_lsp_position(&self, byte_offset: usize) -> LspPosition {
-        let clamped = byte_offset.min(self.piece_tree.get_tree_len());
+        let clamped = byte_offset.min(self.active_buffer().tree().get_tree_len());
         let mut low = 0usize;
-        let mut high = self.piece_tree.get_line_feed_count();
+        let mut high = self.active_buffer().tree().get_line_feed_count();
         while low < high {
             let mid = low + (high - low).div_ceil(2);
-            if self.piece_tree.get_start_offset_of_a_line(mid) <= clamped {
+            if self.active_buffer().tree().get_start_offset_of_a_line(mid) <= clamped {
                 low = mid;
             } else {
                 high = mid - 1;
             }
         }
         let line = low;
-        let line_start = self.piece_tree.get_start_offset_of_a_line(line);
+        let line_start = self.active_buffer().tree().get_start_offset_of_a_line(line);
         let mut prefix = String::new();
-        self.piece_tree
-            .get_sub_text(&mut prefix, line_start, clamped.saturating_sub(line_start));
+        self.active_buffer().tree().get_sub_text(
+            &mut prefix,
+            line_start,
+            clamped.saturating_sub(line_start),
+        );
         LspPosition::new(line as u32, prefix.encode_utf16().count() as u32)
     }
     pub(super) fn byte_offset_to_ts_point(&self, byte_offset: usize) -> Point {
-        let clamped = byte_offset.min(self.piece_tree.get_tree_len());
+        let clamped = byte_offset.min(self.active_buffer().tree().get_tree_len());
         let mut low = 0usize;
-        let mut high = self.piece_tree.get_line_feed_count();
+        let mut high = self.active_buffer().tree().get_line_feed_count();
         while low < high {
             let mid = low + (high - low).div_ceil(2);
-            if self.piece_tree.get_start_offset_of_a_line(mid) <= clamped {
+            if self.active_buffer().tree().get_start_offset_of_a_line(mid) <= clamped {
                 low = mid;
             } else {
                 high = mid - 1;
             }
         }
-        let line_start = self.piece_tree.get_start_offset_of_a_line(low);
+        let line_start = self.active_buffer().tree().get_start_offset_of_a_line(low);
         Point::new(low, clamped.saturating_sub(line_start))
     }
     pub(super) fn lsp_position_to_byte_offset(&self, pos: LspPosition) -> usize {
         let line = pos.line as usize;
-        let total_lines = self.piece_tree.get_line_feed_count() + 1;
+        let total_lines = self.active_buffer().tree().get_line_feed_count() + 1;
         if line >= total_lines {
-            return self.piece_tree.get_tree_len();
+            return self.active_buffer().tree().get_tree_len();
         }
-        let line_start = self.piece_tree.get_start_offset_of_a_line(line);
+        let line_start = self.active_buffer().tree().get_start_offset_of_a_line(line);
         let mut line_text = String::new();
-        self.piece_tree.get_line_text(line, &mut line_text);
+        self.active_buffer()
+            .tree()
+            .get_line_text(line, &mut line_text);
         let trimmed = line_text.trim_end_matches(&['\r', '\n'][..]);
         let mut utf16_col = 0u32;
         for (byte_idx, ch) in trimmed.char_indices() {
@@ -102,32 +107,32 @@ impl App {
         if self.documents.is_empty() || self.screen != Screen::Editor {
             return;
         }
-        let Some(language_id) = language_id_for_path(&self.file_path) else {
+        let Some(language_id) = language_id_for_path(&self.active_file().file_path) else {
             return;
         };
-        if self.document_opened {
+        if self.active_file().document_opened {
             return;
         }
-        let Some(ref uri) = self.document_uri else {
+        let Some(ref uri) = self.active_file().document_uri else {
             return;
         };
         if self.to_lsp_tx.is_none() {
             return;
         }
-        let mut text = String::with_capacity(self.piece_tree.get_tree_len());
-        self.piece_tree.get_text(&mut text);
+        let mut text = String::with_capacity(self.active_buffer().tree().get_tree_len());
+        self.active_buffer().tree().get_text(&mut text);
         let params = DidOpenTextDocumentParams {
             text_document: TextDocumentItem {
                 uri: uri.clone(),
                 language_id: language_id.into(),
-                version: self.document_version,
+                version: self.active_file().document_version,
                 text,
             },
         };
         if let Ok(params) = serde_json::to_value(params) {
             self.send_lsp_notification("textDocument/didOpen", params);
         }
-        self.document_opened = true;
+        self.active_file_mut().document_opened = true;
     }
     pub(super) fn lsp_did_change_incremental(
         &mut self,
@@ -135,24 +140,24 @@ impl App {
         end: LspPosition,
         text: String,
     ) {
-        if !self.document_opened {
+        if !self.active_file().document_opened {
             return;
         }
         if self.uses_full_document_sync() {
             self.lsp_did_change_full();
             return;
         }
-        let Some(uri) = self.document_uri.clone() else {
+        let Some(uri) = self.active_file().document_uri.clone() else {
             return;
         };
-        self.document_version += 1;
+        self.active_file_mut().document_version += 1;
         let change = TextDocumentContentChangeEvent::TextDocumentContentChangePartial(
             TextDocumentContentChangePartial::new(LspRange::new(start, end), None, text),
         );
         let params = DidChangeTextDocumentParams {
             text_document: VersionedTextDocumentIdentifier {
                 text_document_identifier: TextDocumentIdentifier { uri: uri.clone() },
-                version: self.document_version,
+                version: self.active_file().document_version,
             },
             content_changes: vec![change],
         };
@@ -161,22 +166,22 @@ impl App {
         }
     }
     pub(super) fn lsp_did_change_full(&mut self) {
-        if !self.document_opened {
+        if !self.active_file().document_opened {
             return;
         }
-        let Some(uri) = self.document_uri.clone() else {
+        let Some(uri) = self.active_file().document_uri.clone() else {
             return;
         };
-        self.document_version += 1;
-        let mut text = String::with_capacity(self.piece_tree.get_tree_len());
-        self.piece_tree.get_text(&mut text);
+        self.active_file_mut().document_version += 1;
+        let mut text = String::with_capacity(self.active_buffer().tree().get_tree_len());
+        self.active_buffer().tree().get_text(&mut text);
         let change = TextDocumentContentChangeEvent::TextDocumentContentChangeWholeDocument(
             TextDocumentContentChangeWholeDocument { text },
         );
         let params = DidChangeTextDocumentParams {
             text_document: VersionedTextDocumentIdentifier {
                 text_document_identifier: TextDocumentIdentifier { uri: uri.clone() },
-                version: self.document_version,
+                version: self.active_file().document_version,
             },
             content_changes: vec![change],
         };
@@ -185,10 +190,10 @@ impl App {
         }
     }
     pub(super) fn lsp_did_save(&self, text: String) {
-        if !self.document_opened {
+        if !self.active_file().document_opened {
             return;
         }
-        let Some(ref uri) = self.document_uri else {
+        let Some(ref uri) = self.active_file().document_uri else {
             return;
         };
         let params = DidSaveTextDocumentParams {
@@ -200,10 +205,10 @@ impl App {
         }
     }
     pub(super) fn lsp_did_close(&mut self) {
-        if self.documents.is_empty() || !self.document_opened {
+        if self.documents.is_empty() || !self.active_file().document_opened {
             return;
         }
-        let Some(ref uri) = self.document_uri else {
+        let Some(ref uri) = self.active_file().document_uri else {
             return;
         };
         let params = DidCloseTextDocumentParams {
@@ -212,27 +217,27 @@ impl App {
         if let Ok(params) = serde_json::to_value(params) {
             self.send_lsp_notification("textDocument/didClose", params);
         }
-        self.document_opened = false;
+        self.active_file_mut().document_opened = false;
     }
     pub(super) fn request_completions(
         &mut self,
         trigger_kind: CompletionTriggerKind,
         trigger_character: Option<String>,
     ) {
-        if !self.document_opened {
+        if !self.active_file().document_opened {
             return;
         }
         if self.to_lsp_tx.is_none() {
             return;
         }
-        let Some(uri) = self.document_uri.clone() else {
+        let Some(uri) = self.active_file().document_uri.clone() else {
             return;
         };
         let triggered_by_char = trigger_character.is_some();
-        if !matches!(self.completion, CompletionUiState::Open(_)) {
-            self.completion = CompletionUiState::Pending { triggered_by_char };
+        if !matches!(self.active_file().completion, CompletionUiState::Open(_)) {
+            self.active_file_mut().completion = CompletionUiState::Pending { triggered_by_char };
         }
-        let position = self.byte_offset_to_lsp_position(self.index);
+        let position = self.byte_offset_to_lsp_position(self.active_view().cursor.index);
         let context = Some(CompletionContext {
             trigger_kind,
             trigger_character,
@@ -285,7 +290,7 @@ impl App {
         }
         let prefix = self.identifier_prefix_at_cursor();
         let mut should_resolve = false;
-        match &mut self.completion {
+        match &mut self.active_file_mut().completion {
             CompletionUiState::Closed => {
                 if !self.is_cursor_in_comment_or_string() {
                     self.request_completions(CompletionTriggerKind::Invoked, None);
@@ -307,11 +312,13 @@ impl App {
                     );
                     state.selected = 0;
                     state.scroll_offset = 0;
-                    state.doc_scroll = 0;
+                    state.doc_view = BufferView::default();
+                    state.doc_focused = false;
+                    state.doc_keymap.clear();
                     if state.filtered_indices.is_empty() {
                         self.close_completion();
                     } else {
-                        self.completion_popup_inner_width =
+                        self.active_file_mut().completion_popup_inner_width =
                             Some(Self::compute_completion_popup_inner_width(
                                 &state.all_items,
                                 &state.filtered_indices,
@@ -328,7 +335,7 @@ impl App {
     pub(super) fn update_completion_after_backspace(&mut self) {
         let prefix = self.identifier_prefix_at_cursor();
         let mut should_resolve = false;
-        match &mut self.completion {
+        match &mut self.active_file_mut().completion {
             CompletionUiState::Closed => {}
             CompletionUiState::Pending { triggered_by_char } => {
                 if prefix.is_empty() && !*triggered_by_char {
@@ -352,11 +359,13 @@ impl App {
                     );
                     state.selected = 0;
                     state.scroll_offset = 0;
-                    state.doc_scroll = 0;
+                    state.doc_view = BufferView::default();
+                    state.doc_focused = false;
+                    state.doc_keymap.clear();
                     if state.filtered_indices.is_empty() {
                         self.close_completion();
                     } else {
-                        self.completion_popup_inner_width =
+                        self.active_file_mut().completion_popup_inner_width =
                             Some(Self::compute_completion_popup_inner_width(
                                 &state.all_items,
                                 &state.filtered_indices,
@@ -384,7 +393,7 @@ impl App {
         if self.to_lsp_tx.is_none() {
             return;
         }
-        let CompletionUiState::Open(ref mut state) = self.completion else {
+        let CompletionUiState::Open(ref mut state) = self.active_file_mut().completion else {
             return;
         };
         let Some(&item_idx) = state.filtered_indices.get(state.selected) else {
@@ -406,14 +415,14 @@ impl App {
                 self.pending_lsp_requests
                     .remove(&LspRequestKind::CompletionResolve);
             }
-            self.completion_resolve_started_at = None;
+            self.active_file_mut().completion_resolve_started_at = None;
             return;
         }
         let Ok(params) = serde_json::to_value(item) else {
             return;
         };
         state.pending_resolve_idx = Some(item_idx);
-        self.completion_resolve_started_at = Some(Instant::now());
+        self.active_file_mut().completion_resolve_started_at = Some(Instant::now());
         let token = self.track_lsp_request(LspRequestKind::CompletionResolve);
         if let Some(ref tx) = self.to_lsp_tx {
             let _ = tx.send(ToLspMessage::Request {
@@ -427,9 +436,10 @@ impl App {
     pub(super) fn handle_lsp_completion_item_resolved(&mut self, resolved: CompletionItem) -> bool {
         let doc = &mut self.documents[self.active_document];
         let had_visible_loading = doc
+            .file
             .completion_resolve_started_at
             .is_some_and(|started| started.elapsed() >= DOC_LOADING_DELAY);
-        let CompletionUiState::Open(ref mut state) = doc.completion else {
+        let CompletionUiState::Open(ref mut state) = doc.file.completion else {
             return false;
         };
         let Some(item_idx) = state.pending_resolve_idx else {
@@ -437,14 +447,14 @@ impl App {
         };
         let Some(item) = state.all_items.get_mut(item_idx) else {
             state.pending_resolve_idx = None;
-            doc.completion_resolve_started_at = None;
+            doc.file.completion_resolve_started_at = None;
             return had_visible_loading;
         };
         if item.label != resolved.label {
             return false;
         }
         state.pending_resolve_idx = None;
-        doc.completion_resolve_started_at = None;
+        doc.file.completion_resolve_started_at = None;
         let mut changed = had_visible_loading;
         if resolved.documentation.is_some() {
             item.documentation = resolved.documentation;
@@ -466,10 +476,10 @@ impl App {
         changed
     }
     pub(super) fn is_cursor_in_comment_or_string(&self) -> bool {
-        let Some(ref tree) = self.syntax_tree else {
+        let Some(ref tree) = self.active_file().syntax_tree else {
             return false;
         };
-        let probe = self.index.saturating_sub(1);
+        let probe = self.active_view().cursor.index.saturating_sub(1);
         let Some(mut node) = tree.root_node().descendant_for_byte_range(probe, probe) else {
             return false;
         };
@@ -565,17 +575,18 @@ impl App {
         n_idx == needle.len()
     }
     pub(super) fn identifier_prefix_at_cursor(&self) -> String {
-        if self.index == 0 {
+        if self.active_view().cursor.index == 0 {
             return String::new();
         }
-        let line_start = self
-            .piece_tree
-            .get_start_offset_of_a_line(self.byte_offset_to_lsp_position(self.index).line as usize);
+        let line_start = self.active_buffer().tree().get_start_offset_of_a_line(
+            self.byte_offset_to_lsp_position(self.active_view().cursor.index)
+                .line as usize,
+        );
         let mut before = String::new();
-        self.piece_tree.get_sub_text(
+        self.active_buffer().tree().get_sub_text(
             &mut before,
             line_start,
-            self.index.saturating_sub(line_start),
+            self.active_view().cursor.index.saturating_sub(line_start),
         );
         let mut start_in_before = before.len();
         for (idx, ch) in before.char_indices().rev() {
@@ -587,26 +598,49 @@ impl App {
         }
         before[start_in_before..].to_string()
     }
-    pub(super) fn push_server_log(&mut self, log: ServerLog) {
+    pub(super) fn push_server_log(&mut self, mut log: ServerLog) {
         const MAX_SERVER_LOGS: usize = 100;
+        log.received_at = Instant::now();
+        log.document_id = if self.documents.is_empty() || self.screen != Screen::Editor {
+            None
+        } else {
+            Some(self.active_document().buffer_id)
+        };
         if self.server_logs.len() >= MAX_SERVER_LOGS {
             self.server_logs.pop_front();
         }
         self.server_logs.push_back(log);
     }
+    pub(super) fn latest_visible_server_log(&self) -> Option<&ServerLog> {
+        if self.documents.is_empty() {
+            return None;
+        }
+        let active_id = self.active_document().buffer_id;
+        let now = Instant::now();
+        self.server_logs.iter().rev().find(|log| {
+            (log.document_id.is_none() || log.document_id == Some(active_id))
+                && now.saturating_duration_since(log.received_at) < SERVER_LOG_TTL
+        })
+    }
+    pub(super) fn pending_server_log_expiry(&self) -> Option<Instant> {
+        if !self.logs_footer_shows_server_logs() {
+            return None;
+        }
+        let log = self.latest_visible_server_log()?;
+        let deadline = log.received_at + SERVER_LOG_TTL;
+        (Instant::now() < deadline).then_some(deadline)
+    }
     pub(super) fn set_lsp_status(&mut self, message: impl Into<String>, severity: MessageType) {
-        let message = message.into();
-        self.lsp_status_message = Some((message.clone(), severity));
-        self.push_server_log(ServerLog { message, severity });
+        self.active_file_mut().lsp_status_message = Some((message.into(), severity));
     }
     pub(super) fn clear_completion_state(&mut self) {
         self.pending_lsp_requests
             .remove(&LspRequestKind::Completion);
         self.pending_lsp_requests
             .remove(&LspRequestKind::CompletionResolve);
-        self.completion = CompletionUiState::Closed;
-        self.completion_resolve_started_at = None;
-        self.completion_popup_inner_width = None;
+        self.active_file_mut().completion = CompletionUiState::Closed;
+        self.active_file_mut().completion_resolve_started_at = None;
+        self.active_file_mut().completion_popup_inner_width = None;
     }
     pub(super) fn close_completion(&mut self) {
         let cancel_completion = self
@@ -618,12 +652,12 @@ impl App {
             .remove(&LspRequestKind::CompletionResolve)
             .is_some()
             || matches!(
-                &self.completion,
+                &self.active_file().completion,
                 CompletionUiState::Open(state) if state.pending_resolve_idx.is_some()
             );
-        self.completion = CompletionUiState::Closed;
-        self.completion_resolve_started_at = None;
-        self.completion_popup_inner_width = None;
+        self.active_file_mut().completion = CompletionUiState::Closed;
+        self.active_file_mut().completion_resolve_started_at = None;
+        self.active_file_mut().completion_popup_inner_width = None;
         if let Some(ref tx) = self.to_lsp_tx {
             if cancel_completion {
                 let _ = tx.send(ToLspMessage::Cancel(LspRequestKind::Completion));
@@ -651,7 +685,7 @@ impl App {
         }
     }
     pub(super) fn request_code_actions(&mut self) {
-        if !self.document_opened {
+        if !self.active_file().document_opened {
             self.set_lsp_status("LSP not ready", MessageType::Warning);
             return;
         }
@@ -659,7 +693,7 @@ impl App {
             self.set_lsp_status("LSP not ready", MessageType::Warning);
             return;
         }
-        let Some(uri) = self.document_uri.clone() else {
+        let Some(uri) = self.active_file().document_uri.clone() else {
             self.set_lsp_status("No document URI", MessageType::Warning);
             return;
         };
@@ -679,11 +713,12 @@ impl App {
                 self.byte_offset_to_lsp_position(byte_range.end),
             )
         } else {
-            let pos = self.byte_offset_to_lsp_position(self.index);
+            let pos = self.byte_offset_to_lsp_position(self.active_view().cursor.index);
             LspRange::new(pos, pos)
         };
 
         let diagnostics: Vec<Diagnostic> = self
+            .active_file()
             .diagnostics
             .iter()
             .filter(|d| {
@@ -704,8 +739,8 @@ impl App {
             partial_result_params: PartialResultParams::default(),
         };
 
-        self.code_actions = CodeActionUiState::Pending {
-            version: self.document_version,
+        self.active_file_mut().code_actions = CodeActionUiState::Pending {
+            version: self.active_file().document_version,
             resolving: false,
         };
         let Ok(params) = serde_json::to_value(params) else {
@@ -723,7 +758,7 @@ impl App {
         self.set_lsp_status("Requesting code actions...", MessageType::Info);
     }
     pub(super) fn request_definition(&mut self) {
-        if !self.document_opened {
+        if !self.active_file().document_opened {
             self.set_lsp_status("LSP not ready", MessageType::Warning);
             return;
         }
@@ -731,7 +766,7 @@ impl App {
             self.set_lsp_status("LSP not ready", MessageType::Warning);
             return;
         }
-        let Some(uri) = self.document_uri.clone() else {
+        let Some(uri) = self.active_file().document_uri.clone() else {
             self.set_lsp_status("No document URI", MessageType::Warning);
             return;
         };
@@ -744,7 +779,7 @@ impl App {
             self.set_lsp_status("Definition not supported by server", MessageType::Warning);
             return;
         }
-        let position = self.byte_offset_to_lsp_position(self.index);
+        let position = self.byte_offset_to_lsp_position(self.active_view().cursor.index);
         let params = DefinitionParams {
             work_done_progress_params: WorkDoneProgressParams::default(),
             partial_result_params: PartialResultParams::default(),
@@ -768,7 +803,7 @@ impl App {
         self.set_lsp_status("Finding definition...", MessageType::Info);
     }
     pub(super) fn request_hover(&mut self) {
-        if !self.document_opened {
+        if !self.active_file().document_opened {
             self.set_lsp_status("LSP not ready", MessageType::Warning);
             return;
         }
@@ -776,20 +811,20 @@ impl App {
             self.set_lsp_status("LSP not ready", MessageType::Warning);
             return;
         }
-        let Some(uri) = self.document_uri.clone() else {
+        let Some(uri) = self.active_file().document_uri.clone() else {
             self.set_lsp_status("No document URI", MessageType::Warning);
             return;
         };
         if let Some(ref caps) = self.server_capabilities
-            && matches!(
-                caps.hover_provider,
-                None | Some(HoverProvider::Bool(false))
-            )
+            && matches!(caps.hover_provider, None | Some(HoverProvider::Bool(false)))
         {
-            self.set_lsp_status("Documentation not supported by server", MessageType::Warning);
+            self.set_lsp_status(
+                "Documentation not supported by server",
+                MessageType::Warning,
+            );
             return;
         }
-        let position = self.byte_offset_to_lsp_position(self.index);
+        let position = self.byte_offset_to_lsp_position(self.active_view().cursor.index);
         let params = HoverParams {
             work_done_progress_params: WorkDoneProgressParams::default(),
             text_document_position_params: TextDocumentPositionParams {
@@ -812,12 +847,14 @@ impl App {
         self.set_lsp_status("Loading documentation...", MessageType::Info);
     }
     pub(super) fn detect_formatting_options(&self) -> FormattingOptions {
-        let total_lines = self.piece_tree.get_line_feed_count() + 1;
+        let total_lines = self.active_buffer().tree().get_line_feed_count() + 1;
         let mut uses_tabs = false;
         let mut detected_indent: Option<usize> = None;
         for line_no in 0..total_lines.min(200) {
             let mut line_text = String::new();
-            self.piece_tree.get_line_text(line_no, &mut line_text);
+            self.active_buffer()
+                .tree()
+                .get_line_text(line_no, &mut line_text);
             let line = line_text.trim_end_matches(&['\r', '\n'][..]);
             let leading_spaces = line.bytes().take_while(|b| *b == b' ').count();
             if line.as_bytes().first() == Some(&b'\t') {
@@ -841,7 +878,7 @@ impl App {
         }
     }
     pub(super) fn request_formatting(&mut self) {
-        if !self.document_opened {
+        if !self.active_file().document_opened {
             self.set_lsp_status("LSP not ready", MessageType::Warning);
             return;
         }
@@ -849,7 +886,7 @@ impl App {
             self.set_lsp_status("LSP not ready", MessageType::Warning);
             return;
         }
-        let Some(uri) = self.document_uri.clone() else {
+        let Some(uri) = self.active_file().document_uri.clone() else {
             self.set_lsp_status("No document URI", MessageType::Warning);
             return;
         };
@@ -869,7 +906,8 @@ impl App {
             work_done_progress_params: WorkDoneProgressParams::default(),
         };
 
-        self.formatting_pending_version = Some(self.document_version);
+        self.active_file_mut().formatting_pending_version =
+            Some(self.active_file().document_version);
         let Ok(params) = serde_json::to_value(params) else {
             return;
         };
@@ -885,21 +923,21 @@ impl App {
         self.set_lsp_status("Formatting...", MessageType::Info);
     }
     pub(super) fn handle_lsp_code_actions(&mut self, actions: Vec<CodeActionResponse>) {
-        let pending_version = match self.code_actions {
+        let pending_version = match self.active_file().code_actions {
             CodeActionUiState::Pending {
                 version,
                 resolving: false,
             } => version,
             _ => return,
         };
-        if pending_version != self.document_version
-            || !matches!(self.mode, Mode::Normal | Mode::Visual)
+        if pending_version != self.active_file().document_version
+            || !matches!(self.active_document().mode, Mode::Normal | Mode::Visual)
         {
-            self.code_actions = CodeActionUiState::Closed;
+            self.active_file_mut().code_actions = CodeActionUiState::Closed;
             return;
         }
         if actions.is_empty() {
-            self.code_actions = CodeActionUiState::Closed;
+            self.active_file_mut().code_actions = CodeActionUiState::Closed;
             let msg = if self.lsp_progress.is_empty() {
                 "No code actions available"
             } else {
@@ -912,8 +950,8 @@ impl App {
             .iter()
             .position(|a| Self::code_action_disabled_reason(a).is_none())
             .unwrap_or(0);
-        self.lsp_status_message = None;
-        self.code_actions = CodeActionUiState::Open(CodeActionState {
+        self.active_file_mut().lsp_status_message = None;
+        self.active_file_mut().code_actions = CodeActionUiState::Open(CodeActionState {
             actions,
             selected,
             scroll_offset: 0,
@@ -921,34 +959,34 @@ impl App {
         });
     }
     pub(super) fn handle_lsp_code_action_resolved(&mut self, action: CodeAction) {
-        let pending_version = match self.code_actions {
+        let pending_version = match self.active_file().code_actions {
             CodeActionUiState::Pending {
                 version,
                 resolving: true,
             } => version,
             _ => return,
         };
-        self.code_actions = CodeActionUiState::Closed;
-        if pending_version != self.document_version {
+        self.active_file_mut().code_actions = CodeActionUiState::Closed;
+        if pending_version != self.active_file().document_version {
             self.set_lsp_status(
                 "Code action discarded (buffer changed)",
                 MessageType::Warning,
             );
-            if matches!(self.mode, Mode::Visual) {
-                self.mode = Mode::Normal;
+            if matches!(self.active_document().mode, Mode::Visual) {
+                self.active_document_mut().mode = Mode::Normal;
             }
             return;
         }
         self.execute_code_action(action);
-        if matches!(self.mode, Mode::Visual) {
-            self.mode = Mode::Normal;
+        if matches!(self.active_document().mode, Mode::Visual) {
+            self.active_document_mut().mode = Mode::Normal;
         }
     }
     pub(super) fn handle_lsp_formatting_edits(&mut self, edits: Vec<TextEdit>) {
-        let Some(pending_version) = self.formatting_pending_version.take() else {
+        let Some(pending_version) = self.active_file_mut().formatting_pending_version.take() else {
             return;
         };
-        if pending_version != self.document_version {
+        if pending_version != self.active_file().document_version {
             self.set_lsp_status(
                 "Formatting discarded (buffer changed)",
                 MessageType::Warning,
@@ -966,11 +1004,14 @@ impl App {
         }
     }
     pub(super) fn apply_selected_code_action(&mut self) {
-        let old = std::mem::replace(&mut self.code_actions, CodeActionUiState::Closed);
+        let old = std::mem::replace(
+            &mut self.active_file_mut().code_actions,
+            CodeActionUiState::Closed,
+        );
         let CodeActionUiState::Open(state) = old else {
             return;
         };
-        if state.version != self.document_version {
+        if state.version != self.active_file().document_version {
             self.set_lsp_status(
                 "Code action discarded (buffer changed)",
                 MessageType::Warning,
@@ -994,12 +1035,12 @@ impl App {
                     let Some(tx) = self.to_lsp_tx.clone() else {
                         return;
                     };
-                    self.code_actions = CodeActionUiState::Pending {
-                        version: self.document_version,
+                    self.active_file_mut().code_actions = CodeActionUiState::Pending {
+                        version: self.active_file().document_version,
                         resolving: true,
                     };
                     let Ok(params) = serde_json::to_value(&ca) else {
-                        self.code_actions = CodeActionUiState::Closed;
+                        self.active_file_mut().code_actions = CodeActionUiState::Closed;
                         return;
                     };
                     let token = self.track_lsp_request(LspRequestKind::CodeActionResolve);
@@ -1022,7 +1063,7 @@ impl App {
         }
         if let Some(ref cmd) = action.command {
             self.execute_lsp_command(cmd);
-        } else if self.lsp_status_message.is_none() {
+        } else if self.active_file().lsp_status_message.is_none() {
             self.set_lsp_status(format!("Applied: {title}"), MessageType::Info);
         }
     }
@@ -1049,7 +1090,7 @@ impl App {
         self.set_lsp_status(format!("Running: {}", command.title), MessageType::Info);
     }
     pub(super) fn apply_workspace_edit(&mut self, edit: &WorkspaceEdit) {
-        let Some(doc_uri) = self.document_uri.clone() else {
+        let Some(doc_uri) = self.active_file().document_uri.clone() else {
             return;
         };
         let mut current_edits: Vec<TextEdit> = Vec::new();
@@ -1065,7 +1106,7 @@ impl App {
                             if tde
                                 .text_document
                                 .version
-                                .is_some_and(|v| v != self.document_version)
+                                .is_some_and(|v| v != self.active_file().document_version)
                             {
                                 version_mismatch = true;
                                 continue;
@@ -1152,7 +1193,8 @@ impl App {
             }
             if end - start == new_text.len() {
                 existing.clear();
-                self.piece_tree
+                self.active_buffer()
+                    .tree()
                     .get_sub_text(&mut existing, start, end - start);
                 if existing == new_text {
                     return false;
@@ -1165,10 +1207,14 @@ impl App {
             return false;
         }
 
-        let orig_cursor = self.index;
+        let orig_cursor = self.active_view().cursor.index;
         let orig_line = self.current_hard_line();
-        let orig_col = self.line_column;
-        let orig_top_line = self.top_visible_line.hard_line_info.hard_line_no;
+        let orig_col = self.active_viewport().line_column;
+        let orig_top_line = self
+            .active_viewport()
+            .top_visible_line
+            .hard_line_info
+            .hard_line_no;
 
         let min_start = byte_edits.iter().map(|&(s, _, _)| s).min().unwrap();
         let max_old_end = byte_edits.iter().map(|&(_, e, _)| e).max().unwrap();
@@ -1187,10 +1233,10 @@ impl App {
         };
 
         self.push_undo_state(self.snapshot(batch_byte_edit));
-        self.redo_states.clear();
-        self.dirty = true;
+        self.active_file_mut().redo_states.clear();
+        self.active_buffer_mut().mark_dirty();
 
-        self.piece_tree.batch_edit(|tree| {
+        self.active_buffer_mut().tree_mut().batch_edit(|tree| {
             for &(start, end, new_text) in &byte_edits {
                 if end > start {
                     tree.delete(start, end - start);
@@ -1202,18 +1248,20 @@ impl App {
         });
 
         batch_byte_edit.new_end_position = self.byte_offset_to_ts_point(max_new_end);
-        let new_total_lines = self.piece_tree.get_line_feed_count() + 1;
-        let new_tree_len = self.piece_tree.get_tree_len();
+        let new_total_lines = self.active_buffer().tree().get_line_feed_count() + 1;
+        let new_tree_len = self.active_buffer().tree().get_tree_len();
 
         let (new_cursor, target_line) = if preserve_line_col {
             let line = orig_line.min(new_total_lines.saturating_sub(1));
-            let line_start = self.piece_tree.get_start_offset_of_a_line(line);
+            let line_start = self.active_buffer().tree().get_start_offset_of_a_line(line);
             let mut line_text = String::new();
-            self.piece_tree.get_line_text(line, &mut line_text);
+            self.active_buffer()
+                .tree()
+                .get_line_text(line, &mut line_text);
             let trimmed = line_text.trim_end_matches(&['\r', '\n'][..]);
             let (prefix, _) = trimmed.unicode_truncate(orig_col);
             let mut cursor = line_start + prefix.len();
-            if !matches!(self.mode, Mode::Insert)
+            if !matches!(self.active_document().mode, Mode::Insert)
                 && cursor == line_start + trimmed.len()
                 && !trimmed.is_empty()
             {
@@ -1242,24 +1290,33 @@ impl App {
         let clamped_top = orig_top_line.min(new_total_lines.saturating_sub(1));
         let new_top_line = get_new_top_line(
             clamped_top as i32,
-            self.window_height as i32,
+            self.active_view().height as i32,
             target_line as i32,
             0,
         );
 
-        self.buffer_start_index = self.piece_tree.get_start_offset_of_a_line(new_top_line);
-        self.top_visible_line = TopVisibleLine {
+        self.active_viewport_mut().buffer_start_index = self
+            .active_buffer()
+            .tree()
+            .get_start_offset_of_a_line(new_top_line);
+        self.active_viewport_mut().top_visible_line = TopVisibleLine {
             pos_into_render_lines: 0,
             hard_line_info: HardLineInfo {
-                start_idx_in_global_buf: self.buffer_start_index,
+                start_idx_in_global_buf: self.active_viewport().buffer_start_index,
                 hard_line_no: new_top_line,
                 pos_into_render_lines: 0,
             },
         };
         self.refresh_content_for_current_visible_window();
-        self.index = new_cursor;
-        while self.index >= self.buffer_start_index + self.buffer.len()
-            && self.top_visible_line.hard_line_info.hard_line_no + self.no_of_hard_lines_queried
+        self.active_view_mut().cursor.index = new_cursor;
+        while self.active_view().cursor.index
+            >= self.active_viewport().buffer_start_index + self.active_viewport().window_text.len()
+            && self
+                .active_viewport()
+                .top_visible_line
+                .hard_line_info
+                .hard_line_no
+                + self.active_viewport().no_of_hard_lines_queried
                 < new_total_lines
         {
             self.request_more_lines();
@@ -1306,7 +1363,7 @@ impl App {
         matches!(action, CodeActionResponse::CodeAction(ca) if ca.is_preferred == Some(true))
     }
     pub(super) fn cancel_pending_code_actions(&mut self) {
-        let cancel_kind = match self.code_actions {
+        let cancel_kind = match self.active_file().code_actions {
             CodeActionUiState::Pending {
                 resolving: false, ..
             } => LspRequestKind::CodeAction,
@@ -1315,12 +1372,12 @@ impl App {
             } => LspRequestKind::CodeActionResolve,
             _ => return,
         };
-        self.code_actions = CodeActionUiState::Closed;
+        self.active_file_mut().code_actions = CodeActionUiState::Closed;
         self.pending_lsp_requests.remove(&cancel_kind);
         if let Some(ref tx) = self.to_lsp_tx {
             let _ = tx.send(ToLspMessage::Cancel(cancel_kind));
         }
-        self.lsp_status_message = None;
+        self.active_file_mut().lsp_status_message = None;
     }
     pub(super) fn handle_lsp_progress(
         &mut self,
@@ -1386,13 +1443,13 @@ impl App {
         let Some(idx) = self
             .documents
             .iter()
-            .position(|doc| doc.document_uri.as_ref() == Some(&uri))
+            .position(|doc| doc.file.document_uri.as_ref() == Some(&uri))
         else {
             return false;
         };
         let active = idx == self.active_document;
         let doc = &mut self.documents[idx];
-        if version.is_some_and(|v| v < doc.document_version) {
+        if version.is_some_and(|v| v < doc.file.document_version) {
             return false;
         }
         diagnostics.sort_by(|a, b| {
@@ -1406,29 +1463,33 @@ impl App {
                         .cmp(&Self::diagnostic_severity_rank(b.severity))
                 })
         });
-        doc.diagnostic_prefix_max_end.clear();
+        doc.file.diagnostic_prefix_max_end.clear();
         let mut max_end = 0u32;
         for diagnostic in &diagnostics {
             max_end = max_end.max(diagnostic.range.end.line);
-            doc.diagnostic_prefix_max_end.push(max_end);
+            doc.file.diagnostic_prefix_max_end.push(max_end);
         }
-        doc.diagnostics = diagnostics;
+        doc.file.diagnostics = diagnostics;
         active
     }
     pub(super) fn first_diagnostic_candidate(&self, line: u32) -> usize {
-        if self.diagnostic_prefix_max_end.len() == self.diagnostics.len() {
-            self.diagnostic_prefix_max_end
+        if self.active_file().diagnostic_prefix_max_end.len()
+            == self.active_file().diagnostics.len()
+        {
+            self.active_file()
+                .diagnostic_prefix_max_end
                 .partition_point(|&max_end| max_end < line)
         } else {
             0
         }
     }
     pub(super) fn jump_to_diagnostic(&mut self, forward: bool) {
-        if self.diagnostics.is_empty() {
+        if self.active_file().diagnostics.is_empty() {
             return;
         }
-        let cursor_offset = self.index;
+        let cursor_offset = self.active_view().cursor.index;
         let targets: Vec<(usize, usize)> = self
+            .active_file()
             .diagnostics
             .iter()
             .map(|d| {
@@ -1459,24 +1520,34 @@ impl App {
         let target_offset = self.lsp_position_to_byte_offset(position);
         self.jump_to_byte_offset(position.line as usize, target_offset);
     }
-    fn jump_to_byte_offset(&mut self, target_line: usize, target_offset: usize) {
-        let target_offset = target_offset.min(self.piece_tree.get_tree_len());
-        let buf_end = self.buffer_start_index + self.buffer.len();
-        if target_offset < self.buffer_start_index || target_offset >= buf_end {
-            let new_top_line = target_line.saturating_sub(self.window_height / 2);
-            self.buffer_start_index = self.piece_tree.get_start_offset_of_a_line(new_top_line);
-            self.top_visible_line = TopVisibleLine {
+    pub(super) fn jump_to_byte_offset(&mut self, target_line: usize, target_offset: usize) {
+        let target_offset = target_offset.min(self.active_buffer().tree().get_tree_len());
+        let buf_end =
+            self.active_viewport().buffer_start_index + self.active_viewport().window_text.len();
+        if target_offset < self.active_viewport().buffer_start_index || target_offset >= buf_end {
+            let new_top_line = target_line.saturating_sub(self.active_view().height / 2);
+            self.active_viewport_mut().buffer_start_index = self
+                .active_buffer()
+                .tree()
+                .get_start_offset_of_a_line(new_top_line);
+            self.active_viewport_mut().top_visible_line = TopVisibleLine {
                 pos_into_render_lines: 0,
                 hard_line_info: HardLineInfo {
-                    start_idx_in_global_buf: self.buffer_start_index,
+                    start_idx_in_global_buf: self.active_viewport().buffer_start_index,
                     hard_line_no: new_top_line,
                     pos_into_render_lines: 0,
                 },
             };
             self.refresh_content_for_current_visible_window();
         }
-        self.index = target_offset;
-        if target_offset < self.top_visible_line.hard_line_info.start_idx_in_global_buf {
+        self.active_view_mut().cursor.index = target_offset;
+        if target_offset
+            < self
+                .active_viewport()
+                .top_visible_line
+                .hard_line_info
+                .start_idx_in_global_buf
+        {
             self.compute_position_from_index_due_to_deletion();
         } else {
             self.compute_position_from_index_due_to_insertion();
@@ -1488,7 +1559,7 @@ impl App {
             self.set_lsp_status("No definition found", MessageType::Info);
             return;
         };
-        let same_document = self.document_uri.as_ref() == Some(&location.uri);
+        let same_document = self.active_file().document_uri.as_ref() == Some(&location.uri);
         if !same_document {
             let uri_str: &str = location.uri.as_ref();
             let Ok(url) = Url::parse(uri_str) else {
@@ -1509,7 +1580,7 @@ impl App {
             }
         }
         self.jump_to_lsp_position(location.range.start);
-        self.lsp_status_message = None;
+        self.active_file_mut().lsp_status_message = None;
     }
     #[allow(deprecated)]
     pub(super) fn handle_lsp_hover(&mut self, hover: Option<Hover>) {
@@ -1552,10 +1623,127 @@ impl App {
             self.set_lsp_status("No documentation available", MessageType::Info);
             return;
         }
-        self.hover_popup = Some(HoverPopupState {
-            documentation,
-            scroll: 0,
-        });
-        self.lsp_status_message = None;
+        let text = (*self.formatted_doc_text_cached(&documentation)).clone();
+        let width = crate::render::max_line_width(&text).clamp(28, 76) + 2;
+        let height = crate::text::TextSource::line_count(&text).clamp(1, 14);
+        self.active_document_mut().hover_popup = Some(FloatingPane::new_read_only(
+            "Documentation",
+            text,
+            width,
+            height,
+            true,
+        ));
+        self.active_file_mut().lsp_status_message = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    fn footer_text(app: &App) -> String {
+        app.build_logs_footer()
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect()
+    }
+
+    #[test]
+    fn transient_status_clears_without_resurfacing_as_stale_log() {
+        let (_tx, rx) = mpsc::channel();
+        let mut app = App::new(
+            "one\ntwo\n",
+            80,
+            24,
+            false,
+            None,
+            "test.txt".to_string(),
+            None,
+            None,
+            rx,
+        );
+        app.compute_line_starts_with_no_wrap();
+        app.set_lsp_status("Saved", MessageType::Info);
+        assert!(app.server_logs.is_empty());
+        assert!(footer_text(&app).contains("Saved"));
+
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE))
+            .unwrap();
+        assert!(app.active_file().lsp_status_message.is_none());
+        assert!(!footer_text(&app).contains("Saved"));
+
+        app.active_document_mut().mode = Mode::Insert;
+        app.set_lsp_status("Saved", MessageType::Info);
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE))
+            .unwrap();
+        assert!(app.active_file().lsp_status_message.is_none());
+        assert!(!footer_text(&app).contains("Saved"));
+    }
+
+    #[test]
+    fn server_logs_expire_and_do_not_leak_across_documents() {
+        let dir = std::env::temp_dir().join(format!(
+            "tuixt-server-log-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = dir.join("first.txt");
+        let second = dir.join("second.txt");
+        std::fs::write(&first, "first\n").unwrap();
+        std::fs::write(&second, "second\n").unwrap();
+
+        let (_tx, rx) = mpsc::channel();
+        let mut app = App::new(
+            "first\n",
+            80,
+            24,
+            false,
+            None,
+            first.to_string_lossy().to_string(),
+            None,
+            None,
+            rx,
+        );
+        app.compute_line_starts_with_no_wrap();
+        let first_id = app.active_document().buffer_id;
+        app.push_server_log(ServerLog::new("first-file log", MessageType::Info));
+        assert!(footer_text(&app).contains("first-file log"));
+        let deadline = app
+            .pending_server_log_expiry()
+            .expect("fresh log should schedule an expiry redraw");
+        assert!(deadline > Instant::now());
+
+        app.open_file_in_tab(&second.to_string_lossy(), false)
+            .unwrap();
+        assert!(!footer_text(&app).contains("first-file log"));
+        assert!(app.latest_visible_server_log().is_none());
+        assert!(app.pending_server_log_expiry().is_none());
+
+        app.push_server_log(ServerLog::new("second-file log", MessageType::Info));
+        assert!(footer_text(&app).contains("second-file log"));
+
+        app.switch_tab(0);
+        let first_footer = footer_text(&app);
+        assert!(first_footer.contains("first-file log"));
+        assert!(!first_footer.contains("second-file log"));
+
+        let now = Instant::now();
+        for log in &mut app.server_logs {
+            if log.document_id == Some(first_id) {
+                log.received_at = now - SERVER_LOG_TTL - Duration::from_millis(1);
+            }
+        }
+        assert!(app.latest_visible_server_log().is_none());
+        assert!(!footer_text(&app).contains("first-file log"));
+        assert!(app.pending_server_log_expiry().is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

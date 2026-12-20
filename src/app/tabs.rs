@@ -33,7 +33,7 @@ impl App {
         if self.documents.is_empty() || !self.lsp_handles.is_empty() {
             return;
         }
-        if language_id_for_path(&self.file_path) != Some("rust") {
+        if language_id_for_path(&self.active_file().file_path) != Some("rust") {
             return;
         }
         let Some(mut starter) = self.lsp_starter.take() else {
@@ -45,13 +45,17 @@ impl App {
 
     pub(super) fn reset_active_transient_state(&mut self) {
         if let Some(doc) = self.documents.get_mut(self.active_document) {
-            doc.completion = CompletionUiState::Closed;
-            doc.code_actions = CodeActionUiState::Closed;
-            doc.formatting_pending_version = None;
-            doc.completion_resolve_started_at = None;
-            doc.completion_popup_inner_width = None;
+            doc.file.completion = CompletionUiState::Closed;
+            doc.file.code_actions = CodeActionUiState::Closed;
+            doc.file.formatting_pending_version = None;
+            doc.file.completion_resolve_started_at = None;
+            doc.file.completion_popup_inner_width = None;
+            doc.file.lsp_status_message = None;
             doc.pending_operator = None;
             doc.hover_popup = None;
+            doc.help_popup = None;
+            doc.keymap.clear();
+            doc.search_input = None;
         }
         let kinds = [
             LspRequestKind::Completion,
@@ -77,7 +81,7 @@ impl App {
         }
         let expected_w = self.terminal_width.saturating_sub(5) as usize;
         let expected_h = self.terminal_height.saturating_sub(5) as usize;
-        if self.window_width != expected_w || self.window_height != expected_h {
+        if self.active_view().width != expected_w || self.active_view().height != expected_h {
             let w = self.terminal_width;
             let h = self.terminal_height;
             self.handle_resize(w, h);
@@ -117,7 +121,7 @@ impl App {
     fn find_tab_by_identity(&self, identity: &PathBuf) -> Option<usize> {
         self.documents
             .iter()
-            .position(|doc| file_identity(&doc.file_path) == *identity)
+            .position(|doc| file_identity(&doc.file.file_path) == *identity)
     }
 
     pub(super) fn open_file_in_tab(
@@ -145,9 +149,7 @@ impl App {
         }
         let content = match fs::read_to_string(&disk_path) {
             Ok(content) => content,
-            Err(err) if err.kind() == io::ErrorKind::NotFound && create_if_missing => {
-                String::new()
-            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound && create_if_missing => String::new(),
             Err(err) => return Err(err),
         };
 
@@ -164,18 +166,26 @@ impl App {
         let wrap = self
             .documents
             .get(self.active_document)
-            .map(|doc| doc.wrap)
+            .map(|doc| doc.view.wrap)
             .unwrap_or(true);
-        let doc = Document::new(
-            &content,
-            self.content_window_width(),
-            self.content_window_height(),
-            wrap,
-            parser,
-            path.to_string(),
-            highlights_query,
-            highlight_styles,
-        );
+        let buffer_id = self
+            .buffers
+            .insert(crate::buffer::Buffer::editable(path.to_string(), &content));
+        let doc = {
+            let buffer = self.buffers.get(buffer_id).expect("buffer was inserted");
+            Document::new(
+                buffer_id,
+                buffer.text(),
+                &content,
+                self.content_window_width(),
+                self.content_window_height(),
+                wrap,
+                parser,
+                path.to_string(),
+                highlights_query,
+                highlight_styles,
+            )
+        };
 
         if !self.documents.is_empty() {
             self.reset_active_transient_state();
@@ -183,7 +193,7 @@ impl App {
         self.documents.push(doc);
         self.active_document = self.documents.len() - 1;
         self.screen = Screen::Editor;
-        if self.wrap {
+        if self.active_view().wrap {
             self.compute_line_starts_with_wrap();
         } else {
             self.compute_line_starts_with_no_wrap();
@@ -197,7 +207,7 @@ impl App {
         if self.documents.is_empty() {
             return;
         }
-        if self.dirty {
+        if self.active_buffer().is_dirty() {
             self.close_tab_confirm = true;
         } else {
             self.close_current_tab();
@@ -234,7 +244,8 @@ impl App {
         self.lsp_did_close();
         self.reset_active_transient_state();
         let removed = self.active_document.min(self.documents.len() - 1);
-        self.documents.remove(removed);
+        let removed_doc = self.documents.remove(removed);
+        self.buffers.remove(removed_doc.buffer_id);
         if self.documents.is_empty() {
             self.screen = Screen::Init;
             self.active_document = 0;
@@ -247,5 +258,61 @@ impl App {
         self.active_document = removed.min(self.documents.len() - 1);
         self.sync_active_document_size();
         self.lsp_did_open();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    #[test]
+    fn tabs_store_and_remove_buffers_by_id() {
+        let dir = std::env::temp_dir().join(format!(
+            "tuixt-buffer-store-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = dir.join("a.txt");
+        let second = dir.join("b.txt");
+        std::fs::write(&first, "aaa\n").unwrap();
+        std::fs::write(&second, "bbb\n").unwrap();
+
+        let (_tx, rx) = mpsc::channel();
+        let mut app = App::new(
+            "aaa\n",
+            80,
+            24,
+            false,
+            None,
+            first.to_string_lossy().to_string(),
+            None,
+            None,
+            rx,
+        );
+        app.compute_line_starts_with_no_wrap();
+        assert_eq!(app.buffers.len(), 1);
+        let first_id = app.documents[0].buffer_id;
+        assert_eq!(app.active_buffer().title(), first.to_string_lossy());
+
+        app.open_file_in_tab(&second.to_string_lossy(), false)
+            .unwrap();
+        assert_eq!(app.buffers.len(), 2);
+        let second_id = app.documents[1].buffer_id;
+        assert_ne!(first_id, second_id);
+        assert_eq!(app.active_buffer().title(), second.to_string_lossy());
+        assert_eq!(app.active_buffer().text().to_text(), "bbb\n");
+
+        app.close_current_tab();
+        assert_eq!(app.documents.len(), 1);
+        assert_eq!(app.buffers.len(), 1);
+        assert!(app.buffers.get(second_id).is_none());
+        assert_eq!(app.active_buffer().text().to_text(), "aaa\n");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
