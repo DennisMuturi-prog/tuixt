@@ -55,7 +55,10 @@ fn main() -> Result<(),Box<dyn Error>>{
         let root_path = find_rust_project_root(&start);
         let root_uri = root_path.as_deref().and_then(path_to_uri);
         let lsp_handle = start_rust_lsp(root_uri, String::new(), lsp_ui_event_tx);
-        let (parser, highlights_query, highlights_styles) = rust_syntax_highlighting_setup();
+        let (parser, highlights_query, highlights_styles) =
+            rust_syntax_highlighting_setup().map_or((None, None, None), |(parser, query, styles)| {
+                (Some(parser), Some(query), Some(styles))
+            });
         (parser, highlights_query, highlights_styles, Some(lsp_handle))
     } else {
         (None, None, None, None)
@@ -84,7 +87,7 @@ fn main() -> Result<(),Box<dyn Error>>{
     let mut app = App::new(
         &file_contents,
         (initial_window_width - 5) as usize,
-        (initial_window_height - 6) as usize,
+        (initial_window_height - 5) as usize,
         true,
         parser,
         file_path,

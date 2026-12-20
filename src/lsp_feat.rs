@@ -1,6 +1,6 @@
 use lsp_server::{Notification, Response};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LspRequestKind {
     Completion,
     CompletionResolve,
@@ -15,6 +15,7 @@ pub enum ToLspMessage {
         method: String,
         params: serde_json::Value,
         kind: LspRequestKind,
+        token: u64,
     },
     Cancel(LspRequestKind),
     Response(Response),

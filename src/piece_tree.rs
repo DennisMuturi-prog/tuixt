@@ -1,5 +1,9 @@
-use core::panic;
-use std::{cmp::min, ops::Deref, rc::Rc};
+use std::{
+    cmp::min,
+    collections::{HashMap, HashSet, VecDeque},
+    ops::Deref,
+    rc::Rc,
+};
 
 #[derive(Debug)]
 pub struct PieceTree {
@@ -8,17 +12,22 @@ pub struct PieceTree {
     add: String,
     add_line_starts: Vec<usize>,
     root: Option<Rc<Node>>,
-    undo_stack: Vec<Option<Rc<Node>>>,
-    redo_stack: Vec<Option<Rc<Node>>>,
+    undo_stack: VecDeque<Option<Rc<Node>>>,
+    redo_stack: VecDeque<Option<Rc<Node>>>,
     black_leaf: Rc<Node>,
     double_black_leaf: Rc<Node>,
     last_change_in_buffer: BufferPosition,
+    add_compaction_threshold: usize,
+    batch_edit_depth: usize,
 }
 impl Default for PieceTree {
     fn default() -> Self {
         Self::new("")
     }
 }
+
+pub const MAX_UNDO_HISTORY: usize = 10_000;
+const MAX_ADD_BUFFER_BYTES: usize = 8 * 1024 * 1024;
 impl PieceTree {
     pub fn new(original_content: &str) -> Self {
         if original_content.is_empty() {
@@ -26,13 +35,15 @@ impl PieceTree {
                 original: String::new(),
                 add: String::new(),
                 root: None,
-                undo_stack: Vec::new(),
-                redo_stack: Vec::new(),
+                undo_stack: VecDeque::new(),
+                redo_stack: VecDeque::new(),
                 original_line_starts: Vec::new(),
                 add_line_starts: vec![0],
                 double_black_leaf: Rc::new(Node::new_double_black_leaf()),
                 black_leaf: Rc::new(Node::new_black_leaf()),
                 last_change_in_buffer: BufferPosition::default(),
+                add_compaction_threshold: MAX_ADD_BUFFER_BYTES,
+                batch_edit_depth: 0,
             }
         } else {
             let mut original_line_starts = Vec::new();
@@ -62,11 +73,13 @@ impl PieceTree {
                 original,
                 add: String::new(),
                 root,
-                undo_stack: Vec::new(),
-                redo_stack: Vec::new(),
+                undo_stack: VecDeque::new(),
+                redo_stack: VecDeque::new(),
                 black_leaf,
                 double_black_leaf: Rc::new(Node::new_double_black_leaf()),
                 last_change_in_buffer: BufferPosition::default(),
+                add_compaction_threshold: MAX_ADD_BUFFER_BYTES,
+                batch_edit_depth: 0,
                 original_line_starts,
                 add_line_starts: vec![0],
             }
@@ -82,6 +95,12 @@ impl PieceTree {
         match self.root.as_ref() {
             Some(root) => root.subtree_line_feed_count,
             None => 0,
+        }
+    }
+    fn buffer_and_lines(&self, buffer_type: BufferType) -> (&str, &[usize]) {
+        match buffer_type {
+            BufferType::Original => (&self.original, &self.original_line_starts),
+            BufferType::Add => (&self.add, &self.add_line_starts),
         }
     }
     pub fn get_text(&self, content: &mut String) {
@@ -103,10 +122,9 @@ impl PieceTree {
             if start_index >= root_node.subtree_len {
                 return &[];
             }
-            let content_str = self.bytes_for_node_at_offset_helper(root_node, start_index);
-            return content_str.as_bytes();
+            self.bytes_for_node_at_offset_helper(root_node, start_index)
         } else {
-            return &[];
+            &[]
         }
     }
     pub fn get_line_text(&self, line_number: usize, content: &mut String) {
@@ -118,14 +136,7 @@ impl PieceTree {
             let mut has_next = self.next(&mut descent_to_line.path);
             let mut current_node = Self::last(&descent_to_line.path);
             while has_next {
-                let buffer = match current_node.buffer_type {
-                    BufferType::Original => &self.original,
-                    BufferType::Add => &self.add,
-                };
-                let line_starts = match current_node.buffer_type {
-                    BufferType::Original => &self.original_line_starts,
-                    BufferType::Add => &self.add_line_starts,
-                };
+                let (buffer, line_starts) = self.buffer_and_lines(current_node.buffer_type);
                 if current_node.line_feed_count == 0 {
                     let line_start =
                         line_starts[current_node.start.line] + current_node.start.column;
@@ -166,14 +177,7 @@ impl PieceTree {
                 dest = current_node;
                 current_node = current_node.left.as_ref().unwrap().deref();
             }
-            let buffer = match dest.buffer_type {
-                BufferType::Original => &self.original,
-                BufferType::Add => &self.add,
-            };
-            let line_starts = match dest.buffer_type {
-                BufferType::Original => &self.original_line_starts,
-                BufferType::Add => &self.add_line_starts,
-            };
+            let (buffer, line_starts) = self.buffer_and_lines(dest.buffer_type);
             if dest.line_feed_count == 0 {
                 let line_start = line_starts[dest.start.line] + dest.start.column;
                 let line_end = line_starts[dest.end.line] + dest.end.column;
@@ -205,14 +209,7 @@ impl PieceTree {
             {
                 let offset_in_node = line_number - current_node.left_subtree_line_feed_count;
                 let line = current_node.start.line + offset_in_node;
-                let buffer = match current_node.buffer_type {
-                    BufferType::Original => &self.original,
-                    BufferType::Add => &self.add,
-                };
-                let line_starts = match current_node.buffer_type {
-                    BufferType::Original => &self.original_line_starts,
-                    BufferType::Add => &self.add_line_starts,
-                };
+                let (buffer, line_starts) = self.buffer_and_lines(current_node.buffer_type);
                 if line_number
                     < current_node.left_subtree_line_feed_count + current_node.line_feed_count
                 {
@@ -296,6 +293,9 @@ impl PieceTree {
         start_offset
     }
     pub fn get_lines_text(&self, start_line_num: usize, num_of_lines: usize, content: &mut String) {
+        if num_of_lines == 0 {
+            return;
+        }
         if let Some(root_node) = self.root.as_ref() {
             let total_lines = root_node.subtree_line_feed_count + 1; // +1 for the last unterminated line
             if start_line_num >= total_lines {
@@ -344,14 +344,7 @@ impl PieceTree {
         if start_line_num
             <= current_node.left_subtree_line_feed_count + current_node.line_feed_count
         {
-            let buffer = match current_node.buffer_type {
-                BufferType::Original => &self.original,
-                BufferType::Add => &self.add,
-            };
-            let line_starts = match current_node.buffer_type {
-                BufferType::Original => &self.original_line_starts,
-                BufferType::Add => &self.add_line_starts,
-            };
+            let (buffer, line_starts) = self.buffer_and_lines(current_node.buffer_type);
             let offset_in_node = start_line_num - current_node.left_subtree_line_feed_count;
             let start_offset = if offset_in_node == 0 {
                 line_starts[current_node.start.line] + current_node.start.column
@@ -421,7 +414,7 @@ impl PieceTree {
         }
         if index < current_node.left_subtree_len + current_node.length {
             let offset_in_node = index - current_node.left_subtree_len;
-            let section_added_to_content;
+            let requested_len_in_node = min(current_node.length - offset_in_node, length);
             let content_str = match current_node.buffer_type {
                 BufferType::Original => {
                     let start_offset = self.original_line_starts[current_node.start.line]
@@ -431,9 +424,8 @@ impl PieceTree {
                         .floor_char_boundary(start_offset + offset_in_node);
                     let end = self
                         .original
-                        .ceil_char_boundary(start_offset + offset_in_node + length);
+                        .ceil_char_boundary(start_offset + offset_in_node + requested_len_in_node);
                     let end = min(end, start_offset + current_node.length);
-                    section_added_to_content = end - start;
                     &self.original[start..end]
                 }
                 BufferType::Add => {
@@ -442,19 +434,16 @@ impl PieceTree {
                     let start = self.add.floor_char_boundary(start_offset + offset_in_node);
                     let end = self
                         .add
-                        .ceil_char_boundary(start_offset + offset_in_node + length);
-
+                        .ceil_char_boundary(start_offset + offset_in_node + requested_len_in_node);
                     let end = min(end, start_offset + current_node.length);
-
-                    section_added_to_content = end - start;
                     &self.add[start..end]
                 }
             };
             content.push_str(content_str);
-            if length <= section_added_to_content {
+            if length <= requested_len_in_node {
                 return;
             }
-            length -= section_added_to_content;
+            length -= requested_len_in_node;
             index = current_node.left_subtree_len + current_node.length;
         }
         if length == 0 {
@@ -470,15 +459,27 @@ impl PieceTree {
             self.get_sub_text_helper(current_node.right.as_ref().unwrap(), content, index, length);
         }
     }
+    fn push_undo(&mut self, node: Option<Rc<Node>>) {
+        if self.undo_stack.len() >= MAX_UNDO_HISTORY {
+            self.undo_stack.pop_front();
+        }
+        self.undo_stack.push_back(node);
+    }
+    fn push_redo(&mut self, node: Option<Rc<Node>>) {
+        if self.redo_stack.len() >= MAX_UNDO_HISTORY {
+            self.redo_stack.pop_front();
+        }
+        self.redo_stack.push_back(node);
+    }
     pub fn undo(&mut self) {
-        if let Some(replacement_root) = self.undo_stack.pop() {
-            self.redo_stack.push(self.root.clone());
+        if let Some(replacement_root) = self.undo_stack.pop_back() {
+            self.push_redo(self.root.clone());
             self.root = replacement_root;
         };
     }
     pub fn redo(&mut self) {
-        if let Some(replacement_root) = self.redo_stack.pop() {
-            self.undo_stack.push(self.root.clone());
+        if let Some(replacement_root) = self.redo_stack.pop_back() {
+            self.push_undo(self.root.clone());
             self.root = replacement_root;
         };
     }
@@ -486,16 +487,161 @@ impl PieceTree {
     /// Applies multiple edits (e.g. LSP formatting or code actions) as a single undo step.
     pub fn batch_edit<F: FnOnce(&mut Self)>(&mut self, f: F) {
         let saved_root = self.root.clone();
-        let saved_undo_len = self.undo_stack.len();
+        let saved_undo_stack = self.undo_stack.clone();
         let saved_last_change = self.last_change_in_buffer;
+        let saved_add_len = self.add.len();
+        self.batch_edit_depth += 1;
         f(self);
-        if self.undo_stack.len() > saved_undo_len {
-            self.undo_stack.truncate(saved_undo_len);
-            self.undo_stack.push(saved_root);
+        self.batch_edit_depth -= 1;
+        let root_changed = match (&saved_root, &self.root) {
+            (Some(a), Some(b)) => !Rc::ptr_eq(a, b),
+            (None, None) => false,
+            _ => true,
+        };
+        if root_changed {
+            // Discard any intermediate undo entries produced inside the batch
+            // (even when the history cap evicted older entries during `f`) and
+            // record the pre-batch state as the single undo step.
+            self.undo_stack = saved_undo_stack;
+            self.push_undo(saved_root);
             self.redo_stack.clear();
-        } else {
+        } else if self.add.len() == saved_add_len {
             self.last_change_in_buffer = saved_last_change;
         }
+        self.maybe_compact_add();
+    }
+
+    fn maybe_compact_add(&mut self) {
+        if self.batch_edit_depth > 0 || self.add.len() < self.add_compaction_threshold {
+            return;
+        }
+        self.compact_add_buffer();
+        self.add_compaction_threshold = MAX_ADD_BUFFER_BYTES.max(self.add.len().saturating_mul(2));
+    }
+
+    /// Reclaims unreachable bytes from the append-only `add` buffer by compacting
+    /// every Add piece referenced by the current tree and undo/redo history.
+    fn compact_add_buffer(&mut self) {
+        let black_leaf = self.black_leaf.clone();
+        let double_black_leaf = self.double_black_leaf.clone();
+        let mut intervals: Vec<(usize, usize)> = Vec::new();
+        let mut visited: HashSet<*const Node> = HashSet::new();
+        let mut stack: Vec<Rc<Node>> = Vec::new();
+        if let Some(root) = self.root.as_ref() {
+            stack.push(root.clone());
+        }
+        stack.extend(self.undo_stack.iter().flatten().cloned());
+        stack.extend(self.redo_stack.iter().flatten().cloned());
+
+        while let Some(node) = stack.pop() {
+            if Rc::ptr_eq(&node, &black_leaf) || Rc::ptr_eq(&node, &double_black_leaf) {
+                continue;
+            }
+            if !visited.insert(Rc::as_ptr(&node)) {
+                continue;
+            }
+            if node.buffer_type == BufferType::Add && node.length > 0 {
+                let start = self.add_line_starts[node.start.line] + node.start.column;
+                let end = self.add_line_starts[node.end.line] + node.end.column;
+                if start < end {
+                    intervals.push((start, end));
+                }
+            }
+            if let Some(left) = node.left.as_ref() {
+                stack.push(left.clone());
+            }
+            if let Some(right) = node.right.as_ref() {
+                stack.push(right.clone());
+            }
+        }
+
+        if intervals.is_empty() {
+            self.add.clear();
+            self.add_line_starts.clear();
+            self.add_line_starts.push(0);
+            self.last_change_in_buffer = BufferPosition::default();
+            return;
+        }
+
+        intervals.sort_unstable();
+        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(intervals.len());
+        for (start, end) in intervals {
+            if let Some(last) = merged.last_mut()
+                && start <= last.1
+            {
+                last.1 = last.1.max(end);
+                continue;
+            }
+            merged.push((start, end));
+        }
+
+        let total_bytes: usize = merged.iter().map(|(start, end)| end - start).sum();
+        let mut new_add = String::with_capacity(total_bytes);
+        let mut new_line_starts = vec![0usize];
+        let mut segments = Vec::with_capacity(merged.len());
+        for (old_start, old_end) in merged {
+            let new_start = new_add.len();
+            let slice = &self.add[old_start..old_end];
+            new_add.push_str(slice);
+            find_line_starts(slice, new_start, &mut new_line_starts);
+            segments.push((old_start, old_end, new_start));
+        }
+
+        let old_line_starts = std::mem::take(&mut self.add_line_starts);
+        let old_last_change = self.last_change_in_buffer;
+        let old_last_offset = old_line_starts.get(old_last_change.line).and_then(|start| {
+            let offset = start.checked_add(old_last_change.column)?;
+            (offset <= self.add.len()).then_some(offset)
+        });
+        let new_last_change = old_last_offset
+            .map(|offset| {
+                position_for_offset(&new_line_starts, map_compacted_offset(&segments, offset))
+            })
+            .unwrap_or_default();
+
+        let mut memo: HashMap<*const Node, Rc<Node>> = HashMap::new();
+        let mut rewrite = |node: &Rc<Node>| {
+            rewrite_node_for_compaction(
+                node,
+                &black_leaf,
+                &double_black_leaf,
+                &old_line_starts,
+                &segments,
+                &new_line_starts,
+                &mut memo,
+            )
+        };
+        let new_root = self.root.as_ref().map(&mut rewrite);
+        let mut new_undo = VecDeque::with_capacity(self.undo_stack.len());
+        for entry in self.undo_stack.iter() {
+            new_undo.push_back(entry.as_ref().map(&mut rewrite));
+        }
+        let mut new_redo = VecDeque::with_capacity(self.redo_stack.len());
+        for entry in self.redo_stack.iter() {
+            new_redo.push_back(entry.as_ref().map(&mut rewrite));
+        }
+
+        self.add = new_add;
+        self.add_line_starts = new_line_starts;
+        self.root = new_root;
+        self.undo_stack = new_undo;
+        self.redo_stack = new_redo;
+        self.last_change_in_buffer = new_last_change;
+    }
+
+    #[cfg(test)]
+    pub fn compact_add_for_test(&mut self) {
+        self.compact_add_buffer();
+    }
+
+    #[cfg(test)]
+    pub fn add_buffer_len(&self) -> usize {
+        self.add.len()
+    }
+
+    #[cfg(test)]
+    pub fn force_compact_add_threshold(&mut self, threshold: usize) {
+        self.add_compaction_threshold = threshold;
     }
 
     fn in_order_traversal(&self, node: &Node, content: &mut String) {
@@ -605,7 +751,7 @@ impl PieceTree {
             path,
         }
     }
-    fn bytes_for_node_at_offset_helper<'a>(&'a self, root: &Node, offset: usize) -> &'a str {
+    fn bytes_for_node_at_offset_helper<'a>(&'a self, root: &Node, offset: usize) -> &'a [u8] {
         let mut offset = offset;
         let mut current_node = root;
         let black_leaf = &self.black_leaf;
@@ -614,7 +760,7 @@ impl PieceTree {
             if offset < current_node.left_subtree_len {
                 let candidate_next_node = current_node.left.as_ref().unwrap();
                 if Rc::ptr_eq(candidate_next_node, black_leaf) {
-                    offset_in_node = offset;
+                    offset_in_node = offset.min(current_node.length);
                     break;
                 } else {
                     current_node = candidate_next_node;
@@ -626,7 +772,7 @@ impl PieceTree {
             } else {
                 let candidate_next_node = current_node.right.as_ref().unwrap();
                 if Rc::ptr_eq(candidate_next_node, black_leaf) {
-                    offset_in_node = offset;
+                    offset_in_node = offset.min(current_node.length);
                     break;
                 } else {
                     offset -= current_node.left_subtree_len + current_node.length;
@@ -634,14 +780,14 @@ impl PieceTree {
                 }
             }
         }
-        let content_str = match current_node.buffer_type {
+        match current_node.buffer_type {
             BufferType::Original => {
                 let start_offset = self.original_line_starts[current_node.start.line]
                     + current_node.start.column
                     + offset_in_node;
                 let end_offset =
                     self.original_line_starts[current_node.end.line] + current_node.end.column;
-                &self.original[start_offset..end_offset]
+                &self.original.as_bytes()[start_offset..end_offset]
             }
             BufferType::Add => {
                 let start_offset = self.add_line_starts[current_node.start.line]
@@ -649,10 +795,9 @@ impl PieceTree {
                     + offset_in_node;
                 let end_offset =
                     self.add_line_starts[current_node.end.line] + current_node.end.column;
-                &self.add[start_offset..end_offset]
+                &self.add.as_bytes()[start_offset..end_offset]
             }
-        };
-        content_str
+        }
     }
     fn insert_at(&self, current_node: &Node, offset: usize, node_to_insert: Rc<Node>) -> Rc<Node> {
         if std::ptr::eq(current_node, self.black_leaf.deref()) {
@@ -806,14 +951,7 @@ impl PieceTree {
                 start_offset,
             ),
         };
-        let buffer = match node.buffer_type {
-            BufferType::Original => &self.original,
-            BufferType::Add => &self.add,
-        };
-        let line_starts = match node.buffer_type {
-            BufferType::Original => &self.original_line_starts,
-            BufferType::Add => &self.add_line_starts,
-        };
+        let (buffer, line_starts) = self.buffer_and_lines(node.buffer_type);
         let line_feed_count = calculate_line_feed_count(buffer, line_starts, start, node.end);
 
         NodeInfo {
@@ -847,14 +985,7 @@ impl PieceTree {
                 end_offset,
             ),
         };
-        let buffer = match node.buffer_type {
-            BufferType::Original => &self.original,
-            BufferType::Add => &self.add,
-        };
-        let line_starts = match node.buffer_type {
-            BufferType::Original => &self.original_line_starts,
-            BufferType::Add => &self.add_line_starts,
-        };
+        let (buffer, line_starts) = self.buffer_and_lines(node.buffer_type);
         let line_feed_count = calculate_line_feed_count(buffer, line_starts, node.start, end);
         NodeInfo {
             start: node.start,
@@ -878,23 +1009,16 @@ impl PieceTree {
         let end = match node.buffer_type {
             BufferType::Original => find_nearest_start_and_column_in_it(
                 &self.original_line_starts,
-                node.start.line,
+                node.end.line,
                 end_offset,
             ),
             BufferType::Add => find_nearest_start_and_column_in_it(
                 &self.add_line_starts,
-                node.start.line,
+                node.end.line,
                 end_offset,
             ),
         };
-        let buffer = match node.buffer_type {
-            BufferType::Original => &self.original,
-            BufferType::Add => &self.add,
-        };
-        let line_starts = match node.buffer_type {
-            BufferType::Original => &self.original_line_starts,
-            BufferType::Add => &self.add_line_starts,
-        };
+        let (buffer, line_starts) = self.buffer_and_lines(node.buffer_type);
         let line_feed_count = calculate_line_feed_count(buffer, line_starts, node.start, end);
         NodeInfo {
             start: node.start,
@@ -942,7 +1066,7 @@ impl PieceTree {
                 return;
             }
             let length = length.min(root_node.subtree_len - offset);
-            self.undo_stack.push(Some(root_node.clone()));
+            self.push_undo(Some(root_node.clone()));
             self.redo_stack.clear();
             if offset == 0 && length >= root_node.subtree_len {
                 self.root = None;
@@ -957,51 +1081,76 @@ impl PieceTree {
             if std::ptr::eq(start_piece, end_piece) {
                 if start_node_pos.remainder == 0 && end_node_pos.remainder == start_piece.length {
                     let new_root = self.delete_at(root_node_deref, offset);
-                    self.root = Some(self.blacken(new_root));
+                    self.set_root_from(new_root);
                 } else if start_node_pos.remainder == 0
                     && end_node_pos.remainder < start_piece.length
                 {
                     let snapped_remainder =
                         self.get_correct_ending_boundary(end_piece, end_node_pos.remainder);
                     let suffix = self.shrink_piece_to_suffix(start_piece, snapped_remainder);
-                    let new_root =
-                        Self::replace_at(root_node_deref, start_node_pos.start_offset, suffix);
-                    self.root = Some(new_root);
+                    if suffix.length == 0 {
+                        let new_root = self.delete_at(root_node_deref, start_node_pos.start_offset);
+                        self.set_root_from(new_root);
+                    } else {
+                        let new_root =
+                            Self::replace_at(root_node_deref, start_node_pos.start_offset, suffix);
+                        self.root = Some(new_root);
+                    }
                 } else if start_node_pos.remainder > 0
                     && end_node_pos.remainder == start_piece.length
                 {
                     let snapped_remainder =
                         self.get_correct_starting_boundary(start_piece, start_node_pos.remainder);
                     let prefix = self.shrink_piece_to_prefix(start_piece, snapped_remainder);
-                    let new_root =
-                        Self::replace_at(root_node_deref, start_node_pos.start_offset, prefix);
-                    self.root = Some(new_root);
+                    if prefix.length == 0 {
+                        let new_root = self.delete_at(root_node_deref, start_node_pos.start_offset);
+                        self.set_root_from(new_root);
+                    } else {
+                        let new_root =
+                            Self::replace_at(root_node_deref, start_node_pos.start_offset, prefix);
+                        self.root = Some(new_root);
+                    }
                 } else {
                     let snapped_remainder_start =
                         self.get_correct_starting_boundary(start_piece, start_node_pos.remainder);
                     let prefix = self.shrink_piece_to_prefix(start_piece, snapped_remainder_start);
-                    let new_root =
-                        Self::replace_at(root_node_deref, start_node_pos.start_offset, prefix);
-
                     let snapped_remainder_end =
                         self.get_correct_ending_boundary(end_piece, end_node_pos.remainder);
                     let suffix_info = self.shrink_piece_to_suffix(end_piece, snapped_remainder_end);
-                    let suffix = Rc::new(Node::new(
-                        suffix_info.start,
-                        suffix_info.end,
-                        suffix_info.line_feed_count,
-                        suffix_info.length,
-                        start_piece.buffer_type,
-                        Color::Red,
-                        Some(self.black_leaf.clone()),
-                        Some(self.black_leaf.clone()),
-                    ));
-                    let new_root = self.insert_at(
-                        new_root.deref(),
-                        start_node_pos.start_offset + snapped_remainder_start,
-                        suffix,
-                    );
-                    self.root = Some(self.blacken(new_root));
+                    if prefix.length == 0 && suffix_info.length == 0 {
+                        let new_root = self.delete_at(root_node_deref, start_node_pos.start_offset);
+                        self.set_root_from(new_root);
+                    } else if prefix.length == 0 {
+                        let new_root = Self::replace_at(
+                            root_node_deref,
+                            start_node_pos.start_offset,
+                            suffix_info,
+                        );
+                        self.root = Some(new_root);
+                    } else if suffix_info.length == 0 {
+                        let new_root =
+                            Self::replace_at(root_node_deref, start_node_pos.start_offset, prefix);
+                        self.root = Some(new_root);
+                    } else {
+                        let new_root =
+                            Self::replace_at(root_node_deref, start_node_pos.start_offset, prefix);
+                        let suffix = Rc::new(Node::new(
+                            suffix_info.start,
+                            suffix_info.end,
+                            suffix_info.line_feed_count,
+                            suffix_info.length,
+                            start_piece.buffer_type,
+                            Color::Red,
+                            Some(self.black_leaf.clone()),
+                            Some(self.black_leaf.clone()),
+                        ));
+                        let new_root = self.insert_at(
+                            new_root.deref(),
+                            start_node_pos.start_offset + snapped_remainder_start,
+                            suffix,
+                        );
+                        self.set_root_from(new_root);
+                    }
                 }
             } else {
                 let snapped_remainder =
@@ -1023,17 +1172,15 @@ impl PieceTree {
                     Self::replace_at(root_node_deref, end_node_pos.start_offset, right)
                 };
 
-                let mut i = between.len() as i32 - 1;
-                while i >= 0 {
-                    new_root = self.blacken(self.delete_at(new_root.deref(), between[i as usize]));
-                    i -= 1;
+                for &at in between.iter().rev() {
+                    new_root = self.blacken(self.delete_at(new_root.deref(), at));
                 }
-                new_root = if left.length == 0 {
-                    self.blacken(self.delete_at(new_root.deref(), start_node_pos.start_offset))
+                let final_root = if left.length == 0 {
+                    self.delete_at(new_root.deref(), start_node_pos.start_offset)
                 } else {
                     Self::replace_at(new_root.deref(), start_node_pos.start_offset, left)
                 };
-                self.root = Some(self.blacken(new_root));
+                self.set_root_from(final_root);
             }
         }
     }
@@ -1144,61 +1291,91 @@ impl PieceTree {
             return;
         }
         if let Some(root_node) = self.root.take() {
-            self.undo_stack.push(Some(root_node.clone()));
+            let offset = offset.min(root_node.subtree_len);
+            self.push_undo(Some(root_node.clone()));
             self.redo_stack.clear();
 
             let root_node_deref = root_node.deref();
-            let node_to_insert = self.pre_insert(content);
             let node_position = self.node_at(root_node_deref, offset);
             let piece = Self::last(&node_position.path);
-            if piece.end == self.last_change_in_buffer
+            let can_coalesce = piece.buffer_type == BufferType::Add
+                && piece.end == self.last_change_in_buffer
                 && node_position.start_offset + piece.length == offset
-                && piece.buffer_type == BufferType::Add
-            {
+                && self.add_line_starts[piece.end.line] + piece.end.column == self.add.len();
+            if can_coalesce {
+                find_line_starts(content, self.add.len(), &mut self.add_line_starts);
+                self.add.push_str(content);
                 let replacement = self.expand_piece(piece, content.len());
                 self.last_change_in_buffer = replacement.end;
                 let new_root =
                     Self::replace_at(root_node_deref, node_position.start_offset, replacement);
                 self.root = Some(self.blacken(new_root));
+                self.maybe_compact_add();
                 return;
             }
+            let node_to_insert = self.pre_insert(content);
             if node_position.start_offset + piece.length > offset
                 && offset != node_position.start_offset
             {
                 let snapped_remainder =
                     self.get_correct_starting_boundary(piece, node_position.remainder);
-                let first_part = self.shrink_piece_to_prefix(piece, snapped_remainder);
-                let new_root =
-                    Self::replace_at(root_node_deref, node_position.start_offset, first_part);
+                if snapped_remainder == 0 {
+                    self.last_change_in_buffer = node_to_insert.end;
+                    let new_root =
+                        self.insert_at(root_node_deref, node_position.start_offset, node_to_insert);
+                    self.root = Some(self.blacken(new_root));
+                } else if snapped_remainder == piece.length {
+                    self.last_change_in_buffer = node_to_insert.end;
+                    let new_root = self.insert_at(
+                        root_node_deref,
+                        node_position.start_offset + piece.length,
+                        node_to_insert,
+                    );
+                    self.root = Some(self.blacken(new_root));
+                } else {
+                    let first_part = self.shrink_piece_to_prefix(piece, snapped_remainder);
+                    let new_root =
+                        Self::replace_at(root_node_deref, node_position.start_offset, first_part);
 
-                let second_part_info = self.shrink_piece_to_suffix(piece, snapped_remainder);
-                let second_part = Rc::new(Node::new(
-                    second_part_info.start,
-                    second_part_info.end,
-                    second_part_info.line_feed_count,
-                    second_part_info.length,
-                    piece.buffer_type,
-                    Color::Red,
-                    Some(self.black_leaf.clone()),
-                    Some(self.black_leaf.clone()),
-                ));
-                self.last_change_in_buffer = node_to_insert.end;
-                let insert_pos = node_position.start_offset + snapped_remainder;
-                let new_root = self.insert_at(new_root.deref(), insert_pos, node_to_insert);
-                let new_root =
-                    self.insert_at(new_root.deref(), insert_pos + content.len(), second_part);
-                self.root = Some(self.blacken(new_root));
+                    let second_part_info = self.shrink_piece_to_suffix(piece, snapped_remainder);
+                    let second_part = Rc::new(Node::new(
+                        second_part_info.start,
+                        second_part_info.end,
+                        second_part_info.line_feed_count,
+                        second_part_info.length,
+                        piece.buffer_type,
+                        Color::Red,
+                        Some(self.black_leaf.clone()),
+                        Some(self.black_leaf.clone()),
+                    ));
+                    self.last_change_in_buffer = node_to_insert.end;
+                    let insert_pos = node_position.start_offset + snapped_remainder;
+                    let new_root = self.insert_at(new_root.deref(), insert_pos, node_to_insert);
+                    let new_root =
+                        self.insert_at(new_root.deref(), insert_pos + content.len(), second_part);
+                    self.root = Some(self.blacken(new_root));
+                }
             } else {
                 self.last_change_in_buffer = node_to_insert.end;
                 let new_root = self.insert_at(root_node_deref, offset, node_to_insert);
                 self.root = Some(self.blacken(new_root));
             }
+            self.maybe_compact_add();
         } else {
-            self.undo_stack.push(None);
+            self.push_undo(None);
             self.redo_stack.clear();
             let node_to_insert = self.pre_insert(content);
             self.last_change_in_buffer = node_to_insert.end;
             self.root = Some(self.blacken(node_to_insert));
+            self.maybe_compact_add();
+        }
+    }
+
+    fn set_root_from(&mut self, node: Rc<Node>) {
+        if Rc::ptr_eq(&node, &self.black_leaf) || Rc::ptr_eq(&node, &self.double_black_leaf) {
+            self.root = None;
+        } else {
+            self.root = Some(self.blacken(node));
         }
     }
 
@@ -1405,7 +1582,7 @@ impl PieceTree {
             && z.left
                 .as_ref()
                 .unwrap()
-                .has_legimate_black_internal_children()
+                .has_legitimate_black_internal_children()
         {
             let x = z.left.as_ref().unwrap().clone();
             let w = x.left.as_ref().unwrap().clone();
@@ -1457,7 +1634,7 @@ impl PieceTree {
             && z.right
                 .as_ref()
                 .unwrap()
-                .has_legimate_black_internal_children()
+                .has_legitimate_black_internal_children()
         {
             let x = z;
             let z = x.right.as_ref().unwrap().clone();
@@ -1550,6 +1727,7 @@ struct BufferPosition {
 }
 
 impl Node {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         start: BufferPosition,
         end: BufferPosition,
@@ -1676,13 +1854,13 @@ impl Node {
             None => Color::Black,
         }
     }
-    fn has_legimate_black_internal_children(&self) -> bool {
+    fn has_legitimate_black_internal_children(&self) -> bool {
         let left = match self.left.as_ref() {
-            Some(l) => l.length > 0 && l.color == Color::Black,
+            Some(l) => l.left.is_some() && l.right.is_some() && l.color == Color::Black,
             None => false,
         };
         let right = match self.right.as_ref() {
-            Some(r) => r.length > 0 && r.color == Color::Black,
+            Some(r) => r.left.is_some() && r.right.is_some() && r.color == Color::Black,
             None => false,
         };
         left && right
@@ -1743,6 +1921,91 @@ struct LineDescent<'a> {
     should_continue: bool,
     path: Vec<&'a Node>,
 }
+fn map_compacted_offset(segments: &[(usize, usize, usize)], offset: usize) -> usize {
+    if segments.is_empty() {
+        return 0;
+    }
+    let idx = segments.partition_point(|&(old_start, _, _)| old_start <= offset);
+    if idx == 0 {
+        return segments[0].2;
+    }
+    let (old_start, old_end, new_start) = segments[idx - 1];
+    new_start + offset.min(old_end).saturating_sub(old_start)
+}
+
+fn position_for_offset(line_starts: &[usize], offset: usize) -> BufferPosition {
+    let line = line_starts
+        .partition_point(|&line_start| line_start <= offset)
+        .saturating_sub(1)
+        .min(line_starts.len().saturating_sub(1));
+    BufferPosition {
+        line,
+        column: offset.saturating_sub(line_starts[line]),
+    }
+}
+
+fn rewrite_node_for_compaction(
+    node: &Rc<Node>,
+    black_leaf: &Rc<Node>,
+    double_black_leaf: &Rc<Node>,
+    old_line_starts: &[usize],
+    segments: &[(usize, usize, usize)],
+    new_line_starts: &[usize],
+    memo: &mut HashMap<*const Node, Rc<Node>>,
+) -> Rc<Node> {
+    if Rc::ptr_eq(node, black_leaf) || Rc::ptr_eq(node, double_black_leaf) {
+        return node.clone();
+    }
+    let ptr = Rc::as_ptr(node);
+    if let Some(existing) = memo.get(&ptr) {
+        return existing.clone();
+    }
+    let left = node.left.as_ref().map(|left| {
+        rewrite_node_for_compaction(
+            left,
+            black_leaf,
+            double_black_leaf,
+            old_line_starts,
+            segments,
+            new_line_starts,
+            memo,
+        )
+    });
+    let right = node.right.as_ref().map(|right| {
+        rewrite_node_for_compaction(
+            right,
+            black_leaf,
+            double_black_leaf,
+            old_line_starts,
+            segments,
+            new_line_starts,
+            memo,
+        )
+    });
+    let (start, end) = if node.buffer_type == BufferType::Add {
+        let old_start = old_line_starts[node.start.line] + node.start.column;
+        let old_end = old_line_starts[node.end.line] + node.end.column;
+        (
+            position_for_offset(new_line_starts, map_compacted_offset(segments, old_start)),
+            position_for_offset(new_line_starts, map_compacted_offset(segments, old_end)),
+        )
+    } else {
+        (node.start, node.end)
+    };
+    let rewritten = Rc::new(Node::new(
+        start,
+        end,
+        node.line_feed_count,
+        node.length,
+        node.buffer_type,
+        node.color,
+        left,
+        right,
+    ));
+    memo.insert(ptr, rewritten.clone());
+    rewritten
+}
+
 fn find_line_starts(content: &str, offset: usize, line_starts: &mut Vec<usize>) {
     let mut i = 0;
     while let Some(pos) = content[i..].find('\n') {
@@ -1763,13 +2026,9 @@ fn calculate_line_feed_count(
     if end.line == line_starts.len() - 1 {
         return end.line - start.line;
     }
-    let next_line_start_offset = line_starts[end.line + 1];
     let end_offset = line_starts[end.line] + end.column;
-    if next_line_start_offset > end_offset + 1 {
-        return end.line - start.line;
-    }
-    let previous_char_offset = end_offset - 1;
-    if buffer.as_bytes()[previous_char_offset] == b'\n' {
+    let previous_char_offset = end_offset.saturating_sub(1);
+    if buffer.as_bytes().get(previous_char_offset) == Some(&b'\n') {
         end.line - start.line + 1
     } else {
         end.line - start.line
@@ -1777,21 +2036,14 @@ fn calculate_line_feed_count(
 }
 fn find_nearest_start_and_column_in_it(
     line_starts: &[usize],
-    index: usize,
+    _index: usize,
     start_offset: usize,
 ) -> BufferPosition {
-    let mut index = index + 1;
-    while index < line_starts.len() {
-        if line_starts[index] > start_offset {
-            let line = index - 1;
-            let column = start_offset - line_starts[line];
-            return BufferPosition { line, column };
-        } else {
-            index += 1;
-        }
-    }
-    let line = index - 1;
-    let column = start_offset - line_starts[line];
+    let line = line_starts
+        .partition_point(|&line_start| line_start <= start_offset)
+        .saturating_sub(1)
+        .min(line_starts.len().saturating_sub(1));
+    let column = start_offset.saturating_sub(line_starts[line]);
     BufferPosition { line, column }
 }
 
@@ -1875,6 +2127,7 @@ impl PieceTree {
         spans
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn region_walk(
         &self,
         node: &Rc<Node>,
@@ -1931,23 +2184,38 @@ impl PieceTree {
     pub fn check_invariants(&self) -> Vec<String> {
         let mut violations = Vec::new();
         if let Some(root) = self.root.as_ref() {
+            if Rc::ptr_eq(root, &self.black_leaf) || Rc::ptr_eq(root, &self.double_black_leaf) {
+                violations.push("root points to sentinel leaf instead of None".to_string());
+                return violations;
+            }
             if root.color != Color::Black {
                 violations.push(format!("root is {:?}, expected Black", root.color));
             }
-            Self::check_node_invariants(root, &mut violations);
+            Self::check_node_invariants(root, self, &mut violations);
         }
         violations
     }
 
-    /// Returns the black height of the subtree rooted at `node`, recording any
-    /// invariant violations in `violations`.
-    fn check_node_invariants(node: &Node, violations: &mut Vec<String>) -> usize {
-        // A sentinel leaf must be the plain black leaf.
-        if node.length == 0 {
+    /// Returns (black height, subtree byte length, subtree line-feed count)
+    /// for the subtree rooted at `node`, recording any invariant violations.
+    fn check_node_invariants(
+        node: &Node,
+        tree: &PieceTree,
+        violations: &mut Vec<String>,
+    ) -> (usize, usize, usize) {
+        // A sentinel leaf must be pointer-equal to the plain black leaf.
+        if std::ptr::eq(node, tree.black_leaf.as_ref()) {
             if node.color != Color::Black {
                 violations.push(format!("leaf has color {:?}, expected Black", node.color));
             }
-            return 1;
+            return (1, 0, 0);
+        }
+        if std::ptr::eq(node, tree.double_black_leaf.as_ref()) {
+            violations.push("internal node points to double-black leaf".to_string());
+            return (1, 0, 0);
+        }
+        if node.length == 0 {
+            violations.push("internal node has zero length (zombie/fake sentinel)".to_string());
         }
 
         // Transient deletion markers must never survive an edit.
@@ -1958,18 +2226,41 @@ impl PieceTree {
             ));
         }
 
+        let (buffer, line_starts) = match node.buffer_type {
+            BufferType::Original => (&tree.original, &tree.original_line_starts),
+            BufferType::Add => (&tree.add, &tree.add_line_starts),
+        };
+        if node.start.line >= line_starts.len() || node.end.line >= line_starts.len() {
+            violations.push("node buffer position line out of range".to_string());
+        } else {
+            let start_offset = line_starts[node.start.line] + node.start.column;
+            let end_offset = line_starts[node.end.line] + node.end.column;
+            if start_offset > end_offset || end_offset > buffer.len() {
+                violations.push("node buffer position out of range".to_string());
+            } else if !buffer.is_char_boundary(start_offset) || !buffer.is_char_boundary(end_offset)
+            {
+                violations.push("node buffer position not on char boundary".to_string());
+            } else if end_offset.saturating_sub(start_offset) != node.length {
+                violations.push(format!(
+                    "node length {} does not match buffer span {}",
+                    node.length,
+                    end_offset.saturating_sub(start_offset)
+                ));
+            }
+        }
+
         let left = match node.left.as_ref() {
             Some(l) => l,
             None => {
                 violations.push("internal node has no left child".to_string());
-                return 1;
+                return (1, node.length, node.line_feed_count);
             }
         };
         let right = match node.right.as_ref() {
             Some(r) => r,
             None => {
                 violations.push("internal node has no right child".to_string());
-                return 1;
+                return (1, node.length, node.line_feed_count);
             }
         };
 
@@ -1983,16 +2274,36 @@ impl PieceTree {
             }
         }
 
-        let left_black_height = Self::check_node_invariants(left, violations);
-        let right_black_height = Self::check_node_invariants(right, violations);
+        let (left_black_height, left_len, left_lf) =
+            Self::check_node_invariants(left, tree, violations);
+        let (right_black_height, right_len, right_lf) =
+            Self::check_node_invariants(right, tree, violations);
         if left_black_height != right_black_height {
             violations.push(format!(
                 "black height mismatch: left {} vs right {}",
                 left_black_height, right_black_height
             ));
         }
+        let expected_len = left_len + node.length + right_len;
+        if node.subtree_len != expected_len {
+            violations.push(format!(
+                "subtree_len {} does not match children total {}",
+                node.subtree_len, expected_len
+            ));
+        }
+        let expected_lf = left_lf + node.line_feed_count + right_lf;
+        if node.subtree_line_feed_count != expected_lf {
+            violations.push(format!(
+                "subtree_line_feed_count {} does not match children total {}",
+                node.subtree_line_feed_count, expected_lf
+            ));
+        }
 
-        left_black_height + if node.color == Color::Black { 1 } else { 0 }
+        (
+            left_black_height + if node.color == Color::Black { 1 } else { 0 },
+            expected_len,
+            expected_lf,
+        )
     }
 }
 
@@ -2007,5 +2318,6 @@ impl PieceTree {
 // ============================================================================
 
 #[cfg(test)]
-#[path = "../tests/old/piece_tree_pointer_identity_tests.rs"]
 mod pointer_identity_tests;
+#[cfg(test)]
+mod tests;

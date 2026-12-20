@@ -1,12 +1,12 @@
 use std::{
     collections::HashMap,
-    io::{BufReader, BufWriter, Write},
+    io::{BufReader, BufWriter, Read, Write},
     path::{Path, PathBuf},
-    process::{Child, ChildStdin, Command, Stdio},
+    process::{Child, Command, Stdio},
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicBool, Ordering},
-        mpsc::{self, Sender},
+        mpsc::{self, Receiver, Sender},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -53,12 +53,12 @@ impl LspLifecycle {
 
     fn mark_finished(&self) {
         let (lock, cvar) = &self.finished;
-        *lock.lock().unwrap() = true;
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
         cvar.notify_all();
     }
 
     fn kill_child(&self) {
-        if let Some(mut child) = self.child.lock().unwrap().take() {
+        if let Some(mut child) = self.child.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -83,15 +83,21 @@ impl LspHandle {
             .shutdown_requested
             .store(true, Ordering::Release);
 
-        if let Some(tx) = self.lifecycle.to_lsp_tx.lock().unwrap().as_ref() {
+        if let Some(tx) = self
+            .lifecycle
+            .to_lsp_tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
             let _ = tx.send(ToLspMessage::Shutdown);
         }
 
         let (lock, cvar) = &self.lifecycle.finished;
-        let guard = lock.lock().unwrap();
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         let wait_result = cvar
             .wait_timeout_while(guard, Duration::from_secs(3), |done| !*done)
-            .unwrap();
+            .unwrap_or_else(|e| e.into_inner());
         let timed_out = !*wait_result.0;
         drop(wait_result.0);
 
@@ -136,59 +142,17 @@ impl Drop for FinishGuard {
     }
 }
 
-pub fn rust_syntax_highlighting_setup() -> (Option<Parser>, Option<Query>, Option<Vec<Style>>) {
+pub fn rust_syntax_highlighting_setup() -> Option<(Parser, Query, Vec<Style>)> {
     let language = tree_sitter_rust::LANGUAGE.into();
     let mut parser = Parser::new();
-    parser
-        .set_language(&language)
-        .expect("Error loading Rust grammar");
-    let highlights_query = Query::new(&language, tree_sitter_rust::HIGHLIGHTS_QUERY).unwrap();
+    parser.set_language(&language).ok()?;
+    let highlights_query = Query::new(&language, tree_sitter_rust::HIGHLIGHTS_QUERY).ok()?;
     let highlights_styles = build_rust_capture_styles(&highlights_query);
-    (
-        Some(parser),
-        Some(highlights_query),
-        Some(highlights_styles),
-    )
+    Some((parser, highlights_query, highlights_styles))
 }
 
-fn rust_lsp_setup(
-    root_uri: Option<Uri>,
-    project_name: String,
-    ui_event_tx: Sender<UIEvent>,
-    lifecycle: Arc<LspLifecycle>,
-) {
-    let _finish_guard = FinishGuard(Arc::clone(&lifecycle));
-
-    let mut child = match Command::new("rust-analyzer")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-    {
-        Ok(child_p) => child_p,
-        Err(err) => {
-            let _ = ui_event_tx.send(UIEvent::LspSetupFailed(err.to_string()));
-            return;
-        }
-    };
-    let child_stdin = child.stdin.take().unwrap();
-    let child_stdout = child.stdout.take().unwrap();
-    *lifecycle.child.lock().unwrap() = Some(child);
-
-    let (to_lsp_tx, to_lsp_rx) = mpsc::channel::<ToLspMessage>();
-    *lifecycle.to_lsp_tx.lock().unwrap() = Some(to_lsp_tx.clone());
-
-    let mut to_lsp_stdin_writer = BufWriter::new(child_stdin);
-    let workspace_folders = match root_uri {
-        Some(root_uri) => Some(WorkspaceFolders::WorkspaceFolderList(vec![
-            WorkspaceFolder {
-                uri: root_uri,
-                name: project_name,
-            },
-        ])),
-        None => None,
-    };
-    let client_capabilities = ClientCapabilities {
+fn build_client_capabilities() -> ClientCapabilities {
+    ClientCapabilities {
         window: Some(WindowClientCapabilities {
             work_done_progress: Some(true),
             ..Default::default()
@@ -252,232 +216,461 @@ fn rust_lsp_setup(
             ..Default::default()
         }),
         ..Default::default()
-    };
-    let initialize_params = InitializeParams {
-        process_id: Some(std::process::id() as i32),
+    }
+}
+
+fn build_initialize_params(root_uri: Option<Uri>, project_name: String) -> InitializeParams {
+    let workspace_folders = root_uri.map(|root_uri| {
+        WorkspaceFolders::WorkspaceFolderList(vec![WorkspaceFolder {
+            uri: root_uri,
+            name: project_name,
+        }])
+    });
+    let client_capabilities = build_client_capabilities();
+    InitializeParams {
+        process_id: i32::try_from(std::process::id()).ok(),
         workspace_folders_initialize_params: WorkspaceFoldersInitializeParams { workspace_folders },
         capabilities: client_capabilities,
         ..Default::default()
+    }
+}
+
+fn spawn_stderr_logger(stderr: std::process::ChildStderr, ui_event_tx: Sender<UIEvent>) {
+    thread::spawn(move || {
+        use std::io::BufRead;
+        let reader = BufReader::new(stderr);
+        for line in reader.lines().map_while(Result::ok) {
+            let message: String = line.chars().take(2000).collect();
+            if !message.trim().is_empty() {
+                let _ = ui_event_tx.send(UIEvent::LspLogs {
+                    message,
+                    severity: gen_lsp_types::MessageType::Log,
+                });
+            }
+        }
+    });
+}
+
+const JSONRPC_METHOD_NOT_FOUND: i32 = -32601;
+const JSONRPC_INVALID_PARAMS: i32 = -32602;
+const LSP_REQUEST_CANCELLED: i32 = -32800;
+
+fn spawn_lsp_process(ui_event_tx: &Sender<UIEvent>) -> Option<Child> {
+    match Command::new("rust-analyzer")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => Some(child),
+        Err(err) => {
+            let _ = ui_event_tx.send(UIEvent::LspSetupFailed(err.to_string()));
+            None
+        }
+    }
+}
+
+struct LspConnection<W: Write, R: Read> {
+    writer: BufWriter<W>,
+    reader: BufReader<R>,
+    to_lsp_tx: Sender<ToLspMessage>,
+    to_lsp_rx: Receiver<ToLspMessage>,
+}
+
+fn initialize_lsp<W: Write, R: Read>(
+    mut writer: BufWriter<W>,
+    mut reader: BufReader<R>,
+    root_uri: Option<Uri>,
+    project_name: String,
+    ui_event_tx: &Sender<UIEvent>,
+    lifecycle: &LspLifecycle,
+) -> Option<LspConnection<W, R>> {
+    if lifecycle.shutdown_requested.load(Ordering::Acquire) {
+        return None;
+    }
+
+    let (to_lsp_tx, to_lsp_rx) = mpsc::channel::<ToLspMessage>();
+    *lifecycle
+        .to_lsp_tx
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(to_lsp_tx.clone());
+
+    let initialize_params = build_initialize_params(root_uri, project_name);
+    let Ok(initialize_params) = serde_json::to_value(initialize_params) else {
+        let _ = ui_event_tx.send(UIEvent::LspSetupFailed(
+            "Failed to serialize initialize params".to_string(),
+        ));
+        return None;
     };
     let req = Request {
         id: 0.into(),
         method: "initialize".to_string(),
-        params: serde_json::to_value(initialize_params).unwrap(),
+        params: initialize_params,
     };
-    let message_req = Message::Request(req);
-    if let Err(err) = message_req
-        .write(&mut to_lsp_stdin_writer)
-        .and_then(|()| to_lsp_stdin_writer.flush())
-    {
+    if let Err(err) = write_and_flush(&mut writer, Message::Request(req)) {
         let _ = ui_event_tx.send(UIEvent::LspSetupFailed(err.to_string()));
-        cleanup_child(&lifecycle);
-        return;
-    };
+        return None;
+    }
 
-    let mut from_lsp_stdout_reader = BufReader::new(child_stdout);
     let mut initialized = false;
-
-    while let Ok(Some(msg)) = Message::read(&mut from_lsp_stdout_reader) {
+    while let Ok(Some(msg)) = Message::read(&mut reader) {
         if lifecycle.shutdown_requested.load(Ordering::Acquire) {
             break;
         }
         match msg {
             Message::Request(request) => {
-                handle_request(request, &ui_event_tx, |resp| {
-                    let _ = Message::Response(resp).write(&mut to_lsp_stdin_writer);
-                    let _ = to_lsp_stdin_writer.flush();
-                });
+                handle_handshake_request(request, ui_event_tx, &mut writer);
             }
             Message::Response(response) => {
                 if lifecycle.shutdown_requested.load(Ordering::Acquire) {
                     break;
                 }
-                handle_initialized_response(to_lsp_tx.clone(), response, &ui_event_tx);
+                if response.id != RequestId::from(0) {
+                    continue;
+                }
+                if !handle_initialized_response(to_lsp_tx.clone(), response, ui_event_tx) {
+                    break;
+                }
+                let Ok(initialized_params) = serde_json::to_value(InitializedParams::default())
+                else {
+                    let _ = ui_event_tx.send(UIEvent::LspSetupFailed(
+                        "Failed to serialize initialized params".to_string(),
+                    ));
+                    break;
+                };
                 let notification = Notification {
                     method: "initialized".to_string(),
-                    params: serde_json::to_value(InitializedParams::default()).unwrap(),
+                    params: initialized_params,
                 };
-                let message_notif = Message::Notification(notification);
-                if let Err(err) = message_notif
-                    .write(&mut to_lsp_stdin_writer)
-                    .and_then(|()| to_lsp_stdin_writer.flush())
+                if let Err(err) = write_and_flush(&mut writer, Message::Notification(notification))
                 {
                     let _ = ui_event_tx.send(UIEvent::LspSetupFailed(err.to_string()));
-                    cleanup_child(&lifecycle);
-                    return;
-                };
+                    break;
+                }
                 initialized = true;
                 break;
             }
             Message::Notification(notification) => {
-                handle_notification(&ui_event_tx, notification);
+                handle_notification(ui_event_tx, notification);
             }
         }
     }
 
     if !initialized || lifecycle.shutdown_requested.load(Ordering::Acquire) {
-        let _ = send_exit_notification(&mut to_lsp_stdin_writer);
-        drop(to_lsp_stdin_writer);
+        let _ = send_exit_notification(&mut writer);
+        return None;
+    }
+
+    Some(LspConnection {
+        writer,
+        reader,
+        to_lsp_tx,
+        to_lsp_rx,
+    })
+}
+
+fn handle_handshake_request<W: Write>(
+    request: Request,
+    ui_event_tx: &Sender<UIEvent>,
+    writer: &mut BufWriter<W>,
+) {
+    if request.method == "window/showMessageRequest" {
+        // UI does not have `to_lsp_tx` yet during handshake, so answer immediately
+        // to avoid stalling the server on startup.
+        let resp =
+            if serde_json::from_value::<gen_lsp_types::ShowMessageRequestParams>(request.params)
+                .is_ok()
+            {
+                Response::new_ok(request.id, serde_json::Value::Null)
+            } else {
+                Response::new_err(
+                    request.id,
+                    JSONRPC_INVALID_PARAMS,
+                    "Invalid params for window/showMessageRequest".to_string(),
+                )
+            };
+        let _ = write_and_flush(writer, Message::Response(resp));
+    } else {
+        handle_request(request, ui_event_tx, |resp| {
+            let _ = write_and_flush(writer, Message::Response(resp));
+        });
+    }
+}
+
+fn rust_lsp_setup(
+    root_uri: Option<Uri>,
+    project_name: String,
+    ui_event_tx: Sender<UIEvent>,
+    lifecycle: Arc<LspLifecycle>,
+) {
+    let _finish_guard = FinishGuard(Arc::clone(&lifecycle));
+
+    if lifecycle.shutdown_requested.load(Ordering::Acquire) {
+        return;
+    }
+
+    let Some(mut child) = spawn_lsp_process(&ui_event_tx) else {
+        return;
+    };
+    let child_stdin = child.stdin.take().unwrap();
+    let child_stdout = child.stdout.take().unwrap();
+    if let Some(child_stderr) = child.stderr.take() {
+        spawn_stderr_logger(child_stderr, ui_event_tx.clone());
+    }
+    *lifecycle.child.lock().unwrap_or_else(|e| e.into_inner()) = Some(child);
+
+    if lifecycle.shutdown_requested.load(Ordering::Acquire) {
         cleanup_child(&lifecycle);
         return;
     }
 
-    let pending_shutdown_id = Arc::new(Mutex::new(None::<RequestId>));
-    let shutdown_ack = Arc::new((Mutex::new(false), Condvar::new()));
-    let pending_requests = Arc::new(Mutex::new(HashMap::<RequestId, LspRequestKind>::new()));
+    let writer = BufWriter::new(child_stdin);
+    let reader = BufReader::new(child_stdout);
+    let Some(connection) = initialize_lsp(
+        writer,
+        reader,
+        root_uri,
+        project_name,
+        &ui_event_tx,
+        &lifecycle,
+    ) else {
+        cleanup_child(&lifecycle);
+        return;
+    };
 
-    let writer_pending_shutdown_id = Arc::clone(&pending_shutdown_id);
-    let writer_shutdown_ack = Arc::clone(&shutdown_ack);
-    let writer_pending_requests = Arc::clone(&pending_requests);
+    let state = LspThreadState::new(Arc::clone(&lifecycle));
+    let writer_state = state.clone();
     let writer_handle = thread::spawn(move || {
-        let mut next_request_id: i32 = 1;
-        let mut shutdown_sent = false;
+        writer_loop(connection.writer, connection.to_lsp_rx, writer_state);
+    });
 
-        while let Ok(msg) = to_lsp_rx.recv() {
-            match msg {
-                ToLspMessage::Request {
+    let reader_state = state;
+    let join_ui_event_tx = ui_event_tx.clone();
+    let reader_handle = thread::spawn(move || {
+        reader_loop(
+            connection.reader,
+            connection.to_lsp_tx,
+            ui_event_tx,
+            reader_state,
+        );
+    });
+
+    if writer_handle.join().is_err() {
+        let _ = join_ui_event_tx.send(UIEvent::LspSetupFailed(
+            "LSP writer thread panicked".to_string(),
+        ));
+    }
+    cleanup_child(&lifecycle);
+    if reader_handle.join().is_err() {
+        let _ = join_ui_event_tx.send(UIEvent::LspSetupFailed(
+            "LSP reader thread panicked".to_string(),
+        ));
+    }
+}
+
+#[derive(Clone)]
+struct LspThreadState {
+    lifecycle: Arc<LspLifecycle>,
+    pending_shutdown_id: Arc<Mutex<Option<RequestId>>>,
+    shutdown_ack: Arc<(Mutex<bool>, Condvar)>,
+    pending_requests: Arc<Mutex<HashMap<RequestId, (LspRequestKind, u64)>>>,
+    reader_exited: Arc<AtomicBool>,
+}
+
+impl LspThreadState {
+    fn new(lifecycle: Arc<LspLifecycle>) -> Self {
+        Self {
+            lifecycle,
+            pending_shutdown_id: Arc::new(Mutex::new(None)),
+            shutdown_ack: Arc::new((Mutex::new(false), Condvar::new())),
+            pending_requests: Arc::new(Mutex::new(HashMap::new())),
+            reader_exited: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
+fn writer_loop<W: Write>(
+    mut writer: BufWriter<W>,
+    to_lsp_rx: Receiver<ToLspMessage>,
+    state: LspThreadState,
+) {
+    let mut next_request_id: i32 = 1;
+    let mut shutdown_sent = false;
+
+    while let Ok(msg) = to_lsp_rx.recv() {
+        match msg {
+            ToLspMessage::Request {
+                method,
+                params,
+                kind,
+                token,
+            } => {
+                if matches!(
+                    kind,
+                    LspRequestKind::Completion
+                        | LspRequestKind::CompletionResolve
+                        | LspRequestKind::CodeAction
+                        | LspRequestKind::CodeActionResolve
+                        | LspRequestKind::Formatting
+                ) && cancel_pending_requests(&state.pending_requests, &mut writer, kind).is_err()
+                {
+                    break;
+                }
+                let req_id: RequestId = next_request_id.into();
+                next_request_id = next_request_id.wrapping_add(1);
+                if next_request_id <= 0 {
+                    next_request_id = 1;
+                }
+                state
+                    .pending_requests
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(req_id.clone(), (kind, token));
+                let req = Request {
+                    id: req_id.clone(),
                     method,
                     params,
-                    kind,
-                } => {
-                    if matches!(
-                        kind,
-                        LspRequestKind::Completion
-                            | LspRequestKind::CompletionResolve
-                            | LspRequestKind::CodeAction
-                            | LspRequestKind::Formatting
-                    ) {
-                        if cancel_pending_requests(
-                            &writer_pending_requests,
-                            &mut to_lsp_stdin_writer,
-                            kind,
-                        )
-                        .is_err()
-                        {
-                            break;
-                        }
-                    }
-                    let req_id: RequestId = next_request_id.into();
-                    next_request_id += 1;
-                    writer_pending_requests
+                };
+                if write_and_flush(&mut writer, Message::Request(req)).is_err() {
+                    state
+                        .pending_requests
                         .lock()
-                        .unwrap()
-                        .insert(req_id.clone(), kind);
-                    let req = Request {
-                        id: req_id.clone(),
-                        method,
-                        params,
-                    };
-                    if write_and_flush(&mut to_lsp_stdin_writer, Message::Request(req)).is_err() {
-                        writer_pending_requests.lock().unwrap().remove(&req_id);
-                        break;
-                    }
-                }
-                ToLspMessage::Cancel(kind) => {
-                    if cancel_pending_requests(
-                        &writer_pending_requests,
-                        &mut to_lsp_stdin_writer,
-                        kind,
-                    )
-                    .is_err()
-                    {
-                        break;
-                    }
-                }
-                ToLspMessage::Response(resp) => {
-                    if write_and_flush(&mut to_lsp_stdin_writer, Message::Response(resp)).is_err() {
-                        break;
-                    }
-                }
-                ToLspMessage::Notification(notif) => {
-                    if write_and_flush(&mut to_lsp_stdin_writer, Message::Notification(notif))
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-                ToLspMessage::Shutdown => {
-                    let shutdown_id: RequestId = next_request_id.into();
-                    *writer_pending_shutdown_id.lock().unwrap() = Some(shutdown_id.clone());
-
-                    let shutdown_req = Request {
-                        id: shutdown_id,
-                        method: "shutdown".to_string(),
-                        params: serde_json::Value::Null,
-                    };
-                    if write_and_flush(&mut to_lsp_stdin_writer, Message::Request(shutdown_req))
-                        .is_ok()
-                    {
-                        let (lock, cvar) = &*writer_shutdown_ack;
-                        let guard = lock.lock().unwrap();
-                        let _ = cvar.wait_timeout_while(
-                            guard,
-                            Duration::from_secs(2),
-                            |acked| !*acked,
-                        );
-                        let _ = send_exit_notification(&mut to_lsp_stdin_writer);
-                    }
-                    shutdown_sent = true;
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&req_id);
                     break;
                 }
             }
-        }
+            ToLspMessage::Cancel(kind) => {
+                if cancel_pending_requests(&state.pending_requests, &mut writer, kind).is_err() {
+                    break;
+                }
+            }
+            ToLspMessage::Response(resp) => {
+                if write_and_flush(&mut writer, Message::Response(resp)).is_err() {
+                    break;
+                }
+            }
+            ToLspMessage::Notification(notif) => {
+                if write_and_flush(&mut writer, Message::Notification(notif)).is_err() {
+                    break;
+                }
+            }
+            ToLspMessage::Shutdown => {
+                if state.reader_exited.load(Ordering::Acquire) {
+                    shutdown_sent = true;
+                    break;
+                }
+                let shutdown_id: RequestId = next_request_id.into();
+                *state
+                    .pending_shutdown_id
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(shutdown_id.clone());
 
-        if !shutdown_sent {
-            let _ = send_exit_notification(&mut to_lsp_stdin_writer);
+                let shutdown_req = Request {
+                    id: shutdown_id,
+                    method: "shutdown".to_string(),
+                    params: serde_json::Value::Null,
+                };
+                if write_and_flush(&mut writer, Message::Request(shutdown_req)).is_ok() {
+                    let (lock, cvar) = &*state.shutdown_ack;
+                    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = cvar.wait_timeout_while(guard, Duration::from_secs(2), |acked| !*acked);
+                    if !state.reader_exited.load(Ordering::Acquire) {
+                        let _ = send_exit_notification(&mut writer);
+                    }
+                }
+                shutdown_sent = true;
+                break;
+            }
         }
-        drop(to_lsp_stdin_writer);
-    });
+    }
 
-    let reader_pending_shutdown_id = Arc::clone(&pending_shutdown_id);
-    let reader_shutdown_ack = Arc::clone(&shutdown_ack);
-    let reader_pending_requests = Arc::clone(&pending_requests);
-    let reader_handle = thread::spawn(move || {
-        while let Ok(Some(msg)) = Message::read(&mut from_lsp_stdout_reader) {
-            match msg {
+    if !shutdown_sent && !state.reader_exited.load(Ordering::Acquire) {
+        let _ = send_exit_notification(&mut writer);
+    }
+    drop(writer);
+}
+
+fn reader_loop<R: Read>(
+    mut reader: BufReader<R>,
+    to_lsp_tx: Sender<ToLspMessage>,
+    ui_event_tx: Sender<UIEvent>,
+    state: LspThreadState,
+) {
+    let mut read_error = None;
+    loop {
+        match Message::read(&mut reader) {
+            Ok(Some(msg)) => match msg {
                 Message::Request(request) => {
                     handle_request(request, &ui_event_tx, |resp| {
                         let _ = to_lsp_tx.send(ToLspMessage::Response(resp));
                     });
                 }
                 Message::Response(response) => {
-                    let is_shutdown_resp = reader_pending_shutdown_id
+                    let is_shutdown_resp = state
+                        .pending_shutdown_id
                         .lock()
-                        .unwrap()
+                        .unwrap_or_else(|e| e.into_inner())
                         .as_ref()
                         == Some(&response.id);
                     if is_shutdown_resp {
-                        let (lock, cvar) = &*reader_shutdown_ack;
-                        *lock.lock().unwrap() = true;
+                        let (lock, cvar) = &*state.shutdown_ack;
+                        *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
                         cvar.notify_all();
-                    } else if let Some(kind) =
-                        reader_pending_requests.lock().unwrap().remove(&response.id)
+                    } else if let Some((kind, token)) = state
+                        .pending_requests
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&response.id)
                     {
-                        handle_pending_response(kind, response, &ui_event_tx);
+                        handle_pending_response(kind, response, token, &ui_event_tx);
                     }
                 }
                 Message::Notification(notification) => {
                     handle_notification(&ui_event_tx, notification);
                 }
+            },
+            Ok(None) => break,
+            Err(err) => {
+                read_error = Some(err);
+                break;
             }
         }
-    });
+    }
 
-    let _ = writer_handle.join();
-    cleanup_child(&lifecycle);
-    let _ = reader_handle.join();
+    state.reader_exited.store(true, Ordering::Release);
+    {
+        let (lock, cvar) = &*state.shutdown_ack;
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        cvar.notify_all();
+    }
+    *state
+        .lifecycle
+        .to_lsp_tx
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
+    if !state.lifecycle.shutdown_requested.load(Ordering::Acquire) {
+        let message = match read_error {
+            Some(err) => format!("LSP connection lost: {err}"),
+            None => "LSP server exited unexpectedly".to_string(),
+        };
+        let _ = ui_event_tx.send(UIEvent::LspSetupFailed(message));
+    }
+    // Wake writer_loop so it exits and cleanup_child reaps the process promptly.
+    let _ = to_lsp_tx.send(ToLspMessage::Shutdown);
 }
 
-fn cancel_pending_requests(
-    pending_requests: &Arc<Mutex<HashMap<RequestId, LspRequestKind>>>,
-    writer: &mut BufWriter<ChildStdin>,
+fn cancel_pending_requests<W: Write>(
+    pending_requests: &Arc<Mutex<HashMap<RequestId, (LspRequestKind, u64)>>>,
+    writer: &mut BufWriter<W>,
     kind: LspRequestKind,
 ) -> std::io::Result<()> {
     let stale_ids: Vec<RequestId> = {
-        let mut pending = pending_requests.lock().unwrap();
+        let mut pending = pending_requests.lock().unwrap_or_else(|e| e.into_inner());
         let ids: Vec<RequestId> = pending
             .iter()
-            .filter_map(|(id, k)| (*k == kind).then(|| id.clone()))
+            .filter(|(_, (k, _))| *k == kind)
+            .map(|(id, _)| id.clone())
             .collect();
         for id in &ids {
             pending.remove(id);
@@ -494,12 +687,12 @@ fn cancel_pending_requests(
     Ok(())
 }
 
-fn write_and_flush(writer: &mut BufWriter<ChildStdin>, msg: Message) -> std::io::Result<()> {
+fn write_and_flush<W: Write>(writer: &mut BufWriter<W>, msg: Message) -> std::io::Result<()> {
     msg.write(writer)?;
     writer.flush()
 }
 
-fn send_exit_notification(writer: &mut BufWriter<ChildStdin>) -> std::io::Result<()> {
+fn send_exit_notification<W: Write>(writer: &mut BufWriter<W>) -> std::io::Result<()> {
     let exit_notif = Notification {
         method: "exit".to_string(),
         params: serde_json::Value::Null,
@@ -508,7 +701,12 @@ fn send_exit_notification(writer: &mut BufWriter<ChildStdin>) -> std::io::Result
 }
 
 fn cleanup_child(lifecycle: &LspLifecycle) {
-    let Some(mut child) = lifecycle.child.lock().unwrap().take() else {
+    let Some(mut child) = lifecycle
+        .child
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+    else {
         return;
     };
     let deadline = Instant::now() + Duration::from_secs(1);
@@ -533,58 +731,113 @@ fn handle_request(
     send_response: impl FnOnce(Response),
 ) {
     if request.method == "window/showMessageRequest" {
-        if let Ok(p) =
-            serde_json::from_value::<gen_lsp_types::ShowMessageRequestParams>(request.params)
-        {
-            let _ = ui_event_tx.send(UIEvent::LspShowMessageRequest {
-                id: request.id,
-                message: p.message,
-                severity: p.kind,
-                actions: p.actions,
-            });
+        match serde_json::from_value::<gen_lsp_types::ShowMessageRequestParams>(request.params) {
+            Ok(p) => {
+                let _ = ui_event_tx.send(UIEvent::LspShowMessageRequest {
+                    id: request.id,
+                    message: p.message,
+                    severity: p.kind,
+                    actions: p.actions,
+                });
+            }
+            Err(err) => {
+                send_response(Response::new_err(
+                    request.id,
+                    JSONRPC_INVALID_PARAMS,
+                    format!("Invalid params for window/showMessageRequest: {err}"),
+                ));
+            }
         }
     } else if request.method == "window/workDoneProgress/create" {
-        if serde_json::from_value::<WorkDoneProgressCreateParams>(request.params).is_ok() {
-            send_response(Response::new_ok(request.id, serde_json::Value::Null));
+        match serde_json::from_value::<WorkDoneProgressCreateParams>(request.params) {
+            Ok(_) => {
+                send_response(Response::new_ok(request.id, serde_json::Value::Null));
+            }
+            Err(err) => {
+                send_response(Response::new_err(
+                    request.id,
+                    JSONRPC_INVALID_PARAMS,
+                    format!("Invalid params for window/workDoneProgress/create: {err}"),
+                ));
+            }
         }
+    } else {
+        send_response(Response::new_err(
+            request.id,
+            JSONRPC_METHOD_NOT_FOUND,
+            format!("Method not found: {}", request.method),
+        ));
     }
 }
 
 fn handle_pending_response(
     kind: LspRequestKind,
     response: Response,
+    token: u64,
     ui_event_tx: &Sender<UIEvent>,
 ) {
     match kind {
-        LspRequestKind::Completion => {
-            let (items, is_incomplete): (Vec<CompletionItem>, bool) = match response.response_result
-            {
-                Ok(val) if !val.is_null() => {
-                    match serde_json::from_value::<CompletionResponse>(val) {
-                        Ok(CompletionResponse::CompletionItemList(items)) => (items, false),
-                        Ok(CompletionResponse::CompletionList(list)) => {
-                            (list.items, list.is_incomplete)
-                        }
-                        Err(_) => (Vec::new(), false),
-                    }
-                }
-                _ => (Vec::new(), false),
-            };
-            let _ = ui_event_tx.send(UIEvent::LspCompletions {
-                items,
-                is_incomplete,
-            });
-        }
-        LspRequestKind::CompletionResolve => match response.response_result {
-            Ok(val) if !val.is_null() => {
-                if let Ok(item) = serde_json::from_value::<CompletionItem>(val) {
-                    let _ = ui_event_tx.send(UIEvent::LspCompletionItemResolved(item));
-                }
+        LspRequestKind::Completion => match response.response_result {
+            Ok(val) if val.is_null() => {
+                let _ = ui_event_tx.send(UIEvent::LspCompletions {
+                    token,
+                    items: Vec::new(),
+                    is_incomplete: false,
+                });
             }
-            Ok(_) => {}
-            Err(err) if err.code == -32800 => {}
+            Ok(val) => match serde_json::from_value::<CompletionResponse>(val) {
+                Ok(CompletionResponse::CompletionItemList(items)) => {
+                    let _ = ui_event_tx.send(UIEvent::LspCompletions {
+                        token,
+                        items,
+                        is_incomplete: false,
+                    });
+                }
+                Ok(CompletionResponse::CompletionList(list)) => {
+                    let _ = ui_event_tx.send(UIEvent::LspCompletions {
+                        token,
+                        items: list.items,
+                        is_incomplete: list.is_incomplete,
+                    });
+                }
+                Err(err) => {
+                    let _ = ui_event_tx.send(UIEvent::LspRequestFailed {
+                        token,
+                        kind,
+                        message: format!("Failed to parse completions: {err}"),
+                    });
+                }
+            },
+            Err(err) if err.code == LSP_REQUEST_CANCELLED => {}
             Err(err) => {
                 let _ = ui_event_tx.send(UIEvent::LspRequestFailed {
+                    token,
+                    kind,
+                    message: err.message,
+                });
+            }
+        },
+        LspRequestKind::CompletionResolve => match response.response_result {
+            Ok(val) if !val.is_null() => match serde_json::from_value::<CompletionItem>(val) {
+                Ok(item) => {
+                    let _ = ui_event_tx.send(UIEvent::LspCompletionItemResolved {
+                        token,
+                        item: Box::new(item),
+                    });
+                }
+                Err(err) => {
+                    let _ = ui_event_tx.send(UIEvent::LspRequestFailed {
+                        token,
+                        kind,
+                        message: format!("Failed to parse resolved completion: {err}"),
+                    });
+                }
+            },
+            Ok(_) => {}
+            Err(err) if err.code == LSP_REQUEST_CANCELLED => {}
+            Err(err) => {
+                let _ = ui_event_tx.send(UIEvent::LspRequestFailed {
+                    token,
                     kind,
                     message: err.message,
                 });
@@ -593,23 +846,26 @@ fn handle_pending_response(
         LspRequestKind::CodeAction => match response.response_result {
             Ok(val) if val.is_null() => {
                 let _ = ui_event_tx.send(UIEvent::LspCodeActions {
+                    token,
                     actions: Vec::new(),
                 });
             }
             Ok(val) => match serde_json::from_value::<Vec<CodeActionResponse>>(val) {
                 Ok(actions) => {
-                    let _ = ui_event_tx.send(UIEvent::LspCodeActions { actions });
+                    let _ = ui_event_tx.send(UIEvent::LspCodeActions { token, actions });
                 }
                 Err(err) => {
                     let _ = ui_event_tx.send(UIEvent::LspRequestFailed {
+                        token,
                         kind,
                         message: format!("Failed to parse code actions: {err}"),
                     });
                 }
             },
-            Err(err) if err.code == -32800 => {}
+            Err(err) if err.code == LSP_REQUEST_CANCELLED => {}
             Err(err) => {
                 let _ = ui_event_tx.send(UIEvent::LspRequestFailed {
+                    token,
                     kind,
                     message: err.message,
                 });
@@ -618,18 +874,23 @@ fn handle_pending_response(
         LspRequestKind::CodeActionResolve => match response.response_result {
             Ok(val) => match serde_json::from_value::<CodeAction>(val) {
                 Ok(action) => {
-                    let _ = ui_event_tx.send(UIEvent::LspCodeActionResolved(action));
+                    let _ = ui_event_tx.send(UIEvent::LspCodeActionResolved {
+                        token,
+                        action: Box::new(action),
+                    });
                 }
                 Err(err) => {
                     let _ = ui_event_tx.send(UIEvent::LspRequestFailed {
+                        token,
                         kind,
                         message: format!("Failed to parse resolved code action: {err}"),
                     });
                 }
             },
-            Err(err) if err.code == -32800 => {}
+            Err(err) if err.code == LSP_REQUEST_CANCELLED => {}
             Err(err) => {
                 let _ = ui_event_tx.send(UIEvent::LspRequestFailed {
+                    token,
                     kind,
                     message: err.message,
                 });
@@ -637,35 +898,43 @@ fn handle_pending_response(
         },
         LspRequestKind::Formatting => match response.response_result {
             Ok(val) if val.is_null() => {
-                let _ = ui_event_tx.send(UIEvent::LspFormattingEdits { edits: Vec::new() });
+                let _ = ui_event_tx.send(UIEvent::LspFormattingEdits {
+                    token,
+                    edits: Vec::new(),
+                });
             }
             Ok(val) => match serde_json::from_value::<Vec<TextEdit>>(val) {
                 Ok(edits) => {
-                    let _ = ui_event_tx.send(UIEvent::LspFormattingEdits { edits });
+                    let _ = ui_event_tx.send(UIEvent::LspFormattingEdits { token, edits });
                 }
                 Err(err) => {
                     let _ = ui_event_tx.send(UIEvent::LspRequestFailed {
+                        token,
                         kind,
                         message: format!("Failed to parse formatting edits: {err}"),
                     });
                 }
             },
-            Err(err) if err.code == -32800 => {}
+            Err(err) if err.code == LSP_REQUEST_CANCELLED => {}
             Err(err) => {
                 let _ = ui_event_tx.send(UIEvent::LspRequestFailed {
+                    token,
                     kind,
                     message: err.message,
                 });
             }
         },
-        LspRequestKind::ExecuteCommand => {
-            if let Err(err) = response.response_result {
+        LspRequestKind::ExecuteCommand => match response.response_result {
+            Ok(_) => {}
+            Err(err) if err.code == LSP_REQUEST_CANCELLED => {}
+            Err(err) => {
                 let _ = ui_event_tx.send(UIEvent::LspRequestFailed {
+                    token,
                     kind,
                     message: err.message,
                 });
             }
-        }
+        },
     }
 }
 
@@ -673,42 +942,45 @@ fn handle_initialized_response(
     to_lsp_sender_tx: Sender<ToLspMessage>,
     response: Response,
     ui_event_tx: &Sender<UIEvent>,
-) {
+) -> bool {
     match response.response_result {
         Ok(response_result) => {
-            if let Ok(p) =
-                serde_json::from_value::<gen_lsp_types::InitializeResult>(response_result)
-            {
-                let _ = ui_event_tx.send(UIEvent::LspInitialized {
-                    sender: to_lsp_sender_tx,
-                    server_capabilities: p.capabilities,
-                    server_info: p.server_info,
-                });
+            match serde_json::from_value::<gen_lsp_types::InitializeResult>(response_result) {
+                Ok(p) => {
+                    let _ = ui_event_tx.send(UIEvent::LspInitialized {
+                        sender: to_lsp_sender_tx,
+                        server_capabilities: Box::new(p.capabilities),
+                        server_info: p.server_info,
+                    });
+                    true
+                }
+                Err(err) => {
+                    let _ = ui_event_tx.send(UIEvent::LspSetupFailed(format!(
+                        "Failed to parse initialize result: {err}"
+                    )));
+                    false
+                }
             }
         }
         Err(err) => {
             let _ = ui_event_tx.send(UIEvent::LspSetupFailed(err.message));
+            false
         }
     }
 }
 fn handle_notification(ui_event_tx: &Sender<UIEvent>, notification: Notification) {
-    if notification.method == "window/showMessage" {
-        if let Ok(p) =
+    if notification.method == "window/showMessage" || notification.method == "window/logMessage" {
+        let log = if notification.method == "window/showMessage" {
             serde_json::from_value::<gen_lsp_types::ShowMessageParams>(notification.params)
-        {
-            let _ = ui_event_tx.send(UIEvent::LspLogs {
-                message: p.message,
-                severity: p.kind,
-            });
-        }
-    } else if notification.method == "window/logMessage" {
-        if let Ok(p) =
+                .ok()
+                .map(|p| (p.message, p.kind))
+        } else {
             serde_json::from_value::<gen_lsp_types::LogMessageParams>(notification.params)
-        {
-            let _ = ui_event_tx.send(UIEvent::LspLogs {
-                message: p.message,
-                severity: p.kind,
-            });
+                .ok()
+                .map(|p| (p.message, p.kind))
+        };
+        if let Some((message, severity)) = log {
+            let _ = ui_event_tx.send(UIEvent::LspLogs { message, severity });
         }
     } else if notification.method == "$/progress" {
         if let Ok(progress) = serde_json::from_value::<ProgressParams>(notification.params)
@@ -719,14 +991,14 @@ fn handle_notification(ui_event_tx: &Sender<UIEvent>, notification: Notification
                 kind,
             });
         }
-    } else if notification.method == "textDocument/publishDiagnostics" {
-        if let Ok(params) = serde_json::from_value::<PublishDiagnosticsParams>(notification.params) {
-            let _ = ui_event_tx.send(UIEvent::LspDiagnostics {
-                uri: params.uri,
-                version: params.version,
-                diagnostics: params.diagnostics,
-            });
-        }
+    } else if notification.method == "textDocument/publishDiagnostics"
+        && let Ok(params) = serde_json::from_value::<PublishDiagnosticsParams>(notification.params)
+    {
+        let _ = ui_event_tx.send(UIEvent::LspDiagnostics {
+            uri: params.uri,
+            version: params.version,
+            diagnostics: params.diagnostics,
+        });
     }
 }
 
@@ -756,12 +1028,41 @@ fn parse_work_done_progress(value: serde_json::Value) -> Option<LspProgressKind>
         _ => None,
     }
 }
+fn is_workspace_table_header(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.starts_with('#') {
+        return false;
+    }
+    let trimmed = trimmed.split('#').next().unwrap_or("").trim();
+    trimmed
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .is_some_and(|table| table.trim() == "workspace")
+}
+
 pub fn find_rust_project_root(start_path: &Path) -> Option<PathBuf> {
-    let mut current = if start_path.is_file() {
-        start_path.parent()?
+    let absolute_start = if start_path.is_absolute() {
+        start_path.to_path_buf()
     } else {
-        start_path
+        std::env::current_dir()
+            .ok()
+            .map(|cwd| cwd.join(start_path))
+            .unwrap_or_else(|| start_path.to_path_buf())
     };
+    let resolved = std::fs::canonicalize(&absolute_start).unwrap_or(absolute_start);
+    let mut current: &Path =
+        if resolved.is_file() || (!resolved.exists() && resolved.extension().is_some()) {
+            let parent = resolved.parent()?;
+            if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            }
+        } else if resolved.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            &resolved
+        };
 
     let mut found_manifest_dir: Option<PathBuf> = None;
 
@@ -772,16 +1073,16 @@ pub fn find_rust_project_root(start_path: &Path) -> Option<PathBuf> {
                 found_manifest_dir = Some(current.to_path_buf());
             }
 
-            // If this Cargo.toml declares a workspace, treat it as the workspace root.
-            if let Ok(contents) = std::fs::read_to_string(&manifest_path) {
-                if contents.contains("[workspace]") {
-                    return Some(current.to_path_buf());
-                }
+            // If this Cargo.toml declares a `[workspace]` table header, treat it as root.
+            if let Ok(contents) = std::fs::read_to_string(&manifest_path)
+                && contents.lines().any(is_workspace_table_header)
+            {
+                return Some(current.to_path_buf());
             }
         }
 
         match current.parent() {
-            Some(parent) if parent != current => current = parent,
+            Some(parent) if parent != current && !parent.as_os_str().is_empty() => current = parent,
             _ => break,
         }
     }
@@ -790,12 +1091,17 @@ pub fn find_rust_project_root(start_path: &Path) -> Option<PathBuf> {
 }
 
 pub fn path_to_uri(path: &Path) -> Option<Uri> {
-    // Canonicalize so the path is absolute (e.g., resolves "." or relative paths)
-    let abs_path = std::fs::canonicalize(path).ok()?;
+    // Prefer canonicalization so existing relative paths resolve symlinks and `.`.
+    // For files that do not exist yet (e.g. a new file being saved), fall back to
+    // an absolute lexical path so the document still gets a valid `file:` URI.
+    let abs_path = match std::fs::canonicalize(path) {
+        Ok(canonical) => canonical,
+        Err(_) if path.is_absolute() => path.to_path_buf(),
+        Err(_) => std::env::current_dir().ok()?.join(path),
+    };
     let url = Url::from_file_path(abs_path).ok()?;
     Some(Uri::from(url.to_string()))
 }
 
 #[cfg(test)]
-#[path = "../tests/old/rust_ide_features_setup_tests.rs"]
 mod tests;

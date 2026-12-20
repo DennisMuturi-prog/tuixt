@@ -1,12 +1,22 @@
 use std::sync::mpsc;
 
-use gen_lsp_types::TextEdit;
+use gen_lsp_types::{CodeActionProvider, DocumentFormattingProvider, TextEdit};
 
 use super::*;
 
 fn test_app() -> App {
     let (_tx, rx) = mpsc::channel();
-    App::new("", 80, 24, false, None, "main.rs".to_string(), None, None, rx)
+    App::new(
+        "",
+        80,
+        24,
+        false,
+        None,
+        "main.rs".to_string(),
+        None,
+        None,
+        rx,
+    )
 }
 
 #[test]
@@ -53,7 +63,17 @@ fn lsp_progress_lifecycle_updates_and_clears() {
 fn utf16_position_roundtrip() {
     let (_tx, rx) = mpsc::channel();
     let content = "let a = 1;\nlet s = \"🦀\";\nlet b = 2;";
-    let app = App::new(content, 80, 24, false, None, "main.rs".to_string(), None, None, rx);
+    let app = App::new(
+        content,
+        80,
+        24,
+        false,
+        None,
+        "main.rs".to_string(),
+        None,
+        None,
+        rx,
+    );
 
     // Byte offset right after the crab emoji on line 1 (🦀 is 4 UTF-8 bytes, 2 UTF-16 units)
     let after_crab = content.find("🦀").unwrap() + "🦀".len();
@@ -134,6 +154,8 @@ fn lsp_document_lifecycle_and_completion_insertion() {
         doc_scroll: 0,
         pending_resolve_idx: None,
         resolved_indices: HashSet::new(),
+
+        lowercase_filter_keys: Vec::new(),
     });
     app.accept_selected_completion();
     assert!(matches!(app.completion, CompletionUiState::Closed));
@@ -142,12 +164,10 @@ fn lsp_document_lifecycle_and_completion_insertion() {
     app.piece_tree.get_text(&mut text);
     assert_eq!(text, "fn main() {\n    println!\n}\n");
 
-    // Expect two incremental didChange notifications (delete "pri", insert "println!")
-    for _ in 0..2 {
-        match lsp_rx.try_recv().unwrap() {
-            ToLspMessage::Notification(n) => assert_eq!(n.method, "textDocument/didChange"),
-            _ => panic!("expected didChange notification"),
-        }
+    // The replacement is applied as one atomic edit with a single didChange.
+    match lsp_rx.try_recv().unwrap() {
+        ToLspMessage::Notification(n) => assert_eq!(n.method, "textDocument/didChange"),
+        _ => panic!("expected didChange notification"),
     }
 
     app.lsp_did_close();
@@ -192,10 +212,7 @@ fn completion_state_machine_filters_locally_and_handles_incomplete() {
         }
         _ => panic!("expected Invoked completion request"),
     }
-    assert!(matches!(
-        app.completion,
-        CompletionUiState::Pending { .. }
-    ));
+    assert!(matches!(app.completion, CompletionUiState::Pending { .. }));
 
     // 2. Server responds with is_incomplete: false -> Open
     app.completion = CompletionUiState::Open(CompletionState {
@@ -221,6 +238,8 @@ fn completion_state_machine_filters_locally_and_handles_incomplete() {
         doc_scroll: 0,
         pending_resolve_idx: None,
         resolved_indices: HashSet::new(),
+
+        lowercase_filter_keys: Vec::new(),
     });
 
     // 3. Typing 'r' while Open with is_incomplete: false -> filters locally, NO new request
@@ -230,7 +249,10 @@ fn completion_state_machine_filters_locally_and_handles_incomplete() {
         ToLspMessage::Notification(n) => assert_eq!(n.method, "textDocument/didChange"),
         _ => panic!("expected didChange"),
     }
-    assert!(lsp_rx.try_recv().is_err(), "should not re-request when is_incomplete is false");
+    assert!(
+        lsp_rx.try_recv().is_err(),
+        "should not re-request when is_incomplete is false"
+    );
     if let CompletionUiState::Open(ref state) = app.completion {
         assert_eq!(state.filtered_indices, vec![0, 1]); // println!, print! (panic! filtered out)
     } else {
@@ -278,7 +300,8 @@ fn auto_indent_and_smart_enter_between_braces() {
     app.handle_insert_enter();
 
     let mut text = String::new();
-    app.piece_tree.get_sub_text(&mut text, 0, app.piece_tree.get_tree_len());
+    app.piece_tree
+        .get_sub_text(&mut text, 0, app.piece_tree.get_tree_len());
     assert_eq!(text, "    let x = 1;\n    ");
     assert_eq!(app.index, "    let x = 1;\n    ".len());
 
@@ -289,7 +312,8 @@ fn auto_indent_and_smart_enter_between_braces() {
     app2.handle_insert_enter();
 
     let mut text2 = String::new();
-    app2.piece_tree.get_sub_text(&mut text2, 0, app2.piece_tree.get_tree_len());
+    app2.piece_tree
+        .get_sub_text(&mut text2, 0, app2.piece_tree.get_tree_len());
     assert_eq!(text2, "    fn foo() {\n        \n    }");
     assert_eq!(app2.index, "    fn foo() {\n        ".len());
 }
@@ -301,14 +325,16 @@ fn autopairs_overtype_and_pair_backspace() {
     // '(' inserts '()' and places cursor between them
     app.handle_insert_char('(');
     let mut text = String::new();
-    app.piece_tree.get_sub_text(&mut text, 0, app.piece_tree.get_tree_len());
+    app.piece_tree
+        .get_sub_text(&mut text, 0, app.piece_tree.get_tree_len());
     assert_eq!(text, "()");
     assert_eq!(app.index, 1);
 
     // Overtyping ')' moves cursor past ')' without duplicating it
     app.handle_insert_char(')');
     text.clear();
-    app.piece_tree.get_sub_text(&mut text, 0, app.piece_tree.get_tree_len());
+    app.piece_tree
+        .get_sub_text(&mut text, 0, app.piece_tree.get_tree_len());
     assert_eq!(text, "()");
     assert_eq!(app.index, 2);
 
@@ -317,7 +343,8 @@ fn autopairs_overtype_and_pair_backspace() {
     assert_eq!(app.index, 3);
     app.handle_insert_backspace();
     text.clear();
-    app.piece_tree.get_sub_text(&mut text, 0, app.piece_tree.get_tree_len());
+    app.piece_tree
+        .get_sub_text(&mut text, 0, app.piece_tree.get_tree_len());
     assert_eq!(text, "()");
     assert_eq!(app.index, 2);
 }
@@ -329,14 +356,16 @@ fn tab_backtab_soft_backspace_and_open_lines() {
     // Tab at col 0 inserts 4 spaces
     app.handle_insert_tab();
     let mut text = String::new();
-    app.piece_tree.get_sub_text(&mut text, 0, app.piece_tree.get_tree_len());
+    app.piece_tree
+        .get_sub_text(&mut text, 0, app.piece_tree.get_tree_len());
     assert_eq!(text, "    let x = 1;");
     assert_eq!(app.index, 4);
 
     // Soft-tab backspace deletes 4 spaces at once
     app.handle_insert_backspace();
     text.clear();
-    app.piece_tree.get_sub_text(&mut text, 0, app.piece_tree.get_tree_len());
+    app.piece_tree
+        .get_sub_text(&mut text, 0, app.piece_tree.get_tree_len());
     assert_eq!(text, "let x = 1;");
     assert_eq!(app.index, 0);
 
@@ -345,7 +374,8 @@ fn tab_backtab_soft_backspace_and_open_lines() {
     app.handle_insert_char('a');
     app.handle_insert_backtab();
     text.clear();
-    app.piece_tree.get_sub_text(&mut text, 0, app.piece_tree.get_tree_len());
+    app.piece_tree
+        .get_sub_text(&mut text, 0, app.piece_tree.get_tree_len());
     assert_eq!(text, "alet x = 1;");
     assert_eq!(app.index, 1);
 
@@ -353,7 +383,8 @@ fn tab_backtab_soft_backspace_and_open_lines() {
     let mut app2 = make_test_app("fn main() {");
     app2.open_line_below();
     let mut text2 = String::new();
-    app2.piece_tree.get_sub_text(&mut text2, 0, app2.piece_tree.get_tree_len());
+    app2.piece_tree
+        .get_sub_text(&mut text2, 0, app2.piece_tree.get_tree_len());
     assert_eq!(text2, "fn main() {\n    ");
     assert!(matches!(app2.mode, Mode::Insert));
 
@@ -364,7 +395,8 @@ fn tab_backtab_soft_backspace_and_open_lines() {
     app3.mode = Mode::Visual;
     app3.surround_visual_selection('(', ')');
     let mut text3 = String::new();
-    app3.piece_tree.get_sub_text(&mut text3, 0, app3.piece_tree.get_tree_len());
+    app3.piece_tree
+        .get_sub_text(&mut text3, 0, app3.piece_tree.get_tree_len());
     assert_eq!(text3, "(hello)");
     assert!(matches!(app3.mode, Mode::Normal));
 }
@@ -432,7 +464,8 @@ fn lsp_diagnostics_filtering_counts_and_current_line() {
     // Move cursor onto line 1 -> current diagnostic message & footer summary reflect it
     app.index = "fn main() {\n    let x = ".len();
     assert_eq!(
-        app.diagnostic_at_cursor_or_line().map(App::diagnostic_message_text),
+        app.diagnostic_at_cursor_or_line()
+            .map(App::diagnostic_message_text),
         Some("expected expression")
     );
     let footer_text: String = app
@@ -519,7 +552,13 @@ fn leader_key_triggers_code_actions_and_formatting_and_cancels() {
     app.handle_lsp_diagnostics(
         doc_uri,
         None,
-        vec![make_diag(1, 12, 13, DiagnosticSeverity::Error, "missing expr")],
+        vec![make_diag(
+            1,
+            12,
+            13,
+            DiagnosticSeverity::Error,
+            "missing expr",
+        )],
     );
     app.index = "fn main() {\n    let x = ".len();
     app.compute_position_from_index_due_to_insertion();
@@ -537,17 +576,24 @@ fn leader_key_triggers_code_actions_and_formatting_and_cancels() {
     assert_eq!(app.pending_operator, Some(PendingOperator::LeaderLsp));
     press_key(&mut app, KeyCode::Char('a'));
     assert_eq!(app.pending_operator, None);
-    assert!(matches!(app.code_actions, CodeActionUiState::Pending { .. }));
+    assert!(matches!(
+        app.code_actions,
+        CodeActionUiState::Pending { .. }
+    ));
     match lsp_rx.try_recv().unwrap() {
         ToLspMessage::Request {
             method,
             params,
             kind,
+            ..
         } => {
             assert_eq!(method, "textDocument/codeAction");
             assert_eq!(kind, LspRequestKind::CodeAction);
             assert_eq!(params["range"]["start"]["line"], 1);
-            assert_eq!(params["context"]["diagnostics"].as_array().unwrap().len(), 1);
+            assert_eq!(
+                params["context"]["diagnostics"].as_array().unwrap().len(),
+                1
+            );
             assert_eq!(params["context"]["triggerKind"], 1);
         }
         _ => panic!("expected codeAction request"),
@@ -571,6 +617,7 @@ fn leader_key_triggers_code_actions_and_formatting_and_cancels() {
             method,
             params,
             kind,
+            ..
         } => {
             assert_eq!(method, "textDocument/formatting");
             assert_eq!(kind, LspRequestKind::Formatting);
@@ -652,7 +699,9 @@ fn code_actions_popup_navigation_apply_resolve_and_command() {
     let actions = vec![
         CodeActionResponse::CodeAction(CodeAction {
             title: "Unavailable action".to_string(),
-            disabled: Some(gen_lsp_types::CodeActionDisabled::new("not applicable".to_string())),
+            disabled: Some(gen_lsp_types::CodeActionDisabled::new(
+                "not applicable".to_string(),
+            )),
             ..Default::default()
         }),
         CodeActionResponse::CodeAction(CodeAction {
@@ -729,6 +778,7 @@ fn code_actions_popup_navigation_apply_resolve_and_command() {
             method,
             params,
             kind,
+            ..
         } => {
             assert_eq!(method, "workspace/executeCommand");
             assert_eq!(kind, LspRequestKind::ExecuteCommand);
@@ -749,7 +799,10 @@ fn code_actions_popup_navigation_apply_resolve_and_command() {
         version: app.document_version,
     });
     press_key(&mut app, KeyCode::Enter);
-    assert!(matches!(app.code_actions, CodeActionUiState::Pending { .. }));
+    assert!(matches!(
+        app.code_actions,
+        CodeActionUiState::Pending { .. }
+    ));
     match lsp_rx.try_recv().unwrap() {
         ToLspMessage::Request { method, kind, .. } => {
             assert_eq!(method, "codeAction/resolve");
@@ -921,7 +974,17 @@ fn formatting_applies_edits_preserves_cursor_undoes_and_discards_stale() {
 #[test]
 fn code_actions_empty_while_indexing_shows_indexing_status() {
     let (_ui_tx, ui_rx) = mpsc::channel();
-    let mut app = App::new("fn main() {}\n", 80, 24, true, None, "src/main.rs".to_string(), None, None, ui_rx);
+    let mut app = App::new(
+        "fn main() {}\n",
+        80,
+        24,
+        true,
+        None,
+        "src/main.rs".to_string(),
+        None,
+        None,
+        ui_rx,
+    );
     app.document_opened = true;
     app.code_actions = CodeActionUiState::Pending {
         version: app.document_version,
@@ -946,7 +1009,17 @@ fn code_actions_empty_while_indexing_shows_indexing_status() {
 fn completion_resolve_merges_docs_and_caches_result() {
     let (_ui_tx, ui_rx) = mpsc::channel();
     let (lsp_tx, lsp_rx) = mpsc::channel();
-    let mut app = App::new("fn main() {}\n", 80, 24, true, None, "src/main.rs".to_string(), None, None, ui_rx);
+    let mut app = App::new(
+        "fn main() {}\n",
+        80,
+        24,
+        true,
+        None,
+        "src/main.rs".to_string(),
+        None,
+        None,
+        ui_rx,
+    );
     app.document_opened = true;
     app.to_lsp_tx = Some(lsp_tx);
     app.server_capabilities = Some(ServerCapabilities {
@@ -971,6 +1044,8 @@ fn completion_resolve_merges_docs_and_caches_result() {
         doc_scroll: 0,
         pending_resolve_idx: None,
         resolved_indices: HashSet::new(),
+
+        lowercase_filter_keys: Vec::new(),
     });
 
     app.request_resolve_selected_completion();
@@ -995,11 +1070,17 @@ fn completion_resolve_merges_docs_and_caches_result() {
     if let CompletionUiState::Open(ref state) = app.completion {
         assert!(state.pending_resolve_idx.is_none());
         assert!(state.resolved_indices.contains(&0));
-        assert_eq!(state.all_items[0].detail.as_deref(), Some("macro_rules! println"));
+        assert_eq!(
+            state.all_items[0].detail.as_deref(),
+            Some("macro_rules! println")
+        );
         assert!(state.all_items[0].documentation.is_some());
         let lines = App::format_doc_lines(state.all_items[0].documentation.as_ref().unwrap());
         let rendered: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
-        assert_eq!(rendered, vec!["Print", "Prints to stdout.", "println!(\"hi\");"]);
+        assert_eq!(
+            rendered,
+            vec!["Print", "Prints to stdout.", "println!(\"hi\");"]
+        );
     } else {
         panic!("expected Open completion state");
     }
@@ -1014,7 +1095,17 @@ fn draw_renders_loading_code_actions_and_completion_docs_panes() {
     use ratatui::{Terminal, backend::TestBackend};
 
     let (_ui_tx, ui_rx) = mpsc::channel();
-    let mut app = App::new("fn main() {\n    pr\n}\n", 100, 30, true, None, "src/main.rs".to_string(), None, None, ui_rx);
+    let mut app = App::new(
+        "fn main() {\n    pr\n}\n",
+        100,
+        30,
+        true,
+        None,
+        "src/main.rs".to_string(),
+        None,
+        None,
+        ui_rx,
+    );
     app.compute_line_starts_with_wrap();
     app.code_actions = CodeActionUiState::Pending {
         version: app.document_version,
@@ -1052,6 +1143,8 @@ fn draw_renders_loading_code_actions_and_completion_docs_panes() {
         doc_scroll: 0,
         pending_resolve_idx: None,
         resolved_indices: HashSet::new(),
+
+        lowercase_filter_keys: Vec::new(),
     });
     terminal.draw(|f| app.draw(f)).unwrap();
     let buf_text: String = terminal
@@ -1107,6 +1200,8 @@ fn accepting_completion_applies_additional_text_edits_atomically() {
         doc_scroll: 0,
         pending_resolve_idx: None,
         resolved_indices: HashSet::new(),
+
+        lowercase_filter_keys: Vec::new(),
     });
 
     app.accept_selected_completion();
@@ -1167,6 +1262,8 @@ fn selecting_cached_completion_clears_stale_pending_resolve() {
         doc_scroll: 0,
         pending_resolve_idx: None,
         resolved_indices: HashSet::new(),
+
+        lowercase_filter_keys: Vec::new(),
     });
 
     app.request_resolve_selected_completion();
@@ -1186,4 +1283,821 @@ fn selecting_cached_completion_clears_stale_pending_resolve() {
         lsp_rx.try_recv().unwrap(),
         ToLspMessage::Cancel(LspRequestKind::CompletionResolve)
     ));
+}
+
+#[test]
+fn handle_resize_on_trailing_newline_does_not_loop_or_pad_empty_lines() {
+    let (_tx, rx) = mpsc::channel();
+    let mut app = App::new(
+        "hello\n",
+        20,
+        5,
+        true,
+        None,
+        "test.txt".to_string(),
+        None,
+        None,
+        rx,
+    );
+    app.index = app.piece_tree.get_tree_len();
+    app.handle_resize(15, 30);
+    // "hello\n" has exactly 1 content line + 1 trailing empty line.
+    assert_eq!(app.render_lines.len(), 2);
+}
+
+#[test]
+fn insert_left_from_after_empty_line_does_not_panic() {
+    let (_tx, rx) = mpsc::channel();
+    let mut app = App::new(
+        "\nabc",
+        20,
+        10,
+        false,
+        None,
+        "test.txt".to_string(),
+        None,
+        None,
+        rx,
+    );
+    app.compute_line_starts_with_no_wrap();
+    app.mode = Mode::Insert;
+    app.row_number = 1;
+    app.line_column = 0;
+    app.index = 1;
+    app.handle_key_event(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(app.index, 0);
+    assert_eq!(app.row_number, 0);
+}
+
+#[test]
+fn zero_width_diagnostic_on_multibyte_char_snaps_to_char_boundary() {
+    let (_tx, rx) = mpsc::channel();
+    let mut app = App::new(
+        "🦀ok",
+        20,
+        10,
+        false,
+        None,
+        "test.rs".to_string(),
+        None,
+        None,
+        rx,
+    );
+    let uri = app.document_uri.clone().unwrap();
+    app.handle_lsp_diagnostics(
+        uri,
+        None,
+        vec![Diagnostic {
+            range: LspRange::new(LspPosition::new(0, 0), LspPosition::new(0, 0)),
+            severity: Some(DiagnosticSeverity::Error),
+            message: gen_lsp_types::Message::String("err".to_string()),
+            ..Default::default()
+        }],
+    );
+    let ranges = app.visible_diagnostic_ranges(0, app.piece_tree.get_tree_len());
+    assert_eq!(ranges.len(), 1);
+    assert_eq!(ranges[0].1, 0..4);
+    assert!(app.buffer.is_char_boundary(ranges[0].1.end));
+}
+
+#[test]
+fn move_down_scrolled_near_eof_does_not_panic() {
+    let content: String = (0..25).map(|i| format!("line{i}\n")).collect();
+    let (_tx, rx) = mpsc::channel();
+    let mut app = App::new(
+        &content,
+        40,
+        10,
+        false,
+        None,
+        "test.txt".to_string(),
+        None,
+        None,
+        rx,
+    );
+    // Simulate scrolled viewport where remaining render_lines < window_height.
+    while app.render_lines.len() < 25 && app.has_more_hard_lines() {
+        app.request_more_lines();
+    }
+    app.top_visible_line.pos_into_render_lines = app.render_lines.len() - 5;
+    app.row_number = 4;
+    app.move_down();
+    assert_eq!(app.row_number, 4);
+}
+
+#[test]
+fn noop_insert_and_delete_do_not_desync_undo_states() {
+    let mut app = test_app();
+    app.insert(0, "hello");
+    assert_eq!(app.undo_states.len(), 1);
+    app.insert(5, "");
+    app.delete(5, 3);
+    app.delete(0, 0);
+    assert_eq!(app.undo_states.len(), 1);
+    app.undo();
+    let mut text = String::new();
+    app.piece_tree.get_text(&mut text);
+    assert_eq!(text, "");
+}
+
+#[test]
+fn save_file_empty_path_errors_and_exiting_does_not_quit() {
+    let (_tx, rx) = mpsc::channel();
+    let mut app = App::new("hi", 40, 10, false, None, String::new(), None, None, rx);
+    assert!(app.save_file().is_err());
+
+    app.mode = Mode::Exiting;
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE))
+        .unwrap();
+    assert!(!app.exit);
+    assert!(matches!(app.mode, Mode::Normal));
+    assert!(app.lsp_status_message.is_some());
+
+    app.mode = Mode::Exiting;
+    app.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+    assert!(matches!(app.mode, Mode::Normal));
+}
+
+#[test]
+fn single_segment_wrap_marks_line_independent() {
+    let (_tx, rx) = mpsc::channel();
+    // 2-column wide char with window_width = 1 produces a single wrapped segment.
+    let mut app = App::new(
+        "🦀",
+        1,
+        10,
+        true,
+        None,
+        "test.txt".to_string(),
+        None,
+        None,
+        rx,
+    );
+    app.compute_line_starts_with_wrap();
+    assert_eq!(app.render_lines.len(), 1);
+    assert!(matches!(
+        app.render_lines[0].line_type,
+        LineType::Independent
+    ));
+}
+
+#[test]
+fn stale_lsp_completion_and_failure_events_are_ignored() {
+    let (_ui_tx, ui_rx) = mpsc::channel();
+    let mut app = App::new(
+        "fn main() {\n    p\n}\n",
+        80,
+        24,
+        false,
+        None,
+        "src/main.rs".to_string(),
+        None,
+        None,
+        ui_rx,
+    );
+    app.compute_line_starts_with_no_wrap();
+    app.mode = Mode::Insert;
+    app.index = "fn main() {\n    p".len();
+    app.completion = CompletionUiState::Pending {
+        triggered_by_char: false,
+    };
+    app.pending_lsp_requests
+        .insert(LspRequestKind::Completion, 10);
+
+    let stale_items = vec![CompletionItem {
+        label: "stale".to_string(),
+        ..Default::default()
+    }];
+    app.process_ui_event(UIEvent::LspCompletions {
+        token: 9,
+        items: stale_items.clone(),
+        is_incomplete: false,
+    })
+    .unwrap();
+    assert!(matches!(app.completion, CompletionUiState::Pending { .. }));
+
+    app.process_ui_event(UIEvent::LspRequestFailed {
+        token: 9,
+        kind: LspRequestKind::Completion,
+        message: "old failure".to_string(),
+    })
+    .unwrap();
+    assert!(matches!(app.completion, CompletionUiState::Pending { .. }));
+    assert!(app.lsp_status_message.is_none());
+
+    let fresh_items = vec![
+        CompletionItem {
+            label: "print".to_string(),
+            ..Default::default()
+        },
+        CompletionItem {
+            label: "panic".to_string(),
+            ..Default::default()
+        },
+    ];
+    app.process_ui_event(UIEvent::LspCompletions {
+        token: 10,
+        items: fresh_items,
+        is_incomplete: false,
+    })
+    .unwrap();
+    if let CompletionUiState::Open(ref state) = app.completion {
+        assert_eq!(state.all_items.len(), 2);
+        assert_eq!(state.selected, 0);
+    } else {
+        panic!("expected fresh completion response to be accepted");
+    }
+}
+
+#[test]
+fn completion_refresh_preserves_selection_and_does_not_mix_resolved_items() {
+    let (_ui_tx, ui_rx) = mpsc::channel();
+    let mut app = App::new(
+        "fn main() {\n    \n}\n",
+        80,
+        24,
+        false,
+        None,
+        "src/main.rs".to_string(),
+        None,
+        None,
+        ui_rx,
+    );
+    app.mode = Mode::Insert;
+    app.index = "fn main() {\n    ".len();
+    let overloaded_a = CompletionItem {
+        label: "new".to_string(),
+        kind: Some(CompletionItemKind::Function),
+        data: Some(serde_json::json!({"id": "a"})),
+        ..Default::default()
+    };
+    let overloaded_b = CompletionItem {
+        label: "new".to_string(),
+        kind: Some(CompletionItemKind::Function),
+        data: Some(serde_json::json!({"id": "b"})),
+        ..Default::default()
+    };
+    let mut resolved_a = overloaded_a.clone();
+    resolved_a.detail = Some("resolved docs".to_string());
+    app.completion = CompletionUiState::Open(CompletionState {
+        all_items: vec![
+            CompletionItem {
+                label: "alpha".to_string(),
+                ..Default::default()
+            },
+            resolved_a,
+        ],
+        filtered_indices: vec![0, 1],
+        is_incomplete: true,
+        selected: 1,
+        scroll_offset: 0,
+        triggered_by_char: false,
+        doc_scroll: 3,
+        pending_resolve_idx: None,
+        resolved_indices: HashSet::from([1]),
+
+        lowercase_filter_keys: Vec::new(),
+    });
+    app.pending_lsp_requests
+        .insert(LspRequestKind::Completion, 21);
+    app.process_ui_event(UIEvent::LspCompletions {
+        token: 21,
+        items: vec![
+            CompletionItem {
+                label: "alpha".to_string(),
+                ..Default::default()
+            },
+            overloaded_b.clone(),
+            overloaded_a.clone(),
+        ],
+        is_incomplete: false,
+    })
+    .unwrap();
+    if let CompletionUiState::Open(ref state) = app.completion {
+        assert_eq!(state.selected, 2);
+        assert_eq!(state.doc_scroll, 3);
+        assert!(
+            state.all_items[1].detail.is_none(),
+            "unresolved item with different data must not inherit another item's docs"
+        );
+        assert!(!state.resolved_indices.contains(&1));
+        assert_eq!(state.all_items[2].detail.as_deref(), Some("resolved docs"));
+        assert!(state.resolved_indices.contains(&2));
+    } else {
+        panic!("expected Open completion state");
+    }
+}
+
+#[test]
+fn horizontal_scrolling_clamps_visible_column_and_handles_short_lines() {
+    let (_tx, rx) = mpsc::channel();
+    let mut app = App::new(
+        "abcdefghijklmnopqrstuvwxyz",
+        10,
+        10,
+        false,
+        None,
+        "test.txt".to_string(),
+        None,
+        None,
+        rx,
+    );
+    app.compute_line_starts_with_no_wrap();
+    app.line_column = 20;
+    app.compute_new_horizontal_start_line();
+    assert!(app.column_number <= app.window_width.saturating_sub(1));
+    assert_eq!(app.start_of_line + app.column_number, 20);
+
+    // A stale start_of_line wider than the line must not underflow.
+    app.line_column = 0;
+    app.start_of_line = 100;
+    app.column_number = 0;
+    app.compute_index_from_row_and_col();
+    assert_eq!(app.index, 0);
+    assert_eq!(app.line_column, 0);
+
+    let (_tx2, rx2) = mpsc::channel();
+    let mut wrap_app = App::new(
+        "abcdefghijklmnopqrstuvwxyz",
+        5,
+        10,
+        true,
+        None,
+        "test.txt".to_string(),
+        None,
+        None,
+        rx2,
+    );
+    wrap_app.compute_line_starts_with_wrap();
+    wrap_app.line_column = 12;
+    wrap_app.compute_new_horizontal_start_line();
+    assert_eq!(wrap_app.column_number, 4);
+}
+
+#[test]
+fn syntax_reparse_uses_real_edit_points() {
+    let (_tx, rx) = mpsc::channel();
+    let (parser, query, styles) = crate::rust_ide_features_setup::rust_syntax_highlighting_setup()
+        .expect("rust parser setup");
+    let mut app = App::new(
+        "fn main() {\n}\n",
+        80,
+        24,
+        false,
+        Some(parser),
+        "src/main.rs".to_string(),
+        Some(query),
+        Some(styles),
+        rx,
+    );
+    app.compute_line_starts_with_no_wrap();
+    let insert_at = "fn main() {\n".len();
+    app.insert(insert_at, "    let x = 1;\n");
+    let tree = app.syntax_tree.as_ref().unwrap();
+    assert!(
+        !tree.root_node().has_error(),
+        "tree-sitter edit points should keep the tree valid"
+    );
+}
+
+#[test]
+fn grapheme_movement_wide_chars_and_crlf_backspace() {
+    let (_tx, rx) = mpsc::channel();
+    let mut app = App::new(
+        "e\u{301}x",
+        20,
+        10,
+        false,
+        None,
+        "test.txt".to_string(),
+        None,
+        None,
+        rx,
+    );
+    app.compute_line_starts_with_no_wrap();
+    app.mode = Mode::Insert;
+    app.index = 3; // after "e\u{301}", before "x"
+    app.compute_position_from_index_due_to_insertion();
+    app.move_left();
+    assert_eq!(app.index, 0);
+    assert_eq!(app.line_column, 0);
+    app.move_right();
+    assert_eq!(app.index, 3);
+    assert_eq!(app.line_column, 1);
+
+    let (_tx2, rx2) = mpsc::channel();
+    let mut wide = App::new(
+        "🦀",
+        20,
+        10,
+        false,
+        None,
+        "test.txt".to_string(),
+        None,
+        None,
+        rx2,
+    );
+    wide.compute_line_starts_with_no_wrap();
+    wide.handle_key_event(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(wide.index, 0);
+    assert_eq!(wide.line_column, 0);
+
+    let (_tx3, rx3) = mpsc::channel();
+    let mut crlf = App::new(
+        "a\r\nb",
+        20,
+        10,
+        false,
+        None,
+        "test.txt".to_string(),
+        None,
+        None,
+        rx3,
+    );
+    crlf.compute_line_starts_with_no_wrap();
+    crlf.mode = Mode::Insert;
+    crlf.index = 3; // start of line "b"
+    crlf.handle_insert_backspace();
+    let mut text = String::new();
+    crlf.piece_tree.get_text(&mut text);
+    assert_eq!(text, "ab");
+    assert_eq!(crlf.index, 1);
+}
+
+#[test]
+fn vim_paste_visual_delete_and_repeat_keys() {
+    let (_tx, rx) = mpsc::channel();
+    let mut app = App::new(
+        "ab",
+        20,
+        10,
+        false,
+        None,
+        "test.txt".to_string(),
+        None,
+        None,
+        rx,
+    );
+    app.compute_line_starts_with_no_wrap();
+    app.yank_buffer = "X".to_string();
+    app.yank_is_linewise = false;
+    press_key(&mut app, KeyCode::Char('p'));
+    let mut text = String::new();
+    app.piece_tree.get_text(&mut text);
+    assert_eq!(text, "aXb");
+
+    // Visual delete yanks the selection and leaves Normal cursor on a valid grapheme.
+    let (_tx2, rx2) = mpsc::channel();
+    let mut visual = App::new(
+        "ab",
+        20,
+        10,
+        false,
+        None,
+        "test.txt".to_string(),
+        None,
+        None,
+        rx2,
+    );
+    visual.compute_line_starts_with_no_wrap();
+    visual.index = 1;
+    visual.start_of_visual_highlight = 1;
+    visual.mode = Mode::Visual;
+    press_key(&mut visual, KeyCode::Char('d'));
+    let mut text = String::new();
+    visual.piece_tree.get_text(&mut text);
+    assert_eq!(text, "a");
+    assert_eq!(visual.yank_buffer, "b");
+    assert_eq!(visual.index, 0);
+
+    // Linewise yy/p inserts a new line after the current line.
+    let (_tx3, rx3) = mpsc::channel();
+    let mut linewise = App::new(
+        "one\ntwo\nthree\n",
+        20,
+        10,
+        false,
+        None,
+        "test.txt".to_string(),
+        None,
+        None,
+        rx3,
+    );
+    linewise.compute_line_starts_with_no_wrap();
+    press_key(&mut linewise, KeyCode::Char('y'));
+    press_key(&mut linewise, KeyCode::Char('y'));
+    press_key(&mut linewise, KeyCode::Char('p'));
+    let mut text = String::new();
+    linewise.piece_tree.get_text(&mut text);
+    assert_eq!(text, "one\none\ntwo\nthree\n");
+
+    // dd on the last line removes it and clamps the Normal cursor.
+    let (_tx4, rx4) = mpsc::channel();
+    let mut last = App::new(
+        "a\nb",
+        20,
+        10,
+        false,
+        None,
+        "test.txt".to_string(),
+        None,
+        None,
+        rx4,
+    );
+    last.compute_line_starts_with_no_wrap();
+    last.index = 2;
+    last.compute_position_from_index_due_to_insertion();
+    press_key(&mut last, KeyCode::Char('d'));
+    press_key(&mut last, KeyCode::Char('d'));
+    let mut text = String::new();
+    last.piece_tree.get_text(&mut text);
+    assert_eq!(text, "a");
+    assert_eq!(last.index, 0);
+
+    // Repeat key events are processed in Insert mode.
+    let (_tx5, rx5) = mpsc::channel();
+    let mut repeat = App::new(
+        "",
+        20,
+        10,
+        false,
+        None,
+        "test.txt".to_string(),
+        None,
+        None,
+        rx5,
+    );
+    repeat.compute_line_starts_with_no_wrap();
+    repeat.mode = Mode::Insert;
+    let mut evt = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE);
+    evt.kind = event::KeyEventKind::Repeat;
+    repeat.handle_key_event(evt).unwrap();
+    let mut text = String::new();
+    repeat.piece_tree.get_text(&mut text);
+    assert_eq!(text, "x");
+}
+
+#[test]
+fn server_logs_are_capped_close_completion_cancels_and_formatting_detects_indent() {
+    let (_ui_tx, ui_rx) = mpsc::channel();
+    let (lsp_tx, lsp_rx) = mpsc::channel();
+    let mut app = App::new(
+        "\tfn main() {}\n",
+        80,
+        24,
+        false,
+        None,
+        "src/main.rs".to_string(),
+        None,
+        None,
+        ui_rx,
+    );
+    app.compute_line_starts_with_no_wrap();
+    app.to_lsp_tx = Some(lsp_tx);
+    app.lsp_did_open();
+    let _ = lsp_rx.try_recv().unwrap();
+
+    app.mode = Mode::Insert;
+    app.request_completions(CompletionTriggerKind::Invoked, None);
+    let _ = lsp_rx.try_recv().unwrap();
+    app.close_completion();
+    assert!(matches!(
+        lsp_rx.try_recv().unwrap(),
+        ToLspMessage::Cancel(LspRequestKind::Completion)
+    ));
+
+    for i in 0..150 {
+        app.set_lsp_status(format!("log {i}"), MessageType::Info);
+    }
+    assert_eq!(app.server_logs.len(), 100);
+    assert_eq!(app.server_logs.back().unwrap().message, "log 149");
+
+    let options = app.detect_formatting_options();
+    assert!(!options.insert_spaces);
+
+    let (_t, rx_file) = mpsc::channel();
+    let mut unsaved = App::new(
+        "  fn main() {}\n",
+        80,
+        24,
+        false,
+        None,
+        String::new(),
+        None,
+        None,
+        rx_file,
+    );
+    let space_options = unsaved.detect_formatting_options();
+    assert!(space_options.insert_spaces);
+    assert_eq!(space_options.tab_size, 2);
+    assert_eq!(
+        unsaved.save_file().unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
+}
+
+#[test]
+fn wrap_refresh_caps_render_lines_and_resumes_when_scrolling() {
+    let content = "word ".repeat(400);
+    let (_tx, rx) = mpsc::channel();
+    let mut app = App::new(
+        &content,
+        8,
+        4,
+        true,
+        None,
+        "test.txt".to_string(),
+        None,
+        None,
+        rx,
+    );
+    app.compute_line_starts_with_wrap();
+    let full_render_lines = app.render_lines.len();
+    assert!(full_render_lines > 100);
+
+    app.index = 0;
+    app.mode = Mode::Insert;
+    app.insert(0, "X");
+    assert!(
+        app.render_lines.len() <= 8,
+        "refresh should cap wrap work to the viewport, got {}",
+        app.render_lines.len()
+    );
+
+    app.mode = Mode::Normal;
+    app.index = 0;
+    app.row_number = 2;
+    app.top_visible_line.pos_into_render_lines = 0;
+    app.top_visible_line.hard_line_info.pos_into_render_lines = 0;
+    app.compute_index_from_row_and_col();
+    for _ in 0..40 {
+        app.move_down();
+        assert!(
+            app.render_lines.len()
+                <= app.top_visible_line.pos_into_render_lines + app.window_height + 4,
+            "render lines should stay roughly viewport-sized while scrolling"
+        );
+        let mut text = String::new();
+        app.piece_tree.get_text(&mut text);
+        assert!(text.starts_with('X'));
+        assert_eq!(text.len(), content.len() + 1);
+    }
+    assert!(app.index > 20);
+}
+
+#[test]
+fn highlight_markdown_and_completion_filter_caches_reuse_and_invalidate() {
+    let (_tx, rx) = mpsc::channel();
+    let (parser, query, styles) = crate::rust_ide_features_setup::rust_syntax_highlighting_setup()
+        .expect("rust parser setup");
+    let mut app = App::new(
+        "fn main() {\n    let x = 1;\n}\n",
+        80,
+        24,
+        false,
+        Some(parser),
+        "src/main.rs".to_string(),
+        Some(query),
+        Some(styles),
+        rx,
+    );
+    app.compute_line_starts_with_no_wrap();
+    let lines = app.get_display_content();
+    assert!(!lines.is_empty());
+    assert_eq!(
+        app.highlight_cache.borrow().generation,
+        app.highlight_generation
+    );
+    let ranges_ptr = app.highlight_cache.borrow().ranges.as_ptr();
+    let _ = app.get_display_content();
+    assert_eq!(
+        app.highlight_cache.borrow().ranges.as_ptr(),
+        ranges_ptr,
+        "unchanged viewport should reuse cached highlight ranges"
+    );
+
+    let generation = app.highlight_generation;
+    app.insert(0, "// comment\n");
+    assert_ne!(app.highlight_generation, generation);
+    let _ = app.get_display_content();
+    assert_eq!(
+        app.highlight_cache.borrow().generation,
+        app.highlight_generation
+    );
+
+    let doc = Documentation::MarkupContent(gen_lsp_types::MarkupContent {
+        kind: gen_lsp_types::MarkupKind::Markdown,
+        value: "# Title\nBody with `code`.".to_string(),
+    });
+    let first = app.formatted_doc_lines_cached(&doc);
+    let second = app.formatted_doc_lines_cached(&doc);
+    assert!(std::rc::Rc::ptr_eq(&first, &second));
+    assert_eq!(first.len(), 2);
+
+    let other_doc = Documentation::String("other".to_string());
+    let third = app.formatted_doc_lines_cached(&other_doc);
+    assert!(!std::rc::Rc::ptr_eq(&first, &third));
+
+    let items = vec![
+        CompletionItem {
+            label: "Println".to_string(),
+            filter_text: Some("PRINTLN".to_string()),
+            ..Default::default()
+        },
+        CompletionItem {
+            label: "panic!".to_string(),
+            ..Default::default()
+        },
+    ];
+    let keys = App::completion_filter_keys(&items);
+    assert_eq!(keys, vec!["println".to_string(), "panic!".to_string()]);
+    assert_eq!(App::filter_completion_items(&items, &keys, "pr"), vec![0]);
+    let mut state = CompletionState {
+        all_items: items,
+        filtered_indices: vec![0, 1],
+        lowercase_filter_keys: Vec::new(),
+        is_incomplete: false,
+        selected: 0,
+        scroll_offset: 0,
+        triggered_by_char: false,
+        doc_scroll: 0,
+        pending_resolve_idx: None,
+        resolved_indices: HashSet::new(),
+    };
+    state.ensure_filter_keys();
+    assert_eq!(state.lowercase_filter_keys, keys);
+}
+
+#[test]
+fn undo_state_history_is_capped_like_piece_tree() {
+    let mut app = test_app();
+    let edit = ByteEdit {
+        start_byte: 0,
+        old_end_byte: 0,
+        new_end_byte: 1,
+        start_position: Point::new(0, 0),
+        old_end_position: Point::new(0, 0),
+        new_end_position: Point::new(0, 1),
+    };
+    for _ in 0..crate::piece_tree::MAX_UNDO_HISTORY + 5 {
+        let state = app.snapshot(edit);
+        app.push_undo_state(state);
+    }
+    assert_eq!(app.undo_states.len(), crate::piece_tree::MAX_UNDO_HISTORY);
+}
+
+#[test]
+fn save_file_reports_write_failure_and_keeps_dirty_flag() {
+    let dir = std::env::temp_dir().join(format!(
+        "tuixt_missing_parent_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let path = dir.join("nested").join("file.rs");
+    let (_tx, rx) = mpsc::channel();
+    let mut app = App::new(
+        "hello",
+        40,
+        10,
+        false,
+        None,
+        path.to_string_lossy().to_string(),
+        None,
+        None,
+        rx,
+    );
+    app.dirty = true;
+    assert!(app.save_file().is_err());
+    assert!(app.dirty);
+}
+
+#[test]
+fn insert_right_across_wrapped_lines_reaches_logical_end() {
+    let content = "abcdefghij";
+    let (_tx, rx) = mpsc::channel();
+    let mut app = App::new(
+        content,
+        4,
+        10,
+        true,
+        None,
+        "test.txt".to_string(),
+        None,
+        None,
+        rx,
+    );
+    app.compute_line_starts_with_wrap();
+    app.mode = Mode::Insert;
+    app.index = 0;
+    app.compute_position_from_index_due_to_insertion();
+    for _ in 0..content.len() + 4 {
+        press_key(&mut app, KeyCode::Right);
+    }
+    assert_eq!(app.index, content.len());
 }
