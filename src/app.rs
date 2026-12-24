@@ -73,6 +73,14 @@ pub struct Document {
     search_input: Option<SearchInput>,
 }
 
+type LspStarter = Box<dyn FnMut(&str, &str, u64) -> crate::rust_ide_features_setup::LspHandle>;
+
+struct ActiveLspSession {
+    id: u64,
+    command: &'static str,
+    handle: crate::rust_ide_features_setup::LspHandle,
+}
+
 pub struct App {
     exit: bool,
     terminal_width: u16,
@@ -90,8 +98,9 @@ pub struct App {
     next_lsp_request_token: u64,
     pending_lsp_requests: HashMap<LspRequestKind, u64>,
     show_message_request: Option<ShowMessageRequestState>,
-    lsp_starter: Option<Box<dyn FnMut() -> crate::rust_ide_features_setup::LspHandle>>,
-    lsp_handles: Vec<crate::rust_ide_features_setup::LspHandle>,
+    lsp_starter: Option<LspStarter>,
+    next_lsp_session_id: u64,
+    lsp_session: Option<ActiveLspSession>,
     explorer: FileExplorer,
     init_screen: InitScreenState,
     close_tab_confirm: bool,
@@ -153,24 +162,13 @@ pub(super) enum InitInputMode {
     OpenFile,
 }
 
+#[derive(Default)]
 pub(super) struct InitScreenState {
     selected: usize,
     input_mode: Option<InitInputMode>,
     input: String,
     error: Option<String>,
     pending_leader: bool,
-}
-
-impl Default for InitScreenState {
-    fn default() -> Self {
-        Self {
-            selected: 0,
-            input_mode: None,
-            input: String::new(),
-            error: None,
-            pending_leader: false,
-        }
-    }
 }
 
 pub(super) struct ExplorerRow {
@@ -268,7 +266,7 @@ struct LspProgressItem {
 enum CompletionUiState {
     Closed,
     Pending { triggered_by_char: bool },
-    Open(CompletionState),
+    Open(Box<CompletionState>),
 }
 struct CompletionState {
     all_items: Vec<CompletionItem>,
@@ -411,7 +409,8 @@ impl App {
             pending_lsp_requests: HashMap::new(),
             show_message_request: None,
             lsp_starter: None,
-            lsp_handles: Vec::new(),
+            next_lsp_session_id: 0,
+            lsp_session: None,
             explorer: FileExplorer::default(),
             init_screen: InitScreenState::default(),
             close_tab_confirm: false,
@@ -441,17 +440,15 @@ impl App {
             pending_lsp_requests: HashMap::new(),
             show_message_request: None,
             lsp_starter: None,
-            lsp_handles: Vec::new(),
+            next_lsp_session_id: 0,
+            lsp_session: None,
             explorer: FileExplorer::default(),
             init_screen: InitScreenState::default(),
             close_tab_confirm: false,
         }
     }
 
-    pub fn set_lsp_starter(
-        &mut self,
-        starter: Box<dyn FnMut() -> crate::rust_ide_features_setup::LspHandle>,
-    ) {
+    pub fn set_lsp_starter(&mut self, starter: LspStarter) {
         self.lsp_starter = Some(starter);
         self.maybe_start_lsp();
     }
@@ -561,17 +558,35 @@ impl App {
                 }
             }
             UIEvent::LspInitialized {
+                session_id,
                 sender,
                 server_capabilities,
                 server_info,
             } => {
+                if self
+                    .lsp_session
+                    .as_ref()
+                    .is_none_or(|session| session.id != session_id)
+                {
+                    return Ok(EventRedrawKind::None);
+                }
                 self.to_lsp_tx = Some(sender);
                 self.server_capabilities = Some(*server_capabilities);
                 self.server_info = server_info;
                 self.lsp_did_open();
             }
-            UIEvent::LspSetupFailed(setup_failure_msg) => {
-                self.push_server_log(ServerLog::new(setup_failure_msg, MessageType::Error));
+            UIEvent::LspSetupFailed {
+                session_id,
+                message,
+            } => {
+                let is_active_session = self
+                    .lsp_session
+                    .as_ref()
+                    .is_some_and(|session| session.id == session_id);
+                if is_active_session {
+                    self.stop_lsp();
+                }
+                self.push_server_log(ServerLog::new(message, MessageType::Error));
                 return Ok(if self.logs_footer_shows_server_logs() {
                     EventRedrawKind::Throttled
                 } else {
@@ -787,20 +802,21 @@ impl App {
                         Self::compute_completion_popup_inner_width(&items, &filtered_indices),
                     );
                     self.active_file_mut().completion_resolve_started_at = None;
-                    self.active_file_mut().completion = CompletionUiState::Open(CompletionState {
-                        all_items: items,
-                        filtered_indices,
-                        lowercase_filter_keys,
-                        is_incomplete,
-                        selected,
-                        scroll_offset,
-                        triggered_by_char,
-                        doc_view,
-                        doc_focused,
-                        doc_keymap,
-                        pending_resolve_idx: None,
-                        resolved_indices,
-                    });
+                    self.active_file_mut().completion =
+                        CompletionUiState::Open(Box::new(CompletionState {
+                            all_items: items,
+                            filtered_indices,
+                            lowercase_filter_keys,
+                            is_incomplete,
+                            selected,
+                            scroll_offset,
+                            triggered_by_char,
+                            doc_view,
+                            doc_focused,
+                            doc_keymap,
+                            pending_resolve_idx: None,
+                            resolved_indices,
+                        }));
                     self.request_resolve_selected_completion();
                 }
             }
@@ -996,10 +1012,10 @@ pub fn style_for_capture(name: &str) -> Style {
             .add_modifier(Modifier::BOLD),
         "function" | "function.method" => Style::new().fg(Color::Rgb(0x89, 0xB4, 0xFA)),
         "function.builtin" => Style::new().fg(Color::Rgb(0x74, 0xC7, 0xEC)),
-        "function.macro" => Style::new().fg(Color::Rgb(0x94, 0xE2, 0xD5)),
+        "function.macro" | "function.special" => Style::new().fg(Color::Rgb(0x94, 0xE2, 0xD5)),
         "type" | "type.builtin" => Style::new().fg(Color::Rgb(0xF9, 0xE2, 0xAF)),
         "constructor" | "variable.builtin" => Style::new().fg(Color::Rgb(0xF3, 0x8B, 0xA8)),
-        "constant" | "constant.builtin" => Style::new().fg(Color::Rgb(0xFA, 0xB3, 0x87)),
+        "constant" | "constant.builtin" | "number" => Style::new().fg(Color::Rgb(0xFA, 0xB3, 0x87)),
         "string" => Style::new().fg(Color::Rgb(0xA6, 0xE3, 0xA1)),
         "escape" | "attribute" | "punctuation.special" => {
             Style::new().fg(Color::Rgb(0xF5, 0xC2, 0xE7))
@@ -1012,7 +1028,7 @@ pub fn style_for_capture(name: &str) -> Style {
             .fg(Color::Rgb(0xF2, 0xCD, 0xCD))
             .add_modifier(Modifier::ITALIC),
         "operator" => Style::new().fg(Color::Rgb(0x89, 0xDC, 0xEB)),
-        "punctuation.bracket" | "punctuation.delimiter" => {
+        "delimiter" | "punctuation.bracket" | "punctuation.delimiter" => {
             Style::new().fg(Color::Rgb(0x93, 0x99, 0xB2))
         }
         _ => match name.split('.').next() {
@@ -1022,7 +1038,7 @@ pub fn style_for_capture(name: &str) -> Style {
     }
 }
 
-pub fn build_rust_capture_styles(query: &Query) -> Vec<Style> {
+pub fn build_capture_styles(query: &Query) -> Vec<Style> {
     query
         .capture_names()
         .iter()
@@ -1054,11 +1070,15 @@ pub enum UIEvent {
         height: u16,
     },
     LspInitialized {
+        session_id: u64,
         sender: Sender<ToLspMessage>,
         server_capabilities: Box<ServerCapabilities>,
         server_info: Option<ServerInfo>,
     },
-    LspSetupFailed(String),
+    LspSetupFailed {
+        session_id: u64,
+        message: String,
+    },
     LspLogs {
         message: String,
         severity: MessageType,
@@ -1115,12 +1135,21 @@ pub enum UIEvent {
 }
 
 pub fn language_id_for_path(file_path: &str) -> Option<&'static str> {
-    match Path::new(file_path)
-        .extension()
-        .and_then(|ext| ext.to_str())
+    let extension = Path::new(file_path).extension()?.to_str()?;
+    if extension.eq_ignore_ascii_case("rs") {
+        Some("rust")
+    } else if extension.eq_ignore_ascii_case("c") || extension.eq_ignore_ascii_case("h") {
+        Some("c")
+    } else if extension.eq_ignore_ascii_case("cc")
+        || extension.eq_ignore_ascii_case("cpp")
+        || extension.eq_ignore_ascii_case("cxx")
+        || extension.eq_ignore_ascii_case("hh")
+        || extension.eq_ignore_ascii_case("hpp")
+        || extension.eq_ignore_ascii_case("hxx")
     {
-        Some("rs") => Some("rust"),
-        _ => None,
+        Some("cpp")
+    } else {
+        None
     }
 }
 

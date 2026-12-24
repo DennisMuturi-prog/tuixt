@@ -7,9 +7,10 @@ use crossterm::{
     terminal::size,
 };
 use tuixt::{
-    app::{App, UIEvent},
+    app::{App, UIEvent, language_id_for_path},
     rust_ide_features_setup::{
-        find_rust_project_root, path_to_uri, rust_syntax_highlighting_setup, start_rust_lsp,
+        find_c_project_root, find_rust_project_root, path_to_uri, start_lsp_for_session,
+        syntax_highlighting_setup_for_language,
     },
 };
 
@@ -40,16 +41,11 @@ fn main() -> Result<(),Box<dyn Error>>{
     execute!(std::io::stdout(), EnableBracketedPaste)?;
 
     let (ui_event_tx, ui_event_rx) = mpsc::channel::<UIEvent>();
-    let (parser, highlights_query, highlights_styles) = if file_path.ends_with(".rs")
-    {
-        let (parser, highlights_query, highlights_styles) =
-            rust_syntax_highlighting_setup().map_or((None, None, None), |(parser, query, styles)| {
-                (Some(parser), Some(query), Some(styles))
-            });
-        (parser, highlights_query, highlights_styles)
-    } else {
-        (None, None, None)
-    };
+    let (parser, highlights_query, highlights_styles) = language_id_for_path(&file_path)
+        .and_then(syntax_highlighting_setup_for_language)
+        .map_or((None, None, None), |(parser, query, styles)| {
+            (Some(parser), Some(query), Some(styles))
+        });
     let term_ui_event_tx=ui_event_tx.clone();
     thread::spawn(move || {
         while let Ok(io_evt) = event::read() {
@@ -87,11 +83,30 @@ fn main() -> Result<(),Box<dyn Error>>{
         App::new_init(initial_window_width, initial_window_height, ui_event_rx)
     };
     let lsp_ui_event_tx = ui_event_tx.clone();
-    app.set_lsp_starter(Box::new(move || {
-        let start = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-        let root_path = find_rust_project_root(&start);
+    app.set_lsp_starter(Box::new(move |language_id, file_path, session_id| {
+        let file_path = std::path::Path::new(file_path);
+        let start = if file_path.as_os_str().is_empty() {
+            std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
+        } else {
+            file_path.to_path_buf()
+        };
+        let root_path = match language_id {
+            "c" | "cpp" => find_c_project_root(&start),
+            _ => find_rust_project_root(&start),
+        };
+        let project_name = root_path
+            .as_deref()
+            .and_then(|p| p.file_name())
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
         let root_uri = root_path.as_deref().and_then(path_to_uri);
-        start_rust_lsp(root_uri, String::new(), lsp_ui_event_tx.clone())
+        start_lsp_for_session(
+            session_id,
+            language_id,
+            root_uri,
+            project_name,
+            lsp_ui_event_tx.clone(),
+        )
     }));
     ratatui::run(|terminal| app.run(terminal))?;
     execute!(std::io::stdout(), DisableBracketedPaste)?;

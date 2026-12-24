@@ -144,13 +144,11 @@ impl App {
             .get(self.explorer.selected)
             .map(|r| r.depth)
             && depth > 0
-        {
-            if let Some(parent_idx) = self.explorer.rows[..self.explorer.selected]
+            && let Some(parent_idx) = self.explorer.rows[..self.explorer.selected]
                 .iter()
                 .rposition(|r| r.is_dir && r.depth < depth)
-            {
-                self.explorer.selected = parent_idx;
-            }
+        {
+            self.explorer.selected = parent_idx;
         }
     }
 

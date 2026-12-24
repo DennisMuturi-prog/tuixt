@@ -1,17 +1,161 @@
-A text editor built with a custom input mechanism ,depending on low level terminal primitives.This implementation takes advantage of a piece tree , a combination of piece table and red black tree for efficient operations on the piece descriptors.The time complexity of most operations for a piece tree is O(logn). Also cursor movement was implemented to ensure scrolling works well and cursor movement is at the right location.
-To run it ensure you have rust installed,you can build it using cargo build to have a binary to run.
-The cursor movement is unicode aware and moves according to widths of unicode characters.Also offset calculation is utf8 aware and moves to the correct offsets for correct insertion,deletion,undo and redo.
+# tuixt
 
-Added syntax highligting for rust
-added some basic vim motions like hjkl for arrow movements,u for undoing,dd for deleting and yy for copying a line,and p for pasting in normal mode.
+A terminal-first text editor written from scratch in Rust, built on low-level terminal primitives and a custom piece-tree text engine. It combines modal Vim-style editing with modern IDE features such as LSP completions, diagnostics, go-to-definition, hover documentation, code actions, and formatting.
 
-added some visual mode copying and pasting.y to copy highlighted portions and arrow movements to expand selection.
+`tuixt` is not a wrapper around another editor. Its text storage, cursor/layout engine, renderer, popups, tabs, file explorer, and LSP client are all implemented in this repository in roughly a dozen focused modules.
 
-Tabs and workspace features:
-- Starting `tuixt` without a file argument opens an init screen with commands to create a file, open an existing file, or quit. Press `<Space>e` there to open the file explorer as a sidebar.
-- Open multiple files in tabs. The tab bar shows dirty markers; use `gt` / `gT` to switch to the next/previous tab and `<Space>c` to close the current tab.
-- Press `<Space>e` in normal mode to open the file explorer sidebar. Use `j`/`k` to move, `Enter` or `l` to open a file or expand a directory, `h` to collapse/go to the parent directory, and `<Space>e` or `Esc` to close it. Files open in a new tab (or switch to the existing tab if already open).
-- Use `gd` in normal mode to jump to the definition of the symbol under the cursor (opening it in a tab if it lives in another file), and `Shift+K` to view documentation/hover information in a popup. The documentation popup is a read-only buffer (`[RO]`) navigated like Neovim normal mode: `h`/`j`/`k`/`l` or arrows, `0`/`^`/`$`, `gg`/`G`, counts such as `3j`, word motions `w`/`b`/`e`/`W`/`B`/`E`, paragraph motions `{`/`}`, `f`/`F`/`t`/`T`, search with `/`/`?` and repeat with `n`/`N`, `PgUp`/`PgDn`, `Ctrl-d`/`Ctrl-u`, `Ctrl-f`/`Ctrl-b`; `v` followed by motions and `y` copies the selected text to the yank buffer. Close the popup with `Esc` or `q`.
-- Normal and visual mode editor motions (arrows/`hjkl`, `0`/`^`/`$`, `gg`/`G`, counts, word/paragraph motions, `f`/`F`/`t`/`T`, page motions, and `/`/`?` search with `n`/`N`) are parsed by the shared normal-mode keymap and motion engine. Press `F1` for a floating, read-only help buffer with the full key reference.
-- While the completion popup is open, `F2` moves focus to the read-only documentation pane; Neovim-style motions and page keys scroll the docs there, and `F2` or `Esc` returns focus to the completion list.
-- Reusable text infrastructure lives in `src/text`, `src/buffer`, `src/view`, `src/render`, and `src/surface`: buffers declare whether they are modifiable, views provide cursor/layout/motions, and read-only documentation/help panes reuse the same view and renderer stack as editable buffers. File tabs are stored in a `BufferStore` by `BufferId`; each document composes an editable buffer reference, a `BufferView` + lazy windowed `Viewport`, and a `FileState` for syntax/LSP/diagnostics/undo state. Editor syntax, diagnostics and visual selection are layered with `DecorationLayers` and rendered through the shared `render::viewport_lines`/`draw_lines` path. See `docs/buffer-refactor-plan.md` for details.
+## Why tuixt is different
+
+- **Custom piece-tree engine.** Text is stored as a piece table backed by a red-black tree, giving `O(log n)` edits and navigation-friendly line/offset queries. Undo/redo snapshots, incremental edits, and batching are handled by the same engine.
+- **Unicode and UTF-8 correct by construction.** Cursor movement respects grapheme display widths, and all offset calculations are UTF-8 aware, including conversions to/from UTF-16 LSP positions.
+- **Lazy windowed rendering.** Only the visible viewport window is laid out and decorated. Syntax highlights, diagnostics, and visual selections are layered through `DecorationLayers` and rendered via a shared viewport pipeline. Line starts are indexed so jumps over large files stay fast.
+- **One view architecture for everything.** Editable files, hover docs, help (`F1`), and completion documentation panes all share the same `Buffer`/`BufferView`/keymap/motion/renderer stack. Read-only panes (`[RO]`) are ordinary buffers with mutations disabled, so they still support full Vim-style navigation, search, visual selection, and yanking.
+- **Non-blocking, event-driven UI.** Terminal input, LSP transport, and stderr logging run on background threads and communicate with the UI through channels. The UI never blocks waiting on a language server, and stale LSP requests are cancelled.
+- **Self-contained language-server client.** The LSP lifecycle is implemented directly on top of `lsp-server` and `gen-lsp-types`: initialization handshake, capabilities negotiation, incremental/full document sync, cancellation, progress reporting, diagnostics, completion resolve, code actions, formatting, definition, and hover.
+- **Dependency-light.** The editor relies on a small foundation: `crossterm` for terminal input, `ratatui` for drawing, `tree-sitter` for syntax parsing, and `lsp-server`/`gen-lsp-types` for protocol types.
+
+## Features
+
+### Editing
+
+- Modal editing: normal, insert, visual, and exiting/confirm modes.
+- Vim-style motions with counts: `hjkl`/arrows, `0`/`^`/`$`, `gg`/`G`, words `w`/`b`/`e`/`W`/`B`/`E`, paragraphs `{`/`}`, `f`/`F`/`t`/`T`, pages, and `/`/`?` search with `n`/`N`.
+- Operators and commands: `dd`, `yy`, `p`, `u`, `Ctrl-r`, `i`, `a`, `o`, `O`, `v`, visual `d`/`c`/`y`/`o`.
+- Smart insert experience: auto-closing pairs for `()`, `[]`, `{}`, and `"`, context-aware auto-indent on Enter, and Tab/BackTab indentation.
+- Visual surround: select a range and press `(`, `[`, `{`, or `"` to wrap it.
+- Unicode-aware cursor movement, selection, wrapping, and horizontal scrolling.
+- Undo/redo with bounded history and dirty-state tracking; `Ctrl-s` saves.
+- Quick quit flow: `q` exits cleanly, or prompts to save when the buffer is dirty.
+
+### LSP / IDE features
+
+- **Languages:** Rust via `rust-analyzer`; C and C++ via `clangd`.
+- **Completion:** triggered automatically while typing or manually with `Ctrl-Space`. The popup filters locally, supports `Up`/`Down` selection, accepts with `Enter`/`Tab`, and dismisses with `Esc`.
+- **Completion documentation:** `F2` focuses the read-only docs pane for the selected item; navigate with Vim motions/page keys, and press `F2` or `Esc` to return. Completion item details are resolved lazily from the server.
+- **Diagnostics:** published diagnostics are underlined inline and sorted by severity/position; jump between them with `]d` and `[d`.
+- **Go to definition:** `gd` jumps to the definition in the current file or opens another file in a tab.
+- **Hover documentation:** `K` shows a floating read-only documentation pane with Markdown-aware styling.
+- **Code actions:** `Space l a` lists available code actions (including resolve-based actions) and applies the selected one.
+- **Formatting:** `Space l f` requests document formatting using indentation options detected from the file.
+- **Server status:** the footer shows server info, progress, logs, and transient LSP status messages.
+- **Project-root discovery:** Rust roots are found via `Cargo.toml` (including workspace handling); C/C++ roots are found via `compile_commands.json`, `compile_flags.txt`, `CMakeLists.txt`, Makefiles, `meson.build`, `.clangd`, or `.git`.
+
+### Workspace, tabs, and explorer
+
+- Start with a file argument to jump straight into the editor, or run without arguments to get an init screen for creating a file, opening an existing file, or quitting.
+- Multiple open files in tabs with dirty markers.
+- `gt` / `gT` switch to the next/previous tab; `Space c` closes the current tab (asking to save when dirty).
+- `Space e` toggles a sidebar file explorer rooted at the current working directory:
+  - `j`/`k` or arrows move, `g`/`G` jump to top/bottom, `r` rebuilds.
+  - `Enter`/`l`/Right opens files or expands directories.
+  - `h`/Left collapses directories or moves to the parent.
+  - `Space e`, `Esc`, or `q` closes the explorer.
+- Opening an already-open file focuses its existing tab instead of duplicating it.
+
+### Syntax highlighting
+
+- Rust highlighting is powered by `tree-sitter-rust` and C highlighting is powered by `tree-sitter-c`, both with query-driven capture styles. (C++ files use `clangd` for LSP features without a bundled tree-sitter grammar.)
+- Highlighting is recomputed incrementally and cached per viewport/generation.
+
+## Key reference
+
+Press `F1` inside the editor for the built-in read-only key reference.
+
+### Normal mode
+
+| Keys | Action |
+| --- | --- |
+| `i` / `a` / `o` / `O` | Enter insert mode (before / after cursor / new line below / new line above) |
+| `h j k l` or arrows | Move cursor; supports counts such as `3j` |
+| `w b e W B E` | Word motions (lowercase punctuation-aware, uppercase whitespace-delimited) |
+| `0 ^ $` | Line start / first non-blank / line end |
+| `gg` / `G` | Document start / end |
+| `{` / `}` | Previous / next paragraph |
+| `f c` / `t c` | Find / till character on the current line |
+| `/` / `?` then `n` / `N` | Search, then repeat forward / backward |
+| `PgUp` / `PgDn`, `Ctrl-d` / `Ctrl-u` | Page and half-page motions |
+| `Ctrl-f` / `Ctrl-b` | Page forward / backward |
+| `v` | Enter visual mode; motions extend selection |
+| `o` (visual) | Swap the active end of the selection |
+| `dd` / `yy` / `p` | Delete line / yank line / paste |
+| `u` / `Ctrl-r` / `Ctrl-s` | Undo / redo / save |
+| `gd` / `K` / `F1` | Go to definition / hover docs / help |
+| `]d` / `[d` | Next / previous diagnostic |
+| `Space l a` | Request code actions |
+| `Space l f` | Format document |
+| `Space e` | Open/close file explorer |
+| `Space c` | Close current tab |
+| `gt` / `gT` | Next / previous tab |
+| `q` | Quit (prompts if dirty) |
+
+### Insert mode
+
+| Keys | Action |
+| --- | --- |
+| `Esc` | Return to normal mode |
+| `Ctrl-Space` | Request completion |
+| `Up` / `Down` | Select completion item |
+| `Enter` / `Tab` | Accept selected completion |
+| `F2` | Focus/unfocus completion documentation |
+| `PageUp` / `PageDown` | Scroll completion documentation |
+| `Tab` / `Shift-Tab` | Indent / outdent |
+| `Ctrl-s` / `Ctrl-z` / `Ctrl-y` | Save / undo / redo |
+| `Enter` | Smart newline with brace-aware auto-indent |
+| `Backspace` | Delete backward |
+| Typing `(` `[` `{` `"` | Auto-close pair; typing a closing char skips over it |
+
+### Visual mode
+
+| Keys | Action |
+| --- | --- |
+| Motions | Extend selection (all normal-mode motions and counts work) |
+| `y` | Yank selection and return to normal mode |
+| `d` / `x` / `Backspace` | Delete selection (also yanks it) |
+| `c` | Delete selection and enter insert mode |
+| `o` | Swap selection ends |
+| `(` `[` `{` `"` | Surround selection with matching pair |
+| `Esc` / `v` | Leave visual mode |
+
+### Read-only panes and completion docs
+
+Hover docs, `F1` help, and the completion documentation pane share the same read-only navigation model:
+
+- `h j k l` / arrows, counts, `0 ^ $`, `gg` / `G`, words, paragraphs, `f`/`F`/`t`/`T`, `/`/`?` search with `n`/`N`, `PgUp`/`PgDn`, `Ctrl-d`/`Ctrl-u`, `Ctrl-f`/`Ctrl-b`.
+- `v` + motions + `y` copies selected text to the yank buffer.
+- `Esc` or `q` closes the pane (for completion docs, `F2` or `Esc` returns focus to the completion list).
+
+## Requirements and running
+
+- Rust toolchain (edition 2024).
+- A terminal with Unicode support. The window must be at least 11x11 cells.
+- Optional language servers on `PATH`:
+  - `rust-analyzer` for Rust files.
+  - `clangd` for C/C++ files.
+
+Build and run:
+
+```bash
+cargo build
+cargo run -- path/to/file.rs
+# or start on the init screen:
+cargo run
+```
+
+Test the project:
+
+```bash
+cargo test
+```
+
+## Architecture at a glance
+
+| Area | Location | Responsibility |
+| --- | --- | --- |
+| Text storage | `src/piece_tree.rs`, `src/text/` | Piece tree with red-black indexing, undo/redo, line/offset queries, and a `TextSource` abstraction shared by editable and read-only text. |
+| Buffers | `src/buffer/` | `Buffer`, `BufferId`, capabilities (editable vs read-only), mutation guards, and the `BufferStore` registry. |
+| Views | `src/view/` | Cursor, wrap/no-wrap layout, viewport windowing, shared motions, normal-mode key parser, search input. |
+| Rendering | `src/render/` | Styled read-only text, Markdown docs, layered decorations (syntax, diagnostics, selection), and viewport drawing. |
+| Surfaces | `src/surface/` | Floating read-only panes with navigation, search, visual selection, and yanking. |
+| Editor application | `src/app/` | Tabs, editing modes, explorer, completion/code-action UI, LSP integration, and drawing. |
+| LSP transport | `src/lsp_feat.rs`, `src/rust_ide_features_setup.rs` | Server process management, JSON-RPC handshake loops, request cancellation, capability-aware sync, and language-specific setup. |
+| Docs | `docs/buffer-refactor-plan.md` | Design notes for the buffer/view/surface architecture. |

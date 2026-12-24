@@ -1897,7 +1897,7 @@ mod tests {
     fn f2_focuses_completion_docs_and_routes_motions_to_doc_view() {
         let mut app = test_app("fn main() {}");
         app.active_document_mut().mode = Mode::Insert;
-        app.active_file_mut().completion = CompletionUiState::Open(CompletionState {
+        app.active_file_mut().completion = CompletionUiState::Open(Box::new(CompletionState {
             all_items: vec![CompletionItem {
                 label: "println!".to_string(),
                 documentation: Some(Documentation::String(
@@ -1916,7 +1916,7 @@ mod tests {
             doc_keymap: NormalKeyParser::default(),
             pending_resolve_idx: None,
             resolved_indices: HashSet::new(),
-        });
+        }));
 
         press(&mut app, KeyCode::F(2));
         {

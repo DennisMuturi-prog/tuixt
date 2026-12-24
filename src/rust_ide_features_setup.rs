@@ -31,11 +31,12 @@ use tree_sitter::{Parser, Query};
 use url::Url;
 
 use crate::{
-    app::{LspProgressKind, UIEvent, build_rust_capture_styles},
+    app::{LspProgressKind, UIEvent, build_capture_styles},
     lsp_feat::{LspRequestKind, ToLspMessage},
 };
 
 struct LspLifecycle {
+    session_id: u64,
     shutdown_requested: AtomicBool,
     to_lsp_tx: Mutex<Option<Sender<ToLspMessage>>>,
     child: Mutex<Option<Child>>,
@@ -43,8 +44,14 @@ struct LspLifecycle {
 }
 
 impl LspLifecycle {
+    #[cfg(test)]
     fn new() -> Self {
+        Self::with_session(0)
+    }
+
+    fn with_session(session_id: u64) -> Self {
         Self {
+            session_id,
             shutdown_requested: AtomicBool::new(false),
             to_lsp_tx: Mutex::new(None),
             child: Mutex::new(None),
@@ -118,21 +125,66 @@ impl Drop for LspHandle {
     }
 }
 
-pub fn start_rust_lsp(
+pub fn language_server_command(language_id: &str) -> Option<&'static str> {
+    match language_id {
+        "rust" => Some("rust-analyzer"),
+        "c" | "cpp" => Some("clangd"),
+        _ => None,
+    }
+}
+
+pub fn start_lsp_for_session(
+    session_id: u64,
+    language_id: &str,
     root_uri: Option<Uri>,
     project_name: String,
     ui_event_tx: Sender<UIEvent>,
 ) -> LspHandle {
-    let lifecycle = Arc::new(LspLifecycle::new());
+    let command = language_server_command(language_id);
+    let language_id = language_id.to_string();
+    let lifecycle = Arc::new(LspLifecycle::with_session(session_id));
     let thread_lifecycle = Arc::clone(&lifecycle);
     let join_handle = thread::spawn(move || {
-        rust_lsp_setup(root_uri, project_name, ui_event_tx, thread_lifecycle);
+        let Some(command) = command else {
+            let _ = ui_event_tx.send(UIEvent::LspSetupFailed {
+                session_id,
+                message: format!("Unsupported language for LSP: {language_id}"),
+            });
+            thread_lifecycle.mark_finished();
+            return;
+        };
+        lsp_setup(command, root_uri, project_name, ui_event_tx, thread_lifecycle);
     });
     LspHandle {
         lifecycle,
         join_handle: Some(join_handle),
         shut_down: false,
     }
+}
+
+pub fn start_lsp_for_language(
+    language_id: &str,
+    root_uri: Option<Uri>,
+    project_name: String,
+    ui_event_tx: Sender<UIEvent>,
+) -> LspHandle {
+    start_lsp_for_session(0, language_id, root_uri, project_name, ui_event_tx)
+}
+
+pub fn start_rust_lsp(
+    root_uri: Option<Uri>,
+    project_name: String,
+    ui_event_tx: Sender<UIEvent>,
+) -> LspHandle {
+    start_lsp_for_language("rust", root_uri, project_name, ui_event_tx)
+}
+
+pub fn start_c_lsp(
+    root_uri: Option<Uri>,
+    project_name: String,
+    ui_event_tx: Sender<UIEvent>,
+) -> LspHandle {
+    start_lsp_for_language("c", root_uri, project_name, ui_event_tx)
 }
 
 struct FinishGuard(Arc<LspLifecycle>);
@@ -143,13 +195,33 @@ impl Drop for FinishGuard {
     }
 }
 
-pub fn rust_syntax_highlighting_setup() -> Option<(Parser, Query, Vec<Style>)> {
-    let language = tree_sitter_rust::LANGUAGE.into();
+pub fn syntax_highlighting_setup_for_language(
+    language_id: &str,
+) -> Option<(Parser, Query, Vec<Style>)> {
+    let (language, highlights_query_source): (tree_sitter::Language, &str) = match language_id {
+        "rust" => (
+            tree_sitter_rust::LANGUAGE.into(),
+            tree_sitter_rust::HIGHLIGHTS_QUERY,
+        ),
+        "c" => (
+            tree_sitter_c::LANGUAGE.into(),
+            tree_sitter_c::HIGHLIGHT_QUERY,
+        ),
+        _ => return None,
+    };
     let mut parser = Parser::new();
     parser.set_language(&language).ok()?;
-    let highlights_query = Query::new(&language, tree_sitter_rust::HIGHLIGHTS_QUERY).ok()?;
-    let highlights_styles = build_rust_capture_styles(&highlights_query);
+    let highlights_query = Query::new(&language, highlights_query_source).ok()?;
+    let highlights_styles = build_capture_styles(&highlights_query);
     Some((parser, highlights_query, highlights_styles))
+}
+
+pub fn rust_syntax_highlighting_setup() -> Option<(Parser, Query, Vec<Style>)> {
+    syntax_highlighting_setup_for_language("rust")
+}
+
+pub fn c_syntax_highlighting_setup() -> Option<(Parser, Query, Vec<Style>)> {
+    syntax_highlighting_setup_for_language("c")
 }
 
 fn build_client_capabilities() -> ClientCapabilities {
@@ -264,8 +336,12 @@ const JSONRPC_METHOD_NOT_FOUND: i32 = -32601;
 const JSONRPC_INVALID_PARAMS: i32 = -32602;
 const LSP_REQUEST_CANCELLED: i32 = -32800;
 
-fn spawn_lsp_process(ui_event_tx: &Sender<UIEvent>) -> Option<Child> {
-    match Command::new("rust-analyzer")
+fn spawn_lsp_process(
+    ui_event_tx: &Sender<UIEvent>,
+    command: &str,
+    session_id: u64,
+) -> Option<Child> {
+    match Command::new(command)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -273,7 +349,10 @@ fn spawn_lsp_process(ui_event_tx: &Sender<UIEvent>) -> Option<Child> {
     {
         Ok(child) => Some(child),
         Err(err) => {
-            let _ = ui_event_tx.send(UIEvent::LspSetupFailed(err.to_string()));
+            let _ = ui_event_tx.send(UIEvent::LspSetupFailed {
+                session_id,
+                message: err.to_string(),
+            });
             None
         }
     }
@@ -306,9 +385,10 @@ fn initialize_lsp<W: Write, R: Read>(
 
     let initialize_params = build_initialize_params(root_uri, project_name);
     let Ok(initialize_params) = serde_json::to_value(initialize_params) else {
-        let _ = ui_event_tx.send(UIEvent::LspSetupFailed(
-            "Failed to serialize initialize params".to_string(),
-        ));
+        let _ = ui_event_tx.send(UIEvent::LspSetupFailed {
+            session_id: lifecycle.session_id,
+            message: "Failed to serialize initialize params".to_string(),
+        });
         return None;
     };
     let req = Request {
@@ -317,7 +397,10 @@ fn initialize_lsp<W: Write, R: Read>(
         params: initialize_params,
     };
     if let Err(err) = write_and_flush(&mut writer, Message::Request(req)) {
-        let _ = ui_event_tx.send(UIEvent::LspSetupFailed(err.to_string()));
+        let _ = ui_event_tx.send(UIEvent::LspSetupFailed {
+            session_id: lifecycle.session_id,
+            message: err.to_string(),
+        });
         return None;
     }
 
@@ -337,14 +420,20 @@ fn initialize_lsp<W: Write, R: Read>(
                 if response.id != RequestId::from(0) {
                     continue;
                 }
-                if !handle_initialized_response(to_lsp_tx.clone(), response, ui_event_tx) {
+                if !handle_initialized_response(
+                    lifecycle.session_id,
+                    to_lsp_tx.clone(),
+                    response,
+                    ui_event_tx,
+                ) {
                     break;
                 }
                 let Ok(initialized_params) = serde_json::to_value(InitializedParams::default())
                 else {
-                    let _ = ui_event_tx.send(UIEvent::LspSetupFailed(
-                        "Failed to serialize initialized params".to_string(),
-                    ));
+                    let _ = ui_event_tx.send(UIEvent::LspSetupFailed {
+                        session_id: lifecycle.session_id,
+                        message: "Failed to serialize initialized params".to_string(),
+                    });
                     break;
                 };
                 let notification = Notification {
@@ -353,7 +442,10 @@ fn initialize_lsp<W: Write, R: Read>(
                 };
                 if let Err(err) = write_and_flush(&mut writer, Message::Notification(notification))
                 {
-                    let _ = ui_event_tx.send(UIEvent::LspSetupFailed(err.to_string()));
+                    let _ = ui_event_tx.send(UIEvent::LspSetupFailed {
+                        session_id: lifecycle.session_id,
+                        message: err.to_string(),
+                    });
                     break;
                 }
                 initialized = true;
@@ -406,7 +498,8 @@ fn handle_handshake_request<W: Write>(
     }
 }
 
-fn rust_lsp_setup(
+fn lsp_setup(
+    command: &'static str,
     root_uri: Option<Uri>,
     project_name: String,
     ui_event_tx: Sender<UIEvent>,
@@ -418,7 +511,7 @@ fn rust_lsp_setup(
         return;
     }
 
-    let Some(mut child) = spawn_lsp_process(&ui_event_tx) else {
+    let Some(mut child) = spawn_lsp_process(&ui_event_tx, command, lifecycle.session_id) else {
         return;
     };
     let child_stdin = child.stdin.take().unwrap();
@@ -465,15 +558,17 @@ fn rust_lsp_setup(
     });
 
     if writer_handle.join().is_err() {
-        let _ = join_ui_event_tx.send(UIEvent::LspSetupFailed(
-            "LSP writer thread panicked".to_string(),
-        ));
+        let _ = join_ui_event_tx.send(UIEvent::LspSetupFailed {
+            session_id: lifecycle.session_id,
+            message: "LSP writer thread panicked".to_string(),
+        });
     }
     cleanup_child(&lifecycle);
     if reader_handle.join().is_err() {
-        let _ = join_ui_event_tx.send(UIEvent::LspSetupFailed(
-            "LSP reader thread panicked".to_string(),
-        ));
+        let _ = join_ui_event_tx.send(UIEvent::LspSetupFailed {
+            session_id: lifecycle.session_id,
+            message: "LSP reader thread panicked".to_string(),
+        });
     }
 }
 
@@ -665,7 +760,10 @@ fn reader_loop<R: Read>(
             Some(err) => format!("LSP connection lost: {err}"),
             None => "LSP server exited unexpectedly".to_string(),
         };
-        let _ = ui_event_tx.send(UIEvent::LspSetupFailed(message));
+        let _ = ui_event_tx.send(UIEvent::LspSetupFailed {
+            session_id: state.lifecycle.session_id,
+            message,
+        });
     }
     // Wake writer_loop so it exits and cleanup_child reaps the process promptly.
     let _ = to_lsp_tx.send(ToLspMessage::Shutdown);
@@ -1020,6 +1118,7 @@ fn handle_pending_response(
 }
 
 fn handle_initialized_response(
+    session_id: u64,
     to_lsp_sender_tx: Sender<ToLspMessage>,
     response: Response,
     ui_event_tx: &Sender<UIEvent>,
@@ -1029,6 +1128,7 @@ fn handle_initialized_response(
             match serde_json::from_value::<gen_lsp_types::InitializeResult>(response_result) {
                 Ok(p) => {
                     let _ = ui_event_tx.send(UIEvent::LspInitialized {
+                        session_id,
                         sender: to_lsp_sender_tx,
                         server_capabilities: Box::new(p.capabilities),
                         server_info: p.server_info,
@@ -1036,15 +1136,19 @@ fn handle_initialized_response(
                     true
                 }
                 Err(err) => {
-                    let _ = ui_event_tx.send(UIEvent::LspSetupFailed(format!(
-                        "Failed to parse initialize result: {err}"
-                    )));
+                    let _ = ui_event_tx.send(UIEvent::LspSetupFailed {
+                        session_id,
+                        message: format!("Failed to parse initialize result: {err}"),
+                    });
                     false
                 }
             }
         }
         Err(err) => {
-            let _ = ui_event_tx.send(UIEvent::LspSetupFailed(err.message));
+            let _ = ui_event_tx.send(UIEvent::LspSetupFailed {
+                session_id,
+                message: err.message,
+            });
             false
         }
     }
@@ -1122,6 +1226,48 @@ fn is_workspace_table_header(line: &str) -> bool {
 }
 
 pub fn find_rust_project_root(start_path: &Path) -> Option<PathBuf> {
+    let mut current = project_search_start(start_path)?;
+    let mut found_manifest_dir: Option<PathBuf> = None;
+
+    loop {
+        let manifest_path = current.join("Cargo.toml");
+        if manifest_path.is_file() {
+            if found_manifest_dir.is_none() {
+                found_manifest_dir = Some(current.clone());
+            }
+
+            // If this Cargo.toml declares a `[workspace]` table header, treat it as root.
+            if let Ok(contents) = std::fs::read_to_string(&manifest_path)
+                && contents.lines().any(is_workspace_table_header)
+            {
+                return Some(current);
+            }
+        }
+
+        match current.parent() {
+            Some(parent) if parent != current.as_path() && !parent.as_os_str().is_empty() => {
+                current = parent.to_path_buf();
+            }
+            _ => break,
+        }
+    }
+
+    found_manifest_dir
+}
+
+const C_PROJECT_MARKERS: &[&str] = &[
+    "compile_commands.json",
+    "compile_flags.txt",
+    "CMakeLists.txt",
+    "Makefile",
+    "makefile",
+    "GNUmakefile",
+    "meson.build",
+    ".clangd",
+    ".git",
+];
+
+fn project_search_start(start_path: &Path) -> Option<PathBuf> {
     let absolute_start = if start_path.is_absolute() {
         start_path.to_path_buf()
     } else {
@@ -1131,44 +1277,41 @@ pub fn find_rust_project_root(start_path: &Path) -> Option<PathBuf> {
             .unwrap_or_else(|| start_path.to_path_buf())
     };
     let resolved = std::fs::canonicalize(&absolute_start).unwrap_or(absolute_start);
-    let mut current: &Path =
-        if resolved.is_file() || (!resolved.exists() && resolved.extension().is_some()) {
-            let parent = resolved.parent()?;
-            if parent.as_os_str().is_empty() {
-                Path::new(".")
-            } else {
-                parent
-            }
-        } else if resolved.as_os_str().is_empty() {
-            Path::new(".")
+    if resolved.is_file() || (!resolved.exists() && resolved.extension().is_some()) {
+        let parent = resolved.parent()?;
+        if parent.as_os_str().is_empty() {
+            Some(PathBuf::from("."))
         } else {
-            &resolved
-        };
-
-    let mut found_manifest_dir: Option<PathBuf> = None;
-
-    loop {
-        let manifest_path = current.join("Cargo.toml");
-        if manifest_path.is_file() {
-            if found_manifest_dir.is_none() {
-                found_manifest_dir = Some(current.to_path_buf());
-            }
-
-            // If this Cargo.toml declares a `[workspace]` table header, treat it as root.
-            if let Ok(contents) = std::fs::read_to_string(&manifest_path)
-                && contents.lines().any(is_workspace_table_header)
-            {
-                return Some(current.to_path_buf());
-            }
+            Some(parent.to_path_buf())
         }
+    } else if resolved.as_os_str().is_empty() {
+        Some(PathBuf::from("."))
+    } else {
+        Some(resolved)
+    }
+}
 
+pub fn find_c_project_root(start_path: &Path) -> Option<PathBuf> {
+    let mut current = project_search_start(start_path)?;
+    loop {
+        if C_PROJECT_MARKERS.iter().any(|marker| {
+            let candidate = current.join(marker);
+            if *marker == ".git" {
+                candidate.exists()
+            } else {
+                candidate.is_file()
+            }
+        }) {
+            return Some(current);
+        }
         match current.parent() {
-            Some(parent) if parent != current && !parent.as_os_str().is_empty() => current = parent,
+            Some(parent) if parent != current.as_path() && !parent.as_os_str().is_empty() => {
+                current = parent.to_path_buf();
+            }
             _ => break,
         }
     }
-
-    found_manifest_dir
+    None
 }
 
 pub fn path_to_uri(path: &Path) -> Option<Uri> {

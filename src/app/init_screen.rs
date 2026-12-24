@@ -339,7 +339,7 @@ impl App {
             self.init_screen.input.width()
         };
         let field_used = prompt_w + input_width;
-        let field_pad = inner_w.saturating_sub(field_used).max(0);
+        let field_pad = inner_w.saturating_sub(field_used);
         let mut field_spans = vec![Span::styled(
             prompt,
             Style::default()

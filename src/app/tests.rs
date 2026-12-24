@@ -89,6 +89,22 @@ fn utf16_position_roundtrip() {
 }
 
 #[test]
+fn language_ids_recognize_c_and_cpp_files() {
+    assert_eq!(language_id_for_path("main.c"), Some("c"));
+    assert_eq!(language_id_for_path("include/header.h"), Some("c"));
+    assert_eq!(language_id_for_path("MAIN.C"), Some("c"));
+    assert_eq!(language_id_for_path("src/main.cpp"), Some("cpp"));
+    assert_eq!(language_id_for_path("src/main.cxx"), Some("cpp"));
+    assert_eq!(language_id_for_path("src/main.hh"), Some("cpp"));
+    assert_eq!(language_id_for_path("src/main.hxx"), Some("cpp"));
+    assert_eq!(language_id_for_path("src/main.rs"), Some("rust"));
+    assert_eq!(language_id_for_path("notes.txt"), None);
+    assert_eq!(App::language_label("src/main.cxx"), "C++");
+    assert_eq!(App::language_label("src/main.hh"), "C++");
+    assert_eq!(App::language_label("src/main.hxx"), "C++");
+}
+
+#[test]
 fn lsp_document_lifecycle_and_completion_insertion() {
     let (_ui_tx, ui_rx) = mpsc::channel();
     let (lsp_tx, lsp_rx) = mpsc::channel();
@@ -131,7 +147,7 @@ fn lsp_document_lifecycle_and_completion_insertion() {
         _ => panic!("expected completion request"),
     }
 
-    app.active_file_mut().completion = CompletionUiState::Open(CompletionState {
+    app.active_file_mut().completion = CompletionUiState::Open(Box::new(CompletionState {
         all_items: vec![
             CompletionItem {
                 label: "println!".to_string(),
@@ -158,7 +174,7 @@ fn lsp_document_lifecycle_and_completion_insertion() {
         resolved_indices: HashSet::new(),
 
         lowercase_filter_keys: Vec::new(),
-    });
+    }));
     app.accept_selected_completion();
     assert!(matches!(
         app.active_file().completion,
@@ -223,7 +239,7 @@ fn completion_state_machine_filters_locally_and_handles_incomplete() {
     ));
 
     // 2. Server responds with is_incomplete: false -> Open
-    app.active_file_mut().completion = CompletionUiState::Open(CompletionState {
+    app.active_file_mut().completion = CompletionUiState::Open(Box::new(CompletionState {
         all_items: vec![
             CompletionItem {
                 label: "println!".to_string(),
@@ -250,7 +266,7 @@ fn completion_state_machine_filters_locally_and_handles_incomplete() {
         resolved_indices: HashSet::new(),
 
         lowercase_filter_keys: Vec::new(),
-    });
+    }));
 
     // 3. Typing 'r' while Open with is_incomplete: false -> filters locally, NO new request
     app.insert(app.active_view().cursor.index, "r");
@@ -1111,7 +1127,7 @@ fn completion_resolve_merges_docs_and_caches_result() {
         }),
         ..Default::default()
     });
-    app.active_file_mut().completion = CompletionUiState::Open(CompletionState {
+    app.active_file_mut().completion = CompletionUiState::Open(Box::new(CompletionState {
         all_items: vec![CompletionItem {
             label: "println!".to_string(),
             kind: Some(CompletionItemKind::Function),
@@ -1130,7 +1146,7 @@ fn completion_resolve_merges_docs_and_caches_result() {
         resolved_indices: HashSet::new(),
 
         lowercase_filter_keys: Vec::new(),
-    });
+    }));
 
     app.request_resolve_selected_completion();
     match lsp_rx.try_recv().unwrap() {
@@ -1209,7 +1225,7 @@ fn draw_renders_loading_code_actions_and_completion_docs_panes() {
     // Completion list + docs pane
     app.active_file_mut().code_actions = CodeActionUiState::Closed;
     app.active_document_mut().mode = Mode::Insert;
-    app.active_file_mut().completion = CompletionUiState::Open(CompletionState {
+    app.active_file_mut().completion = CompletionUiState::Open(Box::new(CompletionState {
         all_items: vec![CompletionItem {
             label: "println!".to_string(),
             kind: Some(CompletionItemKind::Function),
@@ -1229,7 +1245,7 @@ fn draw_renders_loading_code_actions_and_completion_docs_panes() {
         resolved_indices: HashSet::new(),
 
         lowercase_filter_keys: Vec::new(),
-    });
+    }));
     terminal.draw(|f| app.draw(f)).unwrap();
     let buf_text: String = terminal
         .backend()
@@ -1263,7 +1279,7 @@ fn accepting_completion_applies_additional_text_edits_atomically() {
     let read_start = source.find("    read").unwrap() + 4;
     app.active_view_mut().cursor.index = read_start + 4;
     app.active_document_mut().mode = Mode::Insert;
-    app.active_file_mut().completion = CompletionUiState::Open(CompletionState {
+    app.active_file_mut().completion = CompletionUiState::Open(Box::new(CompletionState {
         all_items: vec![CompletionItem {
             label: "read_to_string".to_string(),
             text_edit: Some(CompletionItemTextEdit::TextEdit(TextEdit::new(
@@ -1288,7 +1304,7 @@ fn accepting_completion_applies_additional_text_edits_atomically() {
         resolved_indices: HashSet::new(),
 
         lowercase_filter_keys: Vec::new(),
-    });
+    }));
 
     app.accept_selected_completion();
     let mut text = String::new();
@@ -1327,7 +1343,7 @@ fn selecting_cached_completion_clears_stale_pending_resolve() {
         }),
         ..Default::default()
     });
-    app.active_file_mut().completion = CompletionUiState::Open(CompletionState {
+    app.active_file_mut().completion = CompletionUiState::Open(Box::new(CompletionState {
         all_items: vec![
             CompletionItem {
                 label: "unresolved".to_string(),
@@ -1352,7 +1368,7 @@ fn selecting_cached_completion_clears_stale_pending_resolve() {
         resolved_indices: HashSet::new(),
 
         lowercase_filter_keys: Vec::new(),
-    });
+    }));
 
     app.request_resolve_selected_completion();
     let _ = lsp_rx.try_recv().unwrap();
@@ -1641,7 +1657,7 @@ fn completion_refresh_preserves_selection_and_does_not_mix_resolved_items() {
     };
     let mut resolved_a = overloaded_a.clone();
     resolved_a.detail = Some("resolved docs".to_string());
-    app.active_file_mut().completion = CompletionUiState::Open(CompletionState {
+    app.active_file_mut().completion = CompletionUiState::Open(Box::new(CompletionState {
         all_items: vec![
             CompletionItem {
                 label: "alpha".to_string(),
@@ -1666,7 +1682,7 @@ fn completion_refresh_preserves_selection_and_does_not_mix_resolved_items() {
         resolved_indices: HashSet::from([1]),
 
         lowercase_filter_keys: Vec::new(),
-    });
+    }));
     app.pending_lsp_requests
         .insert(LspRequestKind::Completion, 21);
     app.process_ui_event(UIEvent::LspCompletions {

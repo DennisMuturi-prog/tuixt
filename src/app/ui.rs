@@ -395,7 +395,7 @@ impl App {
         );
     }
 
-    fn language_label(path: &str) -> &'static str {
+    pub(super) fn language_label(path: &str) -> &'static str {
         match Path::new(path)
             .extension()
             .and_then(|ext| ext.to_str())
@@ -410,7 +410,7 @@ impl App {
             Some("ts" | "tsx") => "TYPESCRIPT",
             Some("py") => "PYTHON",
             Some("c" | "h") => "C",
-            Some("cpp" | "cc" | "hpp") => "C++",
+            Some("cpp" | "cc" | "cxx" | "hh" | "hpp" | "hxx") => "C++",
             Some("go") => "GO",
             Some("sh" | "bash" | "zsh") => "SHELL",
             Some("yaml" | "yml") => "YAML",

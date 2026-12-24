@@ -33,17 +33,56 @@ impl App {
     }
 
     pub(super) fn maybe_start_lsp(&mut self) {
-        if self.documents.is_empty() || !self.lsp_handles.is_empty() {
+        if self.documents.is_empty() {
             return;
         }
-        if language_id_for_path(&self.active_file().file_path) != Some("rust") {
-            return;
-        }
-        let Some(mut starter) = self.lsp_starter.take() else {
+        let file_path = self.active_file().file_path.clone();
+        let Some(language_id) = language_id_for_path(&file_path) else {
             return;
         };
-        let handle = starter();
-        self.lsp_handles.push(handle);
+        let Some(command) = crate::rust_ide_features_setup::language_server_command(language_id)
+        else {
+            return;
+        };
+        if self
+            .lsp_session
+            .as_ref()
+            .is_some_and(|session| session.command == command)
+        {
+            return;
+        }
+        if self.lsp_session.is_some() {
+            self.stop_lsp();
+        }
+        let session_id = self.next_lsp_session_id.wrapping_add(1).max(1);
+        self.next_lsp_session_id = session_id;
+        let Some(ref mut starter) = self.lsp_starter else {
+            return;
+        };
+        let handle = starter(language_id, &file_path, session_id);
+        self.lsp_session = Some(ActiveLspSession {
+            id: session_id,
+            command,
+            handle,
+        });
+    }
+
+    pub(super) fn stop_lsp(&mut self) {
+        self.reset_active_transient_state();
+        if let Some(mut session) = self.lsp_session.take() {
+            session.handle.shutdown();
+        }
+        self.to_lsp_tx = None;
+        self.server_capabilities = None;
+        self.server_info = None;
+        self.pending_lsp_requests.clear();
+        self.lsp_progress.clear();
+        self.show_message_request = None;
+        for doc in &mut self.documents {
+            doc.file.document_opened = false;
+            doc.file.diagnostics.clear();
+            doc.file.diagnostic_prefix_max_end.clear();
+        }
     }
 
     pub(super) fn reset_active_transient_state(&mut self) {
@@ -100,6 +139,7 @@ impl App {
         self.reset_active_transient_state();
         self.active_document = index;
         self.sync_active_document_size();
+        self.maybe_start_lsp();
         self.lsp_did_open();
     }
 
@@ -158,15 +198,11 @@ impl App {
             Err(err) => return Err(err),
         };
 
-        let is_rust = language_id_for_path(path) == Some("rust");
-        let (parser, highlights_query, highlight_styles) = if is_rust {
-            crate::rust_ide_features_setup::rust_syntax_highlighting_setup()
-                .map_or((None, None, None), |(parser, query, styles)| {
-                    (Some(parser), Some(query), Some(styles))
-                })
-        } else {
-            (None, None, None)
-        };
+        let (parser, highlights_query, highlight_styles) = language_id_for_path(path)
+            .and_then(crate::rust_ide_features_setup::syntax_highlighting_setup_for_language)
+            .map_or((None, None, None), |(parser, query, styles)| {
+                (Some(parser), Some(query), Some(styles))
+            });
 
         let wrap = self
             .documents
@@ -253,6 +289,7 @@ impl App {
         let removed_doc = self.documents.remove(removed);
         self.buffers.remove(removed_doc.buffer_id);
         if self.documents.is_empty() {
+            self.stop_lsp();
             self.screen = Screen::Init;
             self.active_document = 0;
             self.explorer.open = false;
@@ -263,6 +300,7 @@ impl App {
         }
         self.active_document = removed.min(self.documents.len() - 1);
         self.sync_active_document_size();
+        self.maybe_start_lsp();
         self.lsp_did_open();
     }
 }
@@ -271,6 +309,195 @@ impl App {
 mod tests {
     use super::*;
     use std::sync::mpsc;
+
+    #[test]
+    fn c_file_invokes_lsp_starter_with_c_language_id() {
+        let (_tx, rx) = mpsc::channel();
+        let mut app = App::new(
+            "int main(void) { return 0; }\n",
+            80,
+            24,
+            false,
+            None,
+            "main.c".to_string(),
+            None,
+            None,
+            rx,
+        );
+        let (ui_tx, _ui_rx) = mpsc::channel();
+        let started =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, String, u64)>::new()));
+        let started_for_starter = std::sync::Arc::clone(&started);
+        app.set_lsp_starter(Box::new(move |language_id, file_path, session_id| {
+            started_for_starter.lock().unwrap().push((
+                language_id.to_string(),
+                file_path.to_string(),
+                session_id,
+            ));
+            crate::rust_ide_features_setup::start_lsp_for_session(
+                session_id,
+                "unsupported",
+                None,
+                String::new(),
+                ui_tx.clone(),
+            )
+        }));
+        assert_eq!(
+            *started.lock().unwrap(),
+            vec![("c".to_string(), "main.c".to_string(), 1)]
+        );
+        assert_eq!(
+            app.lsp_session.as_ref().map(|s| s.command),
+            Some("clangd")
+        );
+    }
+
+    #[test]
+    fn switching_between_c_and_cpp_reuses_clangd_and_closing_rs_switches_to_c() {
+        let dir = std::env::temp_dir().join(format!(
+            "tuixt-lsp-switch-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rs_path = dir.join("main.rs");
+        let c_path = dir.join("main.c");
+        let cpp_path = dir.join("main.cpp");
+        std::fs::write(&rs_path, "fn main() {}\n").unwrap();
+        std::fs::write(&c_path, "int main(void) { return 0; }\n").unwrap();
+        std::fs::write(&cpp_path, "int main() { return 0; }\n").unwrap();
+
+        let (_tx, rx) = mpsc::channel();
+        let mut app = App::new_init(80, 24, rx);
+        let (ui_tx, _ui_rx) = mpsc::channel();
+        let started =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, String, u64)>::new()));
+        let started_for_starter = std::sync::Arc::clone(&started);
+        app.set_lsp_starter(Box::new(move |language_id, file_path, session_id| {
+            started_for_starter.lock().unwrap().push((
+                language_id.to_string(),
+                file_path.to_string(),
+                session_id,
+            ));
+            crate::rust_ide_features_setup::start_lsp_for_session(
+                session_id,
+                "unsupported",
+                None,
+                String::new(),
+                ui_tx.clone(),
+            )
+        }));
+
+        let rs_str = rs_path.to_string_lossy().to_string();
+        let c_str = c_path.to_string_lossy().to_string();
+        let cpp_str = cpp_path.to_string_lossy().to_string();
+
+        app.open_file_in_tab(&rs_str, false).unwrap();
+        app.open_file_in_tab(&c_str, false).unwrap();
+        app.open_file_in_tab(&cpp_str, false).unwrap();
+        assert_eq!(started.lock().unwrap().len(), 2);
+        assert_eq!(
+            started.lock().unwrap()[0],
+            ("rust".to_string(), rs_str.clone(), 1)
+        );
+        assert_eq!(
+            started.lock().unwrap()[1],
+            ("c".to_string(), c_str.clone(), 2)
+        );
+
+        app.switch_tab(0);
+        assert_eq!(started.lock().unwrap().len(), 3);
+        assert_eq!(
+            started.lock().unwrap()[2],
+            ("rust".to_string(), rs_str, 3)
+        );
+
+        app.close_current_tab();
+        assert_eq!(started.lock().unwrap().len(), 4);
+        assert_eq!(
+            app.lsp_session.as_ref().map(|s| s.command),
+            Some("clangd")
+        );
+
+        app.close_current_tab();
+        app.close_current_tab();
+        assert!(app.lsp_session.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_lsp_initialized_ignored_and_setup_failure_clears_session() {
+        let (_tx, rx) = mpsc::channel();
+        let mut app = App::new(
+            "int main(void) { return 0; }\n",
+            80,
+            24,
+            false,
+            None,
+            "main.c".to_string(),
+            None,
+            None,
+            rx,
+        );
+        let (ui_tx, _ui_rx) = mpsc::channel();
+        app.set_lsp_starter(Box::new(move |_language_id, _file_path, session_id| {
+            crate::rust_ide_features_setup::start_lsp_for_session(
+                session_id,
+                "unsupported",
+                None,
+                String::new(),
+                ui_tx.clone(),
+            )
+        }));
+        let active_id = app.lsp_session.as_ref().unwrap().id;
+        let (lsp_tx, _lsp_rx) = mpsc::channel();
+
+        app.process_ui_event(UIEvent::LspInitialized {
+            session_id: active_id + 100,
+            sender: lsp_tx.clone(),
+            server_capabilities: Box::default(),
+            server_info: None,
+        })
+        .unwrap();
+        assert!(app.to_lsp_tx.is_none());
+
+        app.process_ui_event(UIEvent::LspInitialized {
+            session_id: active_id,
+            sender: lsp_tx,
+            server_capabilities: Box::default(),
+            server_info: None,
+        })
+        .unwrap();
+        assert!(app.to_lsp_tx.is_some());
+        app.show_message_request = Some(ShowMessageRequestState {
+            id: 1.into(),
+            message: "prompt".to_string(),
+            actions: vec![],
+            selected: 0,
+        });
+
+        app.process_ui_event(UIEvent::LspSetupFailed {
+            session_id: active_id + 100,
+            message: "stale failure".to_string(),
+        })
+        .unwrap();
+        assert!(app.lsp_session.is_some());
+        assert!(app.to_lsp_tx.is_some());
+
+        app.process_ui_event(UIEvent::LspSetupFailed {
+            session_id: active_id,
+            message: "clangd missing".to_string(),
+        })
+        .unwrap();
+        assert!(app.lsp_session.is_none());
+        assert!(app.to_lsp_tx.is_none());
+        assert!(app.show_message_request.is_none());
+        assert!(!app.active_file().document_opened);
+    }
 
     #[test]
     fn tabs_store_and_remove_buffers_by_id() {
@@ -318,6 +545,96 @@ mod tests {
         assert_eq!(app.buffers.len(), 1);
         assert!(app.buffers.get(second_id).is_none());
         assert_eq!(app.active_buffer().text().to_text(), "aaa\n");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn opening_c_and_header_files_enables_syntax_highlighting() {
+        let dir = std::env::temp_dir().join(format!(
+            "tuixt-c-syntax-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let c_path = dir.join("main.c");
+        let h_path = dir.join("types.h");
+        let c_source = concat!(
+            "#include <stdio.h>\n",
+            "#define MAX_LEN 42\n",
+            "#define SQR(x) ((x) * (x))\n",
+            "// greeting comment\n",
+            "int main(void) {\n",
+            "    int count = MAX_LEN + 42;\n",
+            "    printf(\"hi\\n\");\n",
+            "    return count + SQR(2);\n",
+            "}\n",
+        );
+        std::fs::write(&c_path, c_source).unwrap();
+        std::fs::write(&h_path, "typedef struct { int value; } Box;\n").unwrap();
+
+        let (_tx, rx) = mpsc::channel();
+        let mut app = App::new_init(100, 24, rx);
+        app.open_file_in_tab(&c_path.to_string_lossy(), false)
+            .unwrap();
+
+        assert!(app.active_file().parser.is_some());
+        assert!(app.active_file().syntax_tree.is_some());
+        assert!(app.active_file().highlights_query.is_some());
+        assert!(app.active_file().highlight_styles.is_some());
+
+        let lines = app.get_display_content();
+        let assert_token_style = |line_idx: usize, needle: &str, expected: Style| {
+            let actual = lines[line_idx]
+                .spans
+                .iter()
+                .find(|span| span.content.as_ref() == needle)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "token {needle:?} not found on line {line_idx}: {:?}",
+                        lines[line_idx].spans
+                    )
+                })
+                .style;
+            assert_eq!(
+                actual.fg, expected.fg,
+                "unexpected fg for {needle:?} on line {line_idx}"
+            );
+            assert_eq!(
+                actual.add_modifier, expected.add_modifier,
+                "unexpected modifiers for {needle:?} on line {line_idx}"
+            );
+        };
+
+        assert_token_style(0, "#include", style_for_capture("keyword"));
+        assert_token_style(0, "<stdio.h>", style_for_capture("string"));
+        assert_token_style(1, "#define", style_for_capture("keyword"));
+        assert_token_style(1, "MAX_LEN", style_for_capture("constant"));
+        assert_token_style(2, "SQR", style_for_capture("function.special"));
+        assert_token_style(3, "// greeting comment", style_for_capture("comment"));
+        assert_token_style(4, "int", style_for_capture("type"));
+        assert_token_style(4, "main", style_for_capture("function"));
+        assert_token_style(5, "count", DEFAULT_STYLE);
+        assert_token_style(5, "MAX_LEN", style_for_capture("constant"));
+        assert_token_style(5, "42", style_for_capture("number"));
+        assert_token_style(5, ";", style_for_capture("delimiter"));
+        assert_token_style(6, "\"hi\\n\"", style_for_capture("string"));
+        assert_token_style(7, "return", style_for_capture("keyword"));
+        assert_token_style(7, "+", style_for_capture("operator"));
+
+        app.open_file_in_tab(&h_path.to_string_lossy(), false)
+            .unwrap();
+        assert!(app.active_file().syntax_tree.is_some());
+        let header_lines = app.get_display_content();
+        let expected_kw = style_for_capture("keyword");
+        assert!(header_lines[0].spans.iter().any(|span| {
+            span.content.as_ref() == "typedef"
+                && span.style.fg == expected_kw.fg
+                && span.style.add_modifier == expected_kw.add_modifier
+        }));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

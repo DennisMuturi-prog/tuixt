@@ -110,6 +110,16 @@ impl App {
         let Some(language_id) = language_id_for_path(&self.active_file().file_path) else {
             return;
         };
+        let Some(expected_command) =
+            crate::rust_ide_features_setup::language_server_command(language_id)
+        else {
+            return;
+        };
+        if let Some(ref session) = self.lsp_session
+            && session.command != expected_command
+        {
+            return;
+        }
         if self.active_file().document_opened {
             return;
         }
@@ -486,9 +496,11 @@ impl App {
         loop {
             if matches!(
                 node.kind(),
-                "line_comment"
+                "comment"
+                    | "line_comment"
                     | "block_comment"
                     | "string_literal"
+                    | "system_lib_string"
                     | "raw_string_literal"
                     | "char_literal"
                     | "byte_string_literal"
@@ -1745,5 +1757,76 @@ mod tests {
         assert!(app.pending_server_log_expiry().is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lsp_did_open_ignores_mismatched_active_server_command() {
+        let (_tx, rx) = mpsc::channel();
+        let mut app = App::new(
+            "int main(void) { return 0; }\n",
+            80,
+            24,
+            false,
+            None,
+            "main.c".to_string(),
+            None,
+            None,
+            rx,
+        );
+        let (ui_tx, _ui_rx) = mpsc::channel();
+        let handle = crate::rust_ide_features_setup::start_lsp_for_session(
+            1,
+            "unsupported",
+            None,
+            String::new(),
+            ui_tx,
+        );
+        let (lsp_tx, lsp_rx) = mpsc::channel();
+        app.to_lsp_tx = Some(lsp_tx);
+        app.lsp_session = Some(ActiveLspSession {
+            id: 1,
+            command: "rust-analyzer",
+            handle,
+        });
+
+        app.lsp_did_open();
+        assert!(!app.active_file().document_opened);
+        assert!(matches!(lsp_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    }
+
+    #[test]
+    fn c_comments_and_system_lib_strings_are_detected() {
+        let source = concat!(
+            "#include <stdio.h>\n",
+            "// line comment\n",
+            "/* block comment */\n",
+            "int x = 1;\n",
+        );
+        let (parser, query, styles) =
+            crate::rust_ide_features_setup::c_syntax_highlighting_setup().expect("c syntax setup");
+        let (_tx, rx) = mpsc::channel();
+        let mut app = App::new(
+            source,
+            80,
+            24,
+            false,
+            Some(parser),
+            "main.c".to_string(),
+            Some(query),
+            Some(styles),
+            rx,
+        );
+
+        app.active_view_mut().cursor.index = source.find("stdio").unwrap() + 1;
+        assert!(app.is_cursor_in_comment_or_string());
+
+        app.active_view_mut().cursor.index = source.find("line comment").unwrap() + 2;
+        assert!(app.is_cursor_in_comment_or_string());
+
+        app.active_view_mut().cursor.index = source.find("block comment").unwrap() + 2;
+        assert!(app.is_cursor_in_comment_or_string());
+
+        app.active_view_mut().cursor.index = source.find("int x").unwrap() + 2;
+        assert!(!app.is_cursor_in_comment_or_string());
     }
 }

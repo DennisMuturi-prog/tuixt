@@ -180,23 +180,25 @@ fn handle_initialized_response_reports_errors_and_parse_failures() {
     let (lsp_tx, _lsp_rx) = mpsc::channel();
 
     assert!(!handle_initialized_response(
+        7,
         lsp_tx.clone(),
         Response::new_err(0.into(), -32603, "boom".to_string()),
         &ui_tx,
     ));
     assert!(matches!(
         ui_rx.try_recv().unwrap(),
-        UIEvent::LspSetupFailed(msg) if msg == "boom"
+        UIEvent::LspSetupFailed { session_id: 7, message } if message == "boom"
     ));
 
     assert!(!handle_initialized_response(
+        7,
         lsp_tx,
         Response::new_ok(0.into(), json!({ "not_capabilities": true })),
         &ui_tx,
     ));
     assert!(matches!(
         ui_rx.try_recv().unwrap(),
-        UIEvent::LspSetupFailed(msg) if msg.contains("Failed to parse")
+        UIEvent::LspSetupFailed { session_id: 7, message } if message.contains("Failed to parse")
     ));
 }
 
@@ -341,6 +343,14 @@ fn rust_syntax_setup_returns_some() {
     assert!(setup.is_some());
 }
 
+#[test]
+fn c_syntax_setup_returns_some_and_unknown_returns_none() {
+    assert!(c_syntax_highlighting_setup().is_some());
+    assert!(syntax_highlighting_setup_for_language("c").is_some());
+    assert!(syntax_highlighting_setup_for_language("rust").is_some());
+    assert!(syntax_highlighting_setup_for_language("unknown").is_none());
+}
+
 
 #[test]
 fn path_to_uri_supports_existing_and_nonexistent_paths() {
@@ -371,6 +381,56 @@ fn find_rust_project_root_handles_bare_relative_path() {
     let cwd = std::fs::canonicalize(".").unwrap();
     let root = find_rust_project_root(Path::new("main.rs")).unwrap();
     assert_eq!(root, cwd);
+}
+
+#[test]
+fn language_server_commands_cover_rust_and_c_family() {
+    assert_eq!(language_server_command("rust"), Some("rust-analyzer"));
+    assert_eq!(language_server_command("c"), Some("clangd"));
+    assert_eq!(language_server_command("cpp"), Some("clangd"));
+    assert_eq!(language_server_command("python"), None);
+}
+
+#[test]
+fn find_c_project_root_finds_build_markers_and_ignores_unrelated_files() {
+    let dir = std::env::temp_dir().join(format!(
+        "tuixt_c_root_test_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let src = dir.join("src").join("nested");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(dir.join("CMakeLists.txt"), "project(demo C)\n").unwrap();
+    let file = src.join("main.c");
+    std::fs::write(&file, "").unwrap();
+
+    let root = find_c_project_root(&file).unwrap();
+    assert_eq!(root, std::fs::canonicalize(&dir).unwrap());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn find_c_project_root_ignores_makefile_directory_and_accepts_git_dir() {
+    let dir = std::env::temp_dir().join(format!(
+        "tuixt_c_root_dir_test_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let sub = dir.join("sub");
+    std::fs::create_dir_all(dir.join(".git")).unwrap();
+    std::fs::create_dir_all(sub.join("Makefile")).unwrap();
+    let file = sub.join("main.c");
+    std::fs::write(&file, "").unwrap();
+
+    let root = find_c_project_root(&file).unwrap();
+    assert_eq!(root, std::fs::canonicalize(&dir).unwrap());
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -502,7 +562,7 @@ fn reader_loop_reports_eof_and_read_errors() {
     assert!(lifecycle.to_lsp_tx.lock().unwrap().is_none());
     assert!(matches!(
         ui_rx.try_recv().unwrap(),
-        UIEvent::LspSetupFailed(msg) if msg.contains("exited unexpectedly")
+        UIEvent::LspSetupFailed { session_id: 0, message } if message.contains("exited unexpectedly")
     ));
     assert!(matches!(
         to_lsp_rx.try_recv().unwrap(),
@@ -521,7 +581,7 @@ fn reader_loop_reports_eof_and_read_errors() {
     );
     assert!(matches!(
         ui_rx.try_recv().unwrap(),
-        UIEvent::LspSetupFailed(msg) if msg.contains("connection lost") && msg.contains("pipe closed")
+        UIEvent::LspSetupFailed { session_id: 0, message } if message.contains("connection lost") && message.contains("pipe closed")
     ));
 }
 
