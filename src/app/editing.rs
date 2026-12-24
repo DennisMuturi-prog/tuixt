@@ -141,10 +141,32 @@ impl App {
         self.active_document_mut().mode = Mode::Visual;
     }
 
-    fn exit_visual_mode(&mut self) {
+    pub(super) fn enter_normal_mode(&mut self) {
         self.active_document_mut().mode = Mode::Normal;
+        self.autosave_on_normal_mode();
+    }
+
+    fn autosave_on_normal_mode(&mut self) {
+        if self.documents.is_empty()
+            || !self.active_buffer().is_dirty()
+            || self.active_file().file_path.is_empty()
+        {
+            return;
+        }
+        match self.save_file() {
+            Ok(()) => {
+                if self.active_file().lsp_status_message.is_none() {
+                    self.set_lsp_status("Saved", MessageType::Info);
+                }
+            }
+            Err(err) => self.set_lsp_status(format!("Save failed: {err}"), MessageType::Error),
+        }
+    }
+
+    fn exit_visual_mode(&mut self) {
         self.active_view_mut().visual_anchor = None;
         self.active_document_mut().keymap.clear();
+        self.enter_normal_mode();
     }
 
     pub(super) fn swap_visual_selection_ends(&mut self) {
@@ -529,7 +551,7 @@ impl App {
                                     ..
                                 }
                             ) {
-                                self.active_document_mut().mode = Mode::Normal;
+                                self.enter_normal_mode();
                             }
                         }
                         KeyCode::Esc | KeyCode::Char('q') => {
@@ -575,11 +597,11 @@ impl App {
                         }
                         (PendingOperator::LeaderLsp, KeyCode::Char('f')) => {
                             self.request_formatting();
-                            self.active_document_mut().mode = Mode::Normal;
+                            self.enter_normal_mode();
                         }
                         (PendingOperator::Goto, KeyCode::Char('d')) => {
                             self.request_definition();
-                            self.active_document_mut().mode = Mode::Normal;
+                            self.enter_normal_mode();
                         }
                         (PendingOperator::Goto, KeyCode::Char('g')) => {
                             self.apply_editor_motion(Motion::DocumentStart(None), 1);
@@ -864,7 +886,7 @@ impl App {
                                 self.active_viewport_mut().line_column;
                             self.compute_new_horizontal_start_line();
                         }
-                        self.active_document_mut().mode = Mode::Normal;
+                        self.enter_normal_mode();
                         execute!(std::io::stdout(), SetCursorStyle::SteadyBlock)?;
                     }
                     KeyCode::Tab => {
@@ -1838,7 +1860,7 @@ impl App {
             );
             self.apply_text_edits(&[edit], false);
         }
-        self.active_document_mut().mode = Mode::Normal;
+        self.enter_normal_mode();
     }
 }
 
@@ -1951,5 +1973,126 @@ mod tests {
         if let CompletionUiState::Open(ref state) = app.active_file().completion {
             assert!(!state.doc_focused);
         }
+    }
+
+    #[test]
+    fn moving_to_normal_mode_autosaves_dirty_file_only_when_appropriate() {
+        let dir = std::env::temp_dir().join(format!(
+            "tuixt-autosave-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file_path = dir.join("note.txt");
+        std::fs::write(&file_path, "hello\n").unwrap();
+
+        let (lsp_tx, lsp_rx) = mpsc::channel();
+        let (_ui_tx, ui_rx) = mpsc::channel();
+        let mut app = App::new(
+            "hello\n",
+            80,
+            24,
+            false,
+            None,
+            file_path.to_string_lossy().to_string(),
+            None,
+            None,
+            ui_rx,
+        );
+        app.to_lsp_tx = Some(lsp_tx);
+        app.active_file_mut().document_opened = true;
+        app.active_file_mut().document_uri =
+            Some(crate::rust_ide_features_setup::path_to_uri(&file_path).unwrap());
+        app.compute_line_starts_with_no_wrap();
+
+        // Clean buffer exiting insert mode does not set Saved status or send didSave.
+        app.active_document_mut().mode = Mode::Insert;
+        press(&mut app, KeyCode::Esc);
+        assert!(matches!(app.active_document().mode, Mode::Normal));
+        assert!(app.active_file().lsp_status_message.is_none());
+        assert!(lsp_rx.try_recv().is_err());
+
+        // Dirty buffer exiting insert mode autosaves, clears dirty flag, and sends didSave.
+        app.active_document_mut().mode = Mode::Insert;
+        press(&mut app, KeyCode::Char('!'));
+        assert!(app.active_buffer().is_dirty());
+        while lsp_rx.try_recv().is_ok() {}
+        press(&mut app, KeyCode::Esc);
+        assert!(matches!(app.active_document().mode, Mode::Normal));
+        assert!(!app.active_buffer().is_dirty());
+        assert_eq!(std::fs::read_to_string(&file_path).unwrap(), "!hello\n");
+        assert_eq!(
+            app.active_file()
+                .lsp_status_message
+                .as_ref()
+                .map(|(m, _)| m.as_str()),
+            Some("Saved")
+        );
+        let mut saw_did_save = false;
+        while let Ok(msg) = lsp_rx.try_recv() {
+            if matches!(
+                msg,
+                ToLspMessage::Notification(n) if n.method == "textDocument/didSave"
+            ) {
+                saw_did_save = true;
+            }
+        }
+        assert!(saw_did_save, "expected textDocument/didSave notification");
+
+        // Cancelling quit (Exiting -> Normal) does NOT autosave.
+        app.active_document_mut().mode = Mode::Insert;
+        press(&mut app, KeyCode::Char('?'));
+        assert!(app.active_buffer().is_dirty());
+        app.active_document_mut().mode = Mode::Exiting;
+        press(&mut app, KeyCode::Esc);
+        assert!(matches!(app.active_document().mode, Mode::Normal));
+        assert!(app.active_buffer().is_dirty());
+        assert_eq!(std::fs::read_to_string(&file_path).unwrap(), "!hello\n");
+
+        // Exiting visual mode after deleting selection autosaves.
+        press(&mut app, KeyCode::Char('v'));
+        press(&mut app, KeyCode::Char('d'));
+        assert!(matches!(app.active_document().mode, Mode::Normal));
+        assert!(!app.active_buffer().is_dirty());
+        assert_eq!(std::fs::read_to_string(&file_path).unwrap(), "?hello\n");
+
+        // Existing status message is preserved on autosave.
+        app.active_document_mut().mode = Mode::Visual;
+        app.active_buffer_mut().mark_dirty();
+        app.set_lsp_status("Applied: Fix", MessageType::Info);
+        app.enter_normal_mode();
+        assert!(!app.active_buffer().is_dirty());
+        assert_eq!(
+            app.active_file()
+                .lsp_status_message
+                .as_ref()
+                .map(|(m, _)| m.as_str()),
+            Some("Applied: Fix")
+        );
+
+        // Save failure keeps dirty flag and surfaces error message.
+        let bad_path = dir.join("missing-dir").join("file.txt");
+        app.active_file_mut().file_path = bad_path.to_string_lossy().to_string();
+        app.active_file_mut().lsp_status_message = None;
+        app.active_buffer_mut().mark_dirty();
+        app.enter_normal_mode();
+        assert!(app.active_buffer().is_dirty());
+        assert!(matches!(
+            app.active_file().lsp_status_message,
+            Some((ref msg, MessageType::Error)) if msg.starts_with("Save failed:")
+        ));
+
+        // Unnamed buffer does not error on exiting insert mode.
+        app.active_file_mut().file_path.clear();
+        app.active_file_mut().lsp_status_message = None;
+        app.active_document_mut().mode = Mode::Insert;
+        press(&mut app, KeyCode::Esc);
+        assert!(matches!(app.active_document().mode, Mode::Normal));
+        assert!(app.active_file().lsp_status_message.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -316,17 +316,119 @@ fn build_initialize_params(root_uri: Option<Uri>, project_name: String) -> Initi
     }
 }
 
-fn spawn_stderr_logger(stderr: std::process::ChildStderr, ui_event_tx: Sender<UIEvent>) {
+struct StderrLogFilter {
+    is_clangd: bool,
+    reported_missing_compile_db: bool,
+}
+
+impl StderrLogFilter {
+    fn new(command: &str) -> Self {
+        Self {
+            is_clangd: command == "clangd",
+            reported_missing_compile_db: false,
+        }
+    }
+
+    fn filter_line(&mut self, line: &str) -> Option<(String, gen_lsp_types::MessageType)> {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let filtered = if self.is_clangd {
+            self.filter_clangd_line(trimmed)?
+        } else {
+            Self::filter_generic_line(trimmed)?
+        };
+        let message: String = filtered.0.chars().take(2000).collect();
+        (!message.is_empty()).then_some((message, filtered.1))
+    }
+
+    fn filter_clangd_line(&mut self, line: &str) -> Option<(String, gen_lsp_types::MessageType)> {
+        let (level, body) = parse_clangd_log_prefix(line)?;
+        if body.is_empty() || is_protocol_trace(body) {
+            return None;
+        }
+        match level {
+            'E' => Some((body.to_string(), gen_lsp_types::MessageType::Error)),
+            'W' => Some((body.to_string(), gen_lsp_types::MessageType::Warning)),
+            'I' if body.starts_with("Failed to find compilation database for ") => {
+                if self.reported_missing_compile_db {
+                    return None;
+                }
+                self.reported_missing_compile_db = true;
+                Some((
+                    "No compilation database found; using fallback flags".to_string(),
+                    gen_lsp_types::MessageType::Warning,
+                ))
+            }
+            _ => None,
+        }
+    }
+
+    fn filter_generic_line(line: &str) -> Option<(String, gen_lsp_types::MessageType)> {
+        if is_protocol_trace(line) || line.starts_with("Content-Length:") {
+            return None;
+        }
+        if line.starts_with("[ERROR")
+            || line.starts_with("ERROR ")
+            || line.starts_with("error:")
+            || line.contains("panicked at ")
+        {
+            return Some((line.to_string(), gen_lsp_types::MessageType::Error));
+        }
+        if line.starts_with("[WARN")
+            || line.starts_with("WARN ")
+            || line.starts_with("warning:")
+        {
+            return Some((line.to_string(), gen_lsp_types::MessageType::Warning));
+        }
+        None
+    }
+}
+
+fn is_protocol_trace(message: &str) -> bool {
+    message.starts_with("<-- ")
+        || message.starts_with("--> ")
+        || message.starts_with("textDocument/")
+        || message.starts_with("window/logMessage")
+        || message.starts_with("$/")
+}
+
+fn parse_clangd_log_prefix(line: &str) -> Option<(char, &str)> {
+    let mut chars = line.chars();
+    let level = chars.next()?;
+    if !matches!(level, 'E' | 'W' | 'I' | 'V') {
+        return None;
+    }
+    if chars.next()? != '[' {
+        return None;
+    }
+    let rest = &line[2..];
+    let close_idx = rest.find(']')?;
+    let timestamp = &rest[..close_idx];
+    if timestamp.is_empty()
+        || !timestamp
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b == b':' || b == b'.')
+    {
+        return None;
+    }
+    let body = rest[close_idx + 1..].trim();
+    Some((level, body))
+}
+
+fn spawn_stderr_logger(
+    stderr: std::process::ChildStderr,
+    command: &'static str,
+    ui_event_tx: Sender<UIEvent>,
+) {
     thread::spawn(move || {
         use std::io::BufRead;
         let reader = BufReader::new(stderr);
+        let mut filter = StderrLogFilter::new(command);
         for line in reader.lines().map_while(Result::ok) {
-            let message: String = line.chars().take(2000).collect();
-            if !message.trim().is_empty() {
-                let _ = ui_event_tx.send(UIEvent::LspLogs {
-                    message,
-                    severity: gen_lsp_types::MessageType::Log,
-                });
+            if let Some((message, severity)) = filter.filter_line(&line) {
+                let _ = ui_event_tx.send(UIEvent::LspLogs { message, severity });
             }
         }
     });
@@ -517,7 +619,7 @@ fn lsp_setup(
     let child_stdin = child.stdin.take().unwrap();
     let child_stdout = child.stdout.take().unwrap();
     if let Some(child_stderr) = child.stderr.take() {
-        spawn_stderr_logger(child_stderr, ui_event_tx.clone());
+        spawn_stderr_logger(child_stderr, command, ui_event_tx.clone());
     }
     *lifecycle.child.lock().unwrap_or_else(|e| e.into_inner()) = Some(child);
 
@@ -1154,19 +1256,17 @@ fn handle_initialized_response(
     }
 }
 fn handle_notification(ui_event_tx: &Sender<UIEvent>, notification: Notification) {
-    if notification.method == "window/showMessage" || notification.method == "window/logMessage" {
-        let log = if notification.method == "window/showMessage" {
+    if notification.method == "window/showMessage" {
+        if let Ok(params) =
             serde_json::from_value::<gen_lsp_types::ShowMessageParams>(notification.params)
-                .ok()
-                .map(|p| (p.message, p.kind))
-        } else {
-            serde_json::from_value::<gen_lsp_types::LogMessageParams>(notification.params)
-                .ok()
-                .map(|p| (p.message, p.kind))
-        };
-        if let Some((message, severity)) = log {
-            let _ = ui_event_tx.send(UIEvent::LspLogs { message, severity });
+        {
+            let _ = ui_event_tx.send(UIEvent::LspLogs {
+                message: params.message,
+                severity: params.kind,
+            });
         }
+    } else if notification.method == "window/logMessage" {
+        // Internal server log output is intentionally not shown in the UI footer.
     } else if notification.method == "$/progress" {
         if let Ok(progress) = serde_json::from_value::<ProgressParams>(notification.params)
             && let Some(kind) = parse_work_done_progress(progress.value)

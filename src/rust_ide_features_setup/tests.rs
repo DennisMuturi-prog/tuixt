@@ -656,7 +656,7 @@ fn writer_loop_capture_contains_requests_cancel_and_exit() {
 }
 
 #[test]
-fn handle_notification_forwards_logs_progress_and_diagnostics() {
+fn handle_notification_forwards_show_message_progress_and_diagnostics() {
     let (tx, rx) = mpsc::channel();
     handle_notification(
         &tx,
@@ -677,10 +677,7 @@ fn handle_notification_forwards_logs_progress_and_diagnostics() {
             params: json!({ "type": 3, "message": "log only" }),
         },
     );
-    assert!(matches!(
-        rx.try_recv().unwrap(),
-        UIEvent::LspLogs { message, .. } if message == "log only"
-    ));
+    assert!(rx.try_recv().is_err());
     handle_notification(
         &tx,
         Notification {
@@ -695,6 +692,83 @@ fn handle_notification_forwards_logs_progress_and_diagnostics() {
         rx.try_recv().unwrap(),
         UIEvent::LspProgress { .. }
     ));
+}
+
+#[test]
+fn stderr_filter_hides_clangd_noise_and_formats_useful_messages() {
+    let mut filter = StderrLogFilter::new("clangd");
+
+    for noisy in [
+        "",
+        "I[13:50:11.392] clangd version 23.1.6 (Fedora 23.1.6-1.fc45)",
+        "I[13:50:11.392] Features: linux",
+        "I[13:50:11.392] PID: 74293",
+        "I[13:50:11.392] Working directory: /home/user/project",
+        "I[13:50:11.392] argv[0]: clangd",
+        "I[13:50:11.392] <-- initialize(0)",
+        "I[13:50:11.393] --> reply:initialize(0) 0 ms",
+        "I[13:50:11.393] <-- textDocument/didOpen",
+        "I[13:50:11.408] --> textDocument/publishDiagnostics",
+        "I[13:50:11.400] Built preamble of size 243464 for file /tmp/main.c version 1 in 0.01 seconds",
+        "I[13:50:11.467] Indexed c17 standard library: 2994 symbols, 12 filtered",
+        "[/tmp]",
+        "/usr/bin/clang -resource-dir=/usr/bin/../lib/clang/23 -- /tmp/main.c",
+        "V[13:50:11.408] internal verbose detail",
+        "E[13:50:11.408] --> textDocument/publishDiagnostics",
+    ] {
+        assert_eq!(filter.filter_line(noisy), None, "expected drop for: {noisy}");
+    }
+
+    assert_eq!(
+        filter.filter_line("I[13:50:11.393] Failed to find compilation database for /tmp/main.c"),
+        Some((
+            "No compilation database found; using fallback flags".to_string(),
+            gen_lsp_types::MessageType::Warning,
+        ))
+    );
+    // Deduplicated per LSP session.
+    assert_eq!(
+        filter.filter_line("I[13:50:12.000] Failed to find compilation database for /tmp/other.c"),
+        None
+    );
+
+    assert_eq!(
+        filter.filter_line("W[13:50:11.500] Could not determine driver for main.c"),
+        Some((
+            "Could not determine driver for main.c".to_string(),
+            gen_lsp_types::MessageType::Warning,
+        ))
+    );
+    assert_eq!(
+        filter.filter_line("E[13:50:11.501] Failed to parse .clangd config"),
+        Some((
+            "Failed to parse .clangd config".to_string(),
+            gen_lsp_types::MessageType::Error,
+        ))
+    );
+}
+
+#[test]
+fn stderr_filter_for_other_servers_surfaces_only_errors_and_warnings() {
+    let mut filter = StderrLogFilter::new("rust-analyzer");
+    assert_eq!(filter.filter_line("INFO starting server"), None);
+    assert_eq!(filter.filter_line("DEBUG loading crate"), None);
+    assert_eq!(filter.filter_line("--> textDocument/publishDiagnostics"), None);
+    assert_eq!(filter.filter_line("Content-Length: 42"), None);
+    assert_eq!(
+        filter.filter_line("WARN failed to load optional config"),
+        Some((
+            "WARN failed to load optional config".to_string(),
+            gen_lsp_types::MessageType::Warning,
+        ))
+    );
+    assert_eq!(
+        filter.filter_line("thread 'main' panicked at src/main.rs:10"),
+        Some((
+            "thread 'main' panicked at src/main.rs:10".to_string(),
+            gen_lsp_types::MessageType::Error,
+        ))
+    );
 }
 
 #[test]

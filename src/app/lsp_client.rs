@@ -985,13 +985,13 @@ impl App {
                 MessageType::Warning,
             );
             if matches!(self.active_document().mode, Mode::Visual) {
-                self.active_document_mut().mode = Mode::Normal;
+                self.enter_normal_mode();
             }
             return;
         }
         self.execute_code_action(action);
         if matches!(self.active_document().mode, Mode::Visual) {
-            self.active_document_mut().mode = Mode::Normal;
+            self.enter_normal_mode();
         }
     }
     pub(super) fn handle_lsp_formatting_edits(&mut self, edits: Vec<TextEdit>) {

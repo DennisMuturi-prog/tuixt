@@ -446,6 +446,7 @@ fn tab_backtab_soft_backspace_and_open_lines() {
 
     // Visual-mode surround wraps selection in matching delimiters
     let mut app3 = make_test_app("hello");
+    app3.active_file_mut().file_path.clear();
     app3.active_view_mut().visual_anchor = Some(0);
     app3.active_view_mut().cursor.index = 4; // inclusive visual range covers "hello"
     app3.active_document_mut().mode = Mode::Visual;
@@ -1884,7 +1885,7 @@ fn vim_paste_visual_delete_and_repeat_keys() {
         10,
         false,
         None,
-        "test.txt".to_string(),
+        String::new(),
         None,
         None,
         rx2,
