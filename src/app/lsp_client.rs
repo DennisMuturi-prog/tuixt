@@ -25,62 +25,22 @@ impl App {
         (Instant::now() < deadline).then_some(deadline)
     }
     pub(super) fn byte_offset_to_lsp_position(&self, byte_offset: usize) -> LspPosition {
-        let clamped = byte_offset.min(self.active_buffer().tree().get_tree_len());
-        let mut low = 0usize;
-        let mut high = self.active_buffer().tree().get_line_feed_count();
-        while low < high {
-            let mid = low + (high - low).div_ceil(2);
-            if self.active_buffer().tree().get_start_offset_of_a_line(mid) <= clamped {
-                low = mid;
-            } else {
-                high = mid - 1;
-            }
-        }
-        let line = low;
-        let line_start = self.active_buffer().tree().get_start_offset_of_a_line(line);
-        let mut prefix = String::new();
-        self.active_buffer().tree().get_sub_text(
-            &mut prefix,
-            line_start,
-            clamped.saturating_sub(line_start),
-        );
-        LspPosition::new(line as u32, prefix.encode_utf16().count() as u32)
+        let tree = self.active_buffer().tree();
+        let clamped = byte_offset.min(tree.get_tree_len());
+        let (line, line_start) = tree.get_line_and_offset_at(clamped);
+        let col = tree.utf16_len_in_range(line_start, clamped);
+        LspPosition::new(line as u32, col)
     }
     pub(super) fn byte_offset_to_ts_point(&self, byte_offset: usize) -> Point {
-        let clamped = byte_offset.min(self.active_buffer().tree().get_tree_len());
-        let mut low = 0usize;
-        let mut high = self.active_buffer().tree().get_line_feed_count();
-        while low < high {
-            let mid = low + (high - low).div_ceil(2);
-            if self.active_buffer().tree().get_start_offset_of_a_line(mid) <= clamped {
-                low = mid;
-            } else {
-                high = mid - 1;
-            }
-        }
-        let line_start = self.active_buffer().tree().get_start_offset_of_a_line(low);
-        Point::new(low, clamped.saturating_sub(line_start))
+        let tree = self.active_buffer().tree();
+        let clamped = byte_offset.min(tree.get_tree_len());
+        let (line, line_start) = tree.get_line_and_offset_at(clamped);
+        Point::new(line, clamped.saturating_sub(line_start))
     }
     pub(super) fn lsp_position_to_byte_offset(&self, pos: LspPosition) -> usize {
-        let line = pos.line as usize;
-        let total_lines = self.active_buffer().tree().get_line_feed_count() + 1;
-        if line >= total_lines {
-            return self.active_buffer().tree().get_tree_len();
-        }
-        let line_start = self.active_buffer().tree().get_start_offset_of_a_line(line);
-        let mut line_text = String::new();
         self.active_buffer()
             .tree()
-            .get_line_text(line, &mut line_text);
-        let trimmed = line_text.trim_end_matches(&['\r', '\n'][..]);
-        let mut utf16_col = 0u32;
-        for (byte_idx, ch) in trimmed.char_indices() {
-            if utf16_col >= pos.character {
-                return line_start + byte_idx;
-            }
-            utf16_col += ch.len_utf16() as u32;
-        }
-        line_start + trimmed.len()
+            .utf16_col_to_byte_offset(pos.line as usize, pos.character)
     }
     pub(super) fn uses_full_document_sync(&self) -> bool {
         match self
@@ -587,19 +547,29 @@ impl App {
         n_idx == needle.len()
     }
     pub(super) fn identifier_prefix_at_cursor(&self) -> String {
-        if self.active_view().cursor.index == 0 {
+        let cursor = self.active_view().cursor.index;
+        if cursor == 0 {
             return String::new();
         }
-        let line_start = self.active_buffer().tree().get_start_offset_of_a_line(
-            self.byte_offset_to_lsp_position(self.active_view().cursor.index)
-                .line as usize,
-        );
+        let vp = self.active_viewport();
+        let buf_start = vp.buffer_start_index;
+        if cursor > buf_start && cursor <= buf_start + vp.window_text.len() {
+            let rel = cursor - buf_start;
+            let before = &vp.window_text[..rel];
+            let mut start_in_before = before.len();
+            for (idx, ch) in before.char_indices().rev() {
+                if ch.is_alphanumeric() || ch == '_' {
+                    start_in_before = idx;
+                } else {
+                    break;
+                }
+            }
+            return before[start_in_before..].to_string();
+        }
+        let tree = self.active_buffer().tree();
+        let (_, line_start) = tree.get_line_and_offset_at(cursor);
         let mut before = String::new();
-        self.active_buffer().tree().get_sub_text(
-            &mut before,
-            line_start,
-            self.active_view().cursor.index.saturating_sub(line_start),
-        );
+        tree.get_sub_text(&mut before, line_start, cursor.saturating_sub(line_start));
         let mut start_in_before = before.len();
         for (idx, ch) in before.char_indices().rev() {
             if ch.is_alphanumeric() || ch == '_' {
@@ -1477,10 +1447,19 @@ impl App {
         });
         doc.file.diagnostic_prefix_max_end.clear();
         let mut max_end = 0u32;
+        let mut error_count = 0usize;
+        let mut warning_count = 0usize;
         for diagnostic in &diagnostics {
             max_end = max_end.max(diagnostic.range.end.line);
             doc.file.diagnostic_prefix_max_end.push(max_end);
+            match diagnostic.severity {
+                Some(DiagnosticSeverity::Error) | None => error_count += 1,
+                Some(DiagnosticSeverity::Warning) => warning_count += 1,
+                _ => {}
+            }
         }
+        doc.file.diagnostic_error_count = error_count;
+        doc.file.diagnostic_warning_count = warning_count;
         doc.file.diagnostics = diagnostics;
         active
     }

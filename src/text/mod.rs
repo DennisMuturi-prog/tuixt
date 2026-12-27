@@ -17,6 +17,39 @@ impl TextStyleSpan {
     }
 }
 
+/// Fast display width calculation with an O(1)-per-byte printable ASCII fast path.
+#[inline]
+pub fn fast_str_width(s: &str) -> usize {
+    if s.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
+        s.len()
+    } else {
+        unicode_width::UnicodeWidthStr::width(s)
+    }
+}
+
+/// Fast prefix truncation to `max_width` display columns, matching `unicode_truncate`.
+#[inline]
+pub fn fast_unicode_truncate(s: &str, max_width: usize) -> (&str, usize) {
+    if s.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
+        let len = max_width.min(s.len());
+        (&s[..len], len)
+    } else {
+        unicode_truncate::UnicodeTruncateStr::unicode_truncate(s, max_width)
+    }
+}
+
+/// Fast suffix truncation to `max_width` display columns, matching `unicode_truncate_start`.
+#[inline]
+pub fn fast_unicode_truncate_start(s: &str, max_width: usize) -> (&str, usize) {
+    if s.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
+        let start = s.len().saturating_sub(max_width);
+        let slice = &s[start..];
+        (slice, slice.len())
+    } else {
+        unicode_truncate::UnicodeTruncateStr::unicode_truncate_start(s, max_width)
+    }
+}
+
 /// Read-only, indexable access to text.
 ///
 /// This is the shared abstraction used by views, layouts and renderers. It does
@@ -43,6 +76,52 @@ pub trait TextSource {
 
     /// Returns bytes starting at `offset` up to the next internal boundary.
     fn chunk_at(&self, offset: usize) -> &[u8];
+
+    /// Returns bytes ending at `end_offset` starting from the previous internal boundary.
+    fn chunk_ending_at(&self, end_offset: usize) -> &[u8];
+
+    /// Returns `(line_number, line_start_byte_offset)` for `byte_offset`.
+    fn line_and_offset_at(&self, byte_offset: usize) -> (usize, usize) {
+        let clamped = byte_offset.min(self.len());
+        let mut low = 0usize;
+        let mut high = self.line_count().saturating_sub(1);
+        while low < high {
+            let mid = low + (high - low).div_ceil(2);
+            if self.line_start(mid) <= clamped {
+                low = mid;
+            } else {
+                high = mid - 1;
+            }
+        }
+        (low, self.line_start(low))
+    }
+
+    /// Searches for `query` forward or backward from `cursor_offset`, wrapping around.
+    fn find_wrapped(&self, query: &str, cursor_offset: usize, forward: bool) -> Option<usize> {
+        if query.is_empty() || self.is_empty() {
+            return None;
+        }
+        let content = self.to_text();
+        let len = content.len();
+        let mut from = cursor_offset.min(len);
+        if forward {
+            from = from.saturating_add(1).min(len);
+            while from < len && !content.is_char_boundary(from) {
+                from += 1;
+            }
+            content[from..]
+                .find(query)
+                .map(|idx| from + idx)
+                .or_else(|| content.find(query))
+        } else {
+            while from > 0 && !content.is_char_boundary(from) {
+                from -= 1;
+            }
+            content[..from]
+                .rfind(query)
+                .or_else(|| content.rfind(query))
+        }
+    }
 
     fn to_text(&self) -> String {
         let mut out = String::with_capacity(self.len());
@@ -167,6 +246,47 @@ impl TextSource for ReadOnlyText {
         let offset = offset.min(self.text.len());
         &self.text.as_bytes()[offset..]
     }
+
+    fn chunk_ending_at(&self, end_offset: usize) -> &[u8] {
+        let end_offset = end_offset.min(self.text.len());
+        &self.text.as_bytes()[..end_offset]
+    }
+
+    fn line_and_offset_at(&self, byte_offset: usize) -> (usize, usize) {
+        let clamped = byte_offset.min(self.text.len());
+        let line = self
+            .line_starts
+            .partition_point(|&start| start <= clamped)
+            .saturating_sub(1)
+            .min(self.line_starts.len().saturating_sub(1));
+        (line, self.line_starts.get(line).copied().unwrap_or(0))
+    }
+
+    fn find_wrapped(&self, query: &str, cursor_offset: usize, forward: bool) -> Option<usize> {
+        if query.is_empty() || self.text.is_empty() {
+            return None;
+        }
+        let content = &self.text;
+        let len = content.len();
+        let mut from = cursor_offset.min(len);
+        if forward {
+            from = from.saturating_add(1).min(len);
+            while from < len && !content.is_char_boundary(from) {
+                from += 1;
+            }
+            content[from..]
+                .find(query)
+                .map(|idx| from + idx)
+                .or_else(|| content.find(query))
+        } else {
+            while from > 0 && !content.is_char_boundary(from) {
+                from -= 1;
+            }
+            content[..from]
+                .rfind(query)
+                .or_else(|| content.rfind(query))
+        }
+    }
 }
 
 impl TextSource for PieceTree {
@@ -192,11 +312,16 @@ impl TextSource for PieceTree {
 
     fn line_content_end(&self, line: usize) -> usize {
         let start = self.line_start(line);
-        let end = self.line_end(line);
-        let mut line_text = String::new();
-        self.get_sub_text(&mut line_text, start, end.saturating_sub(start));
-        let trimmed = line_text.trim_end_matches(&['\r', '\n'][..]).len();
-        start + trimmed
+        let mut end = self.line_end(line);
+        if end > start && self.get_bytes_starting_at(end - 1).first() == Some(&b'\n') {
+            end -= 1;
+            if end > start && self.get_bytes_starting_at(end - 1).first() == Some(&b'\r') {
+                end -= 1;
+            }
+        } else if end > start && self.get_bytes_starting_at(end - 1).first() == Some(&b'\r') {
+            end -= 1;
+        }
+        end
     }
 
     fn copy_range(&self, start: usize, end: usize, out: &mut String) {
@@ -207,6 +332,18 @@ impl TextSource for PieceTree {
 
     fn chunk_at(&self, offset: usize) -> &[u8] {
         self.get_bytes_starting_at(offset)
+    }
+
+    fn chunk_ending_at(&self, end_offset: usize) -> &[u8] {
+        self.get_bytes_ending_at(end_offset)
+    }
+
+    fn line_and_offset_at(&self, byte_offset: usize) -> (usize, usize) {
+        self.get_line_and_offset_at(byte_offset)
+    }
+
+    fn find_wrapped(&self, query: &str, cursor_offset: usize, forward: bool) -> Option<usize> {
+        PieceTree::find_wrapped(self, query, cursor_offset, forward)
     }
 
     fn copy_lines(&self, start_line: usize, line_count: usize, out: &mut String) {

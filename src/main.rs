@@ -16,6 +16,7 @@ use tuixt::{
 
 fn main() -> Result<(),Box<dyn Error>>{
     let file_arg = env::args().nth(1);
+    let mut ede = String::new();
     let (file_path, file_contents) = match file_arg {
         Some(arg1) => match fs::read_to_string(&arg1) {
             Ok(source) => (arg1, source),

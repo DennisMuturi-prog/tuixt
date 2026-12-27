@@ -1,4 +1,4 @@
-use std::{collections::BTreeSet, ops::Range};
+use std::{ops::Range, rc::Rc};
 
 use gen_lsp_types::{Documentation, MarkupKind};
 use ratatui::style::{Color, Modifier, Style};
@@ -67,6 +67,85 @@ pub fn visual_selection_spans(range: Range<usize>) -> Vec<TextStyleSpan> {
     }
 }
 
+/// Indexed layer of style spans sorted by `range.start` with prefix max-end
+/// metadata for O(log N + K) range overlap queries.
+#[derive(Clone, Debug, Default)]
+pub struct IndexedStyleLayer {
+    spans: Vec<TextStyleSpan>,
+    prefix_max_end: Vec<usize>,
+}
+
+impl IndexedStyleLayer {
+    pub fn from_spans(mut spans: Vec<TextStyleSpan>) -> Self {
+        let is_sorted = spans
+            .windows(2)
+            .all(|w| w[0].range.start <= w[1].range.start);
+        if !is_sorted {
+            spans.sort_by_key(|s| s.range.start);
+        }
+        let mut prefix_max_end = Vec::with_capacity(spans.len());
+        let mut max_end = 0usize;
+        for span in &spans {
+            max_end = max_end.max(span.range.end);
+            prefix_max_end.push(max_end);
+        }
+        Self {
+            spans,
+            prefix_max_end,
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.spans.is_empty()
+    }
+
+    #[inline]
+    pub fn first_overlapping_idx(&self, start: usize) -> usize {
+        self.prefix_max_end.partition_point(|&m| m <= start)
+    }
+
+    #[inline]
+    pub fn spans(&self) -> &[TextStyleSpan] {
+        &self.spans
+    }
+
+    #[inline]
+    pub fn as_ptr(&self) -> *const TextStyleSpan {
+        self.spans.as_ptr()
+    }
+
+    #[inline]
+    pub fn overlapping_slice(&self, range: Range<usize>) -> &[TextStyleSpan] {
+        if self.spans.is_empty() || range.start >= range.end {
+            return &[];
+        }
+        let first = self.first_overlapping_idx(range.start);
+        if first >= self.spans.len() {
+            return &[];
+        }
+        let tail = &self.spans[first..];
+        let count = tail.partition_point(|s| s.range.start < range.end);
+        &tail[..count]
+    }
+}
+
+#[derive(Clone, Debug)]
+enum LayerStorage {
+    Owned(IndexedStyleLayer),
+    Shared(Rc<IndexedStyleLayer>),
+}
+
+impl LayerStorage {
+    #[inline]
+    fn as_layer(&self) -> &IndexedStyleLayer {
+        match self {
+            Self::Owned(layer) => layer,
+            Self::Shared(layer) => layer,
+        }
+    }
+}
+
 /// Ordered stack of style layers in global byte offsets.
 ///
 /// Later layers are patched over earlier ones, so syntax highlighting can be
@@ -75,7 +154,7 @@ pub fn visual_selection_spans(range: Range<usize>) -> Vec<TextStyleSpan> {
 /// this type before rendering.
 #[derive(Clone, Debug, Default)]
 pub struct DecorationLayers {
-    layers: Vec<Vec<TextStyleSpan>>,
+    layers: Vec<LayerStorage>,
 }
 
 impl DecorationLayers {
@@ -84,20 +163,32 @@ impl DecorationLayers {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.layers.iter().all(Vec::is_empty)
+        self.layers.iter().all(|l| l.as_layer().is_empty())
     }
 
     pub fn push(&mut self, layer: Vec<TextStyleSpan>) {
         if !layer.is_empty() {
-            self.layers.push(layer);
+            self.layers
+                .push(LayerStorage::Owned(IndexedStyleLayer::from_spans(layer)));
+        }
+    }
+
+    pub fn push_shared(&mut self, layer: Rc<IndexedStyleLayer>) {
+        if !layer.is_empty() {
+            self.layers.push(LayerStorage::Shared(layer));
         }
     }
 
     pub fn style_at(&self, pos: usize) -> Option<Style> {
         let mut style: Option<Style> = None;
-        for layer in &self.layers {
-            for span in layer {
-                if span.range.start <= pos && pos < span.range.end {
+        for storage in &self.layers {
+            let layer = storage.as_layer();
+            let first = layer.first_overlapping_idx(pos);
+            for span in &layer.spans[first..] {
+                if span.range.start > pos {
+                    break;
+                }
+                if pos < span.range.end {
                     style = Some(match style {
                         Some(existing) => existing.patch(span.style),
                         None => span.style,
@@ -108,34 +199,73 @@ impl DecorationLayers {
         style
     }
 
+    /// Collects all spans overlapping `range` in layer/span order into `out_spans`
+    /// (as `(local_start, local_end, style)`) and pushes boundary offsets relative
+    /// to `range.start` into `out_boundaries`.
+    pub fn collect_local_spans(
+        &self,
+        range: Range<usize>,
+        out_spans: &mut Vec<(usize, usize, Style)>,
+        out_boundaries: &mut Vec<usize>,
+    ) {
+        out_spans.clear();
+        out_boundaries.clear();
+        let len = range.end.saturating_sub(range.start);
+        if len == 0 {
+            return;
+        }
+        out_boundaries.push(0);
+        out_boundaries.push(len);
+        for storage in &self.layers {
+            let layer = storage.as_layer();
+            for span in layer.overlapping_slice(range.clone()) {
+                let start = span.range.start.max(range.start);
+                let end = span.range.end.min(range.end);
+                if start < end {
+                    let local_start = start - range.start;
+                    let local_end = end - range.start;
+                    out_spans.push((local_start, local_end, span.style));
+                    out_boundaries.push(local_start);
+                    out_boundaries.push(local_end);
+                }
+            }
+        }
+    }
+
     /// Resolve all layers into non-overlapping spans clipped to `range`.
     pub fn resolve(&self, range: Range<usize>) -> Vec<TextStyleSpan> {
         if range.start >= range.end || self.is_empty() {
             return Vec::new();
         }
-        let mut boundaries = BTreeSet::new();
-        boundaries.insert(range.start);
-        boundaries.insert(range.end);
-        for layer in &self.layers {
-            for span in layer {
-                let start = span.range.start.max(range.start);
-                let end = span.range.end.min(range.end);
-                if start < end {
-                    boundaries.insert(start);
-                    boundaries.insert(end);
-                }
-            }
+        let mut local_spans = Vec::new();
+        let mut boundaries = Vec::new();
+        self.collect_local_spans(range.clone(), &mut local_spans, &mut boundaries);
+        if local_spans.is_empty() {
+            return Vec::new();
         }
-        let boundaries: Vec<usize> = boundaries.into_iter().collect();
-        let mut out = Vec::new();
+        boundaries.sort_unstable();
+        boundaries.dedup();
+        let mut out = Vec::with_capacity(boundaries.len().saturating_sub(1));
         for pair in boundaries.windows(2) {
             let start = pair[0];
             let end = pair[1];
             if start >= end {
                 continue;
             }
-            if let Some(style) = self.style_at(start) {
-                out.push(TextStyleSpan::new(start..end, style));
+            let mut style: Option<Style> = None;
+            for &(s, e, sp_style) in &local_spans {
+                if s <= start && start < e {
+                    style = Some(match style {
+                        Some(existing) => existing.patch(sp_style),
+                        None => sp_style,
+                    });
+                }
+            }
+            if let Some(style) = style {
+                out.push(TextStyleSpan::new(
+                    range.start + start..range.start + end,
+                    style,
+                ));
             }
         }
         out

@@ -1,9 +1,8 @@
 use std::{cmp::min, ops::Range};
 
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
 
-use crate::text::TextSource;
+use crate::text::{TextSource, fast_str_width};
 
 pub mod keymap;
 pub mod layout;
@@ -81,9 +80,12 @@ impl BufferView {
     pub fn cursor_col_in_line(&self, text: &dyn TextSource, line: &RenderLine) -> usize {
         let start = line.start;
         let end = self.cursor.index.clamp(start, line.content_end());
-        let mut before = String::new();
+        if start == end {
+            return 0;
+        }
+        let mut before = String::with_capacity(end - start);
         text.copy_range(start, end, &mut before);
-        before.width()
+        fast_str_width(&before)
     }
 
     pub fn cursor_display_pos(&self, text: &dyn TextSource) -> (usize, usize) {
@@ -161,39 +163,12 @@ impl BufferView {
     /// Move the cursor to the next/previous occurrence of `query`, wrapping
     /// around the buffer. Returns true if a match was found.
     pub fn search(&mut self, text: &dyn TextSource, query: &str, forward: bool) -> bool {
-        if query.is_empty() || text.is_empty() {
+        let Some(idx) = text.find_wrapped(query, self.cursor.index, forward) else {
             return false;
-        }
-        let content = text.to_text();
-        let len = content.len();
-        let mut from = self.cursor.index.min(len);
-        if forward {
-            from = from.saturating_add(1).min(len);
-            while from < len && !content.is_char_boundary(from) {
-                from += 1;
-            }
-            let found = content[from..]
-                .find(query)
-                .map(|idx| from + idx)
-                .or_else(|| content.find(query));
-            if let Some(idx) = found {
-                self.cursor.index = idx;
-                self.view_after_search(text);
-                return true;
-            }
-        } else {
-            while from > 0 && !content.is_char_boundary(from) {
-                from -= 1;
-            }
-            let prefix = &content[..from];
-            let found = prefix.rfind(query).or_else(|| content.rfind(query));
-            if let Some(idx) = found {
-                self.cursor.index = idx;
-                self.view_after_search(text);
-                return true;
-            }
-        }
-        false
+        };
+        self.cursor.index = idx;
+        self.view_after_search(text);
+        true
     }
 
     fn view_after_search(&mut self, text: &dyn TextSource) {
@@ -201,7 +176,36 @@ impl BufferView {
         let line_idx = self.cursor_line_index(&layout);
         let line = layout.lines[line_idx];
         self.cursor.col_hint = self.cursor_col_in_line(text, &line);
-        self.ensure_visible(text);
+        self.ensure_visible_with_layout(text, &layout);
+    }
+
+    pub fn ensure_visible_with_layout(&mut self, text: &dyn TextSource, layout: &LineLayout) {
+        let lines_len = layout.lines.len().max(1);
+        let line_idx = self.cursor_line_index(layout).min(lines_len - 1);
+        let line = &layout.lines[line_idx];
+        let col = self.cursor_col_in_line(text, line);
+
+        if self.height == 0 {
+            self.height = 1;
+        }
+        if line_idx < self.top_line {
+            self.top_line = line_idx;
+        } else if line_idx >= self.top_line + self.height {
+            self.top_line = line_idx + 1 - self.height;
+        }
+        let max_top = lines_len.saturating_sub(self.height);
+        self.top_line = self.top_line.min(max_top);
+
+        if self.wrap {
+            self.left_col = 0;
+        } else {
+            let width = self.width.max(1);
+            if col < self.left_col {
+                self.left_col = col;
+            } else if col >= self.left_col + width {
+                self.left_col = col + 1 - width;
+            }
+        }
     }
 
     pub fn selection_range(&self, text: &dyn TextSource) -> Option<Range<usize>> {
@@ -209,10 +213,11 @@ impl BufferView {
             return None;
         }
         let anchor = self.visual_anchor?;
-        let start = min(anchor, self.cursor.index).min(text.len());
-        let end = anchor.max(self.cursor.index).min(text.len());
+        let len = text.len();
+        let start = min(anchor, self.cursor.index).min(len);
+        let end = anchor.max(self.cursor.index).min(len);
         let mut suffix = String::new();
-        text.copy_range(end, text.len(), &mut suffix);
+        text.copy_range(end, end.saturating_add(64).min(len), &mut suffix);
         let end_inclusive = suffix
             .graphemes(true)
             .next()

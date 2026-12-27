@@ -22,3 +22,5 @@ tree-sitter-c = "0.24.2"
 
 [profile.release]
 debug = true
+lto = "thin"
+codegen-units = 1

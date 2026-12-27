@@ -1,5 +1,3 @@
-use std::collections::BTreeSet;
-
 use ratatui::{
     Frame,
     layout::{Margin, Position, Rect},
@@ -8,12 +6,13 @@ use ratatui::{
     widgets::{Block, BorderType, Borders, Clear, Paragraph},
 };
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_truncate::UnicodeTruncateStr;
-use unicode_width::UnicodeWidthStr;
 
 use super::decorations::{DOC_TEXT_COLOR, DecorationLayers};
 use crate::{
-    text::{TextSource, TextStyleSpan},
+    text::{
+        TextSource, TextStyleSpan, fast_str_width, fast_unicode_truncate,
+        fast_unicode_truncate_start,
+    },
     theme,
     view::{BufferView, LineLayout, LineType, Viewport},
 };
@@ -125,6 +124,8 @@ pub fn draw_text_view(
 
     let cursor_line_idx = layout.line_index_for_offset(view.cursor.index);
     let mut rendered_lines: Vec<Line<'static>> = Vec::with_capacity(inner.height as usize);
+    let mut boundaries: Vec<usize> = Vec::with_capacity(32);
+    let mut line_spans: Vec<(usize, usize, Style)> = Vec::with_capacity(16);
 
     for row in 0..inner.height as usize {
         let line_idx = top + row;
@@ -135,12 +136,11 @@ pub fn draw_text_view(
         let mut content = layout.render_line_content(text, &render_line);
         let mut prefix_bytes = 0usize;
         if !view.wrap && view.left_col > 0 {
-            let (suffix, _) = content.unicode_truncate_start(view.left_col);
+            let (suffix, _) = fast_unicode_truncate_start(&content, view.left_col);
             prefix_bytes = content.len() - suffix.len();
             content = suffix.to_string();
         }
-        let (shown, _) = content.unicode_truncate(content_width);
-        let shown = shown.to_string();
+        let (shown, _) = fast_unicode_truncate(&content, content_width);
         let global_start = render_line.start + prefix_bytes;
         let global_end = global_start + shown.len();
 
@@ -164,12 +164,13 @@ pub fn draw_text_view(
             None
         };
 
-        let mut boundaries: BTreeSet<usize> = BTreeSet::new();
-        boundaries.insert(0);
-        boundaries.insert(shown.len());
+        boundaries.clear();
+        line_spans.clear();
+        boundaries.push(0);
+        boundaries.push(shown.len());
         if let Some((start, end)) = cursor_local {
-            boundaries.insert(start.min(shown.len()));
-            boundaries.insert(end.min(shown.len()));
+            boundaries.push(start.min(shown.len()));
+            boundaries.push(end.min(shown.len()));
         }
         for span in styles {
             let start = span.range.start.max(global_start);
@@ -178,13 +179,16 @@ pub fn draw_text_view(
                 let local_start = start - global_start;
                 let local_end = end - global_start;
                 if shown.is_char_boundary(local_start) && shown.is_char_boundary(local_end) {
-                    boundaries.insert(local_start);
-                    boundaries.insert(local_end);
+                    line_spans.push((local_start, local_end, span.style));
+                    boundaries.push(local_start);
+                    boundaries.push(local_end);
                 }
             }
         }
+        boundaries.sort_unstable();
+        boundaries.dedup();
 
-        let mut spans: Vec<Span<'static>> = Vec::new();
+        let mut spans: Vec<Span<'static>> = Vec::with_capacity(boundaries.len());
         if options.line_numbers && gutter_width > 0 {
             let show_number = matches!(
                 render_line.kind,
@@ -206,7 +210,6 @@ pub fn draw_text_view(
                 options.base_style.add_modifier(Modifier::DIM),
             ));
         }
-        let boundaries: Vec<usize> = boundaries.into_iter().collect();
         if shown.is_empty() {
             if cursor_local.is_some() {
                 spans.push(Span::styled(
@@ -221,11 +224,10 @@ pub fn draw_text_view(
                 if start >= end || !shown.is_char_boundary(start) || !shown.is_char_boundary(end) {
                     continue;
                 }
-                let global_pos = global_start + start;
                 let mut style = options.base_style;
-                for span in styles {
-                    if span.range.start <= global_pos && global_pos < span.range.end {
-                        style = span.style;
+                for &(ls, le, sp_style) in &line_spans {
+                    if ls <= start && start < le {
+                        style = sp_style;
                     }
                 }
                 if let Some((cstart, cend)) = cursor_local
@@ -255,7 +257,7 @@ pub fn draw_text_view(
                 .clamp(cursor_line.start, cursor_line.content_end()),
             &mut before,
         );
-        let mut col = before.width();
+        let mut col = fast_str_width(&before);
         if !view.wrap {
             if col < view.left_col {
                 return None;
@@ -272,33 +274,44 @@ pub fn draw_text_view(
     None
 }
 
-fn styled_window_line(
+fn styled_window_line_with_scratch(
     content: &str,
     global_start: usize,
     decorations: &DecorationLayers,
+    local_spans: &mut Vec<(usize, usize, Style)>,
+    boundaries: &mut Vec<usize>,
 ) -> Line<'static> {
     if content.is_empty() {
         return Line::from("");
     }
-    let global_end = global_start + content.len();
-    let resolved = decorations.resolve(global_start..global_end);
-    let mut boundaries = BTreeSet::new();
-    boundaries.insert(0);
-    boundaries.insert(content.len());
-    for span in &resolved {
-        boundaries.insert(span.range.start.saturating_sub(global_start));
-        boundaries.insert(span.range.end.saturating_sub(global_start));
+    if decorations.is_empty() {
+        return Line::from(Span::raw(content.to_string()));
     }
-    let mut spans = Vec::new();
-    let boundaries: Vec<usize> = boundaries.into_iter().collect();
+    let global_end = global_start + content.len();
+    decorations.collect_local_spans(global_start..global_end, local_spans, boundaries);
+    if local_spans.is_empty() {
+        return Line::from(Span::raw(content.to_string()));
+    }
+    boundaries.sort_unstable();
+    boundaries.dedup();
+    let mut spans = Vec::with_capacity(boundaries.len().saturating_sub(1));
     for pair in boundaries.windows(2) {
         let start = pair[0];
         let end = pair[1];
         if start >= end || !content.is_char_boundary(start) || !content.is_char_boundary(end) {
             continue;
         }
+        let mut style: Option<Style> = None;
+        for &(ls, le, sp_style) in local_spans.iter() {
+            if ls <= start && start < le {
+                style = Some(match style {
+                    Some(existing) => existing.patch(sp_style),
+                    None => sp_style,
+                });
+            }
+        }
         let slice = content[start..end].to_string();
-        match decorations.style_at(global_start + start) {
+        match style {
             Some(style) => spans.push(Span::styled(slice, style)),
             None => spans.push(Span::raw(slice)),
         }
@@ -316,12 +329,9 @@ pub fn viewport_lines(
     decorations: &DecorationLayers,
 ) -> Vec<Line<'static>> {
     let window_text = &viewport.window_text;
-    let mut visible_lines = Vec::with_capacity(
-        viewport
-            .render_lines
-            .len()
-            .saturating_sub(viewport.top_visible_line.pos_into_render_lines),
-    );
+    let mut visible_lines = Vec::with_capacity(view.height);
+    let mut local_spans: Vec<(usize, usize, Style)> = Vec::with_capacity(32);
+    let mut boundaries: Vec<usize> = Vec::with_capacity(64);
     for line in viewport
         .render_lines
         .iter()
@@ -350,10 +360,12 @@ pub fn viewport_lines(
                 let display_end = start + display_len;
                 if view.wrap {
                     let global_start = viewport.buffer_start_index + start;
-                    visible_lines.push(styled_window_line(
+                    visible_lines.push(styled_window_line_with_scratch(
                         &window_text[start..display_end],
                         global_start,
                         decorations,
+                        &mut local_spans,
+                        &mut boundaries,
                     ));
                     continue;
                 }
@@ -363,11 +375,17 @@ pub fn viewport_lines(
                 }
                 let suffix_width = line.width - viewport.start_of_line;
                 let (suffix, _) =
-                    window_text[start..display_end].unicode_truncate_start(suffix_width);
+                    fast_unicode_truncate_start(&window_text[start..display_end], suffix_width);
                 let prefix_difference = display_len.saturating_sub(suffix.len());
-                let (trimmed, _) = suffix.unicode_truncate(view.width);
+                let (trimmed, _) = fast_unicode_truncate(suffix, view.width);
                 let global_start = viewport.buffer_start_index + start + prefix_difference;
-                visible_lines.push(styled_window_line(trimmed, global_start, decorations));
+                visible_lines.push(styled_window_line_with_scratch(
+                    trimmed,
+                    global_start,
+                    decorations,
+                    &mut local_spans,
+                    &mut boundaries,
+                ));
             }
         }
     }
@@ -377,10 +395,16 @@ pub fn viewport_lines(
 /// Width of the widest visible logical line (used to size small floating
 /// documentation buffers before rendering).
 pub fn max_line_width(text: &dyn TextSource) -> usize {
-    (0..text.line_count())
-        .map(|line| text.line_text(line).width())
-        .max()
-        .unwrap_or(0)
+    let mut buf = String::new();
+    let mut max_w = 0usize;
+    for line in 0..text.line_count() {
+        buf.clear();
+        let start = text.line_start(line);
+        let end = text.line_content_end(line);
+        text.copy_range(start, end, &mut buf);
+        max_w = max_w.max(fast_str_width(&buf));
+    }
+    max_w
 }
 
 pub fn line_count_clamped_for_popup(text: &dyn TextSource, max_body: usize) -> usize {

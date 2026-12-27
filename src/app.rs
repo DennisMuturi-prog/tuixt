@@ -296,7 +296,7 @@ struct HighlightCache {
     generation: u64,
     start: usize,
     end: usize,
-    ranges: Vec<(Style, Range<usize>)>,
+    ranges: Rc<crate::render::IndexedStyleLayer>,
 }
 
 struct DocLinesCache {
@@ -1179,5 +1179,7 @@ mod lsp_client;
 mod tabs;
 mod ui;
 
+#[cfg(test)]
+mod perf_bench;
 #[cfg(test)]
 mod tests;

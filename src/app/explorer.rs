@@ -18,22 +18,18 @@ fn collect_explorer_rows(root: &Path, expanded: &HashSet<PathBuf>) -> Vec<Explor
         let Ok(read_dir) = fs::read_dir(dir) else {
             return;
         };
-        let mut entries: Vec<_> = read_dir.filter_map(Result::ok).collect();
-        entries.sort_by(|a, b| {
-            let a_dir = a.file_type().map(|t| t.is_dir()).unwrap_or(false);
-            let b_dir = b.file_type().map(|t| t.is_dir()).unwrap_or(false);
-            b_dir.cmp(&a_dir).then_with(|| {
-                a.file_name()
-                    .to_string_lossy()
-                    .to_lowercase()
-                    .cmp(&b.file_name().to_string_lossy().to_lowercase())
+        let mut entries: Vec<_> = read_dir
+            .filter_map(Result::ok)
+            .map(|entry| {
+                let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let sort_key = name.to_lowercase();
+                (entry.path(), name, is_dir, sort_key)
             })
-        });
-        for entry in entries {
-            let path = entry.path();
-            let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+            .collect();
+        entries.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.3.cmp(&b.3)));
+        for (path, name, is_dir, _) in entries {
             let is_expanded = is_dir && expanded.contains(&path);
-            let name = entry.file_name().to_string_lossy().to_string();
             rows.push(ExplorerRow {
                 path: path.clone(),
                 name,

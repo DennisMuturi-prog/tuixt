@@ -201,15 +201,12 @@ impl App {
         }
     }
 
-    fn run_editor_search(&mut self, query: &str, forward: bool) {
-        let mut temp = self.active_view().clone();
-        if temp.search(self.active_buffer().tree(), query, forward) {
-            let target = temp
-                .cursor
-                .index
-                .min(self.active_buffer().tree().get_tree_len());
-            let pos = self.byte_offset_to_lsp_position(target);
-            self.jump_to_lsp_position(pos);
+    pub(super) fn run_editor_search(&mut self, query: &str, forward: bool) {
+        let cursor = self.active_view().cursor.index;
+        let tree = self.active_buffer().tree();
+        if let Some(target) = tree.find_wrapped(query, cursor, forward) {
+            let (line, _) = tree.get_line_and_offset_at(target);
+            self.jump_to_byte_offset(line, target);
         }
     }
 
@@ -962,6 +959,10 @@ impl App {
                                 self.active_viewport_mut().line_column =
                                     self.active_viewport().render_lines[0].width;
                             } else {
+                                let width = self.active_view().width;
+                                let tree_len = self.active_buffer().tree().get_tree_len();
+                                self.active_viewport_mut()
+                                    .ensure_first_hard_line_wrapped(width, tree_len);
                                 for (i, line) in
                                     self.active_viewport().render_lines.iter().enumerate()
                                 {
@@ -1372,6 +1373,122 @@ impl App {
             edit,
         }
     }
+    fn ts_range_for_bytes(tree: &PieceTree, start: usize, end: usize) -> tree_sitter::Range {
+        let len = tree.get_tree_len();
+        let start = start.min(len);
+        let end = end.clamp(start, len);
+        let (s_line, s_line_start) = tree.get_line_and_offset_at(start);
+        let (e_line, e_line_start) = tree.get_line_and_offset_at(end);
+        tree_sitter::Range {
+            start_byte: start,
+            end_byte: end,
+            start_point: Point::new(s_line, start.saturating_sub(s_line_start)),
+            end_point: Point::new(e_line, end.saturating_sub(e_line_start)),
+        }
+    }
+
+    fn compute_syntax_window(
+        tree: &PieceTree,
+        focus_start: usize,
+        focus_end: usize,
+    ) -> (usize, usize) {
+        let total = tree.get_tree_len();
+        let raw_start = focus_start.saturating_sub(file_state::SYNTAX_WINDOW_BACK);
+        let (raw_line, raw_line_start) = tree.get_line_and_offset_at(raw_start);
+        let mut win_start = raw_line_start;
+        if raw_line > 0 {
+            // Walk backward up to 80 lines to snap to a top-level item boundary at column 0
+            // so tree-sitter starts in a clean top-level grammar state.
+            let min_line = raw_line.saturating_sub(80);
+            let mut line = raw_line;
+            while line > min_line {
+                let off = tree.get_start_offset_of_a_line(line);
+                if let Some(&b) = tree.get_bytes_starting_at(off).first()
+                    && (b.is_ascii_alphabetic() || b == b'#' || b == b'/')
+                {
+                    win_start = off;
+                    break;
+                }
+                line -= 1;
+            }
+            if line == 0 {
+                win_start = 0;
+            }
+        } else {
+            win_start = 0;
+        }
+        let raw_end = focus_end
+            .saturating_add(file_state::SYNTAX_WINDOW_AHEAD)
+            .min(total);
+        let (end_line, _) = tree.get_line_and_offset_at(raw_end);
+        let total_lines = tree.get_line_feed_count() + 1;
+        let win_end = if end_line + 1 < total_lines {
+            tree.get_start_offset_of_a_line(end_line + 1)
+        } else {
+            total
+        };
+        (win_start, win_end.max(win_start))
+    }
+
+    pub(super) fn ensure_syntax_window_for_viewport(&mut self) {
+        if self.documents.is_empty() {
+            return;
+        }
+        let syntax_window = self.active_file().syntax_window;
+        let syntax_dirty = self.active_file().syntax_dirty;
+        let Some((win_start, win_end)) = syntax_window else {
+            return;
+        };
+        let visible_start = self.visible_start_byte();
+        let query_range = self.get_query_range(visible_start);
+        let covers_viewport = query_range.start >= win_start && query_range.end <= win_end;
+        if covers_viewport && !syntax_dirty {
+            return;
+        }
+        let doc = &mut self.documents[self.active_document];
+        let buffer = self.buffers.get(doc.buffer_id).expect("tab buffer");
+        let piece_tree = buffer.tree();
+        let (Some(parser), Some(syntax_tree)) =
+            (doc.file.parser.as_mut(), doc.file.syntax_tree.as_mut())
+        else {
+            return;
+        };
+        if covers_viewport && syntax_dirty && win_end.saturating_sub(win_start) <= file_state::SYNTAX_WINDOW_MAX {
+            let ts_range = Self::ts_range_for_bytes(piece_tree, win_start, win_end);
+            if parser.set_included_ranges(&[ts_range]).is_ok()
+                && let Some(new_tree) = parser.parse_with_options(
+                    &mut |byte_offset: usize, _position: Point| -> &[u8] {
+                        piece_tree.get_bytes_starting_at(byte_offset)
+                    },
+                    Some(&*syntax_tree),
+                    None,
+                )
+            {
+                *syntax_tree = new_tree;
+                doc.file.syntax_dirty = false;
+                doc.file.highlight_generation = doc.file.highlight_generation.wrapping_add(1);
+                return;
+            }
+        }
+        let (new_start, new_end) =
+            Self::compute_syntax_window(piece_tree, query_range.start, query_range.end);
+        let ts_range = Self::ts_range_for_bytes(piece_tree, new_start, new_end);
+        if parser.set_included_ranges(&[ts_range]).is_ok()
+            && let Some(new_tree) = parser.parse_with_options(
+                &mut |byte_offset: usize, _position: Point| -> &[u8] {
+                    piece_tree.get_bytes_starting_at(byte_offset)
+                },
+                None,
+                None,
+            )
+        {
+            *syntax_tree = new_tree;
+            doc.file.syntax_window = Some((new_start, new_end));
+            doc.file.syntax_dirty = false;
+            doc.file.highlight_generation = doc.file.highlight_generation.wrapping_add(1);
+        }
+    }
+
     pub(super) fn reparse_syntax_tree(&mut self, edit: ByteEdit) {
         self.active_file_mut().highlight_generation =
             self.active_file().highlight_generation.wrapping_add(1);
@@ -1383,6 +1500,8 @@ impl App {
                 FileState {
                     parser,
                     syntax_tree,
+                    syntax_window,
+                    syntax_dirty,
                     ..
                 },
             ..
@@ -1391,23 +1510,58 @@ impl App {
         let (Some(parser), Some(syntax_tree)) = (parser.as_mut(), syntax_tree.as_mut()) else {
             return;
         };
-        syntax_tree.edit(&InputEdit {
-            start_byte: edit.start_byte,
-            old_end_byte: edit.old_end_byte,
-            new_end_byte: edit.new_end_byte,
-            start_position: edit.start_position,
-            old_end_position: edit.old_end_position,
-            new_end_position: edit.new_end_position,
-        });
-        let old_tree = syntax_tree.clone();
-        let new_tree = parser.parse_with_options(
-            &mut |byte_offset: usize, _position: Point| -> &[u8] {
-                piece_tree.get_bytes_starting_at(byte_offset)
-            },
-            Some(&old_tree),
-            None,
-        );
-        *syntax_tree = new_tree.unwrap_or(old_tree);
+        let tree_len = piece_tree.get_tree_len();
+
+        // Small/medium files: full-document incremental parse.
+        if syntax_window.is_none() && tree_len <= file_state::FULL_SYNTAX_PARSE_LIMIT {
+            syntax_tree.edit(&InputEdit {
+                start_byte: edit.start_byte,
+                old_end_byte: edit.old_end_byte,
+                new_end_byte: edit.new_end_byte,
+                start_position: edit.start_position,
+                old_end_position: edit.old_end_position,
+                new_end_position: edit.new_end_position,
+            });
+            if let Some(new_tree) = parser.parse_with_options(
+                &mut |byte_offset: usize, _position: Point| -> &[u8] {
+                    piece_tree.get_bytes_starting_at(byte_offset)
+                },
+                Some(&*syntax_tree),
+                None,
+            ) {
+                *syntax_tree = new_tree;
+            }
+            return;
+        }
+
+        // Large files: update `syntax_tree` byte offsets in O(log N) immediately and
+        // defer the windowed tree-sitter parse until the next draw so rapid/batched
+        // edits coalesce into a single windowed reparse.
+        if let Some((win_start, win_end)) = *syntax_window
+            && edit.start_byte >= win_start
+            && edit.old_end_byte <= win_end
+        {
+            let delta = edit.new_end_byte as isize - edit.old_end_byte as isize;
+            let new_win_end =
+                (win_end as isize + delta).clamp(win_start as isize, tree_len as isize) as usize;
+            syntax_tree.edit(&InputEdit {
+                start_byte: edit.start_byte,
+                old_end_byte: edit.old_end_byte,
+                new_end_byte: edit.new_end_byte,
+                start_position: edit.start_position,
+                old_end_position: edit.old_end_position,
+                new_end_position: edit.new_end_position,
+            });
+            *syntax_window = Some((win_start, new_win_end));
+            *syntax_dirty = true;
+            return;
+        }
+
+        let (new_start, new_end) =
+            Self::compute_syntax_window(piece_tree, edit.start_byte, edit.new_end_byte);
+        *syntax_window = Some((new_start, new_end));
+        *syntax_dirty = true;
+        let _ = parser;
     }
     pub(super) fn push_undo_state(&mut self, state: UndoRedoState) {
         if self.active_file().undo_states.len() >= crate::piece_tree::MAX_UNDO_HISTORY {
@@ -1474,15 +1628,43 @@ impl App {
             return;
         }
         let length = length.min(tree_len - offset);
-        let start_pos = self.byte_offset_to_lsp_position(offset);
-        let end_pos = self.byte_offset_to_lsp_position(offset + length);
+        let lsp_opened = self.active_file().document_opened;
+        let (start_pos, end_pos, start_position, old_end_position) = {
+            let tree = self.active_buffer().tree();
+            let (s_line, s_line_start) = tree.get_line_and_offset_at(offset);
+            let start_position = Point::new(s_line, offset.saturating_sub(s_line_start));
+            let (e_line, e_line_start) = if length == 1
+                && tree.get_bytes_starting_at(offset).first() != Some(&b'\n')
+            {
+                (s_line, s_line_start)
+            } else {
+                tree.get_line_and_offset_at(offset + length)
+            };
+            let old_end_position =
+                Point::new(e_line, (offset + length).saturating_sub(e_line_start));
+            let (start_pos, end_pos) = if lsp_opened {
+                (
+                    LspPosition::new(
+                        s_line as u32,
+                        tree.utf16_len_in_range(s_line_start, offset),
+                    ),
+                    LspPosition::new(
+                        e_line as u32,
+                        tree.utf16_len_in_range(e_line_start, offset + length),
+                    ),
+                )
+            } else {
+                (LspPosition::default(), LspPosition::default())
+            };
+            (start_pos, end_pos, start_position, old_end_position)
+        };
         let edit = ByteEdit {
             start_byte: offset,
             old_end_byte: offset + length,
             new_end_byte: offset,
-            start_position: self.byte_offset_to_ts_point(offset),
-            old_end_position: self.byte_offset_to_ts_point(offset + length),
-            new_end_position: self.byte_offset_to_ts_point(offset),
+            start_position,
+            old_end_position,
+            new_end_position: start_position,
         };
         self.push_undo_state(self.snapshot(edit));
         self.active_file_mut().redo_states.clear();
@@ -1582,16 +1764,32 @@ impl App {
         if new_content.is_empty() {
             return;
         }
-        let offset = offset.min(self.active_buffer().tree().get_tree_len());
-        let start_pos = self.byte_offset_to_lsp_position(offset);
-        let start_position = self.byte_offset_to_ts_point(offset);
-        let mut edit = ByteEdit {
+        let lsp_opened = self.active_file().document_opened;
+        let (offset, start_pos, start_position) = {
+            let tree = self.active_buffer().tree();
+            let offset = offset.min(tree.get_tree_len());
+            let (line, line_start) = tree.get_line_and_offset_at(offset);
+            let start_position = Point::new(line, offset.saturating_sub(line_start));
+            let start_pos = if lsp_opened {
+                LspPosition::new(line as u32, tree.utf16_len_in_range(line_start, offset))
+            } else {
+                LspPosition::default()
+            };
+            (offset, start_pos, start_position)
+        };
+        let new_end_position = if let Some(last_nl) = new_content.rfind('\n') {
+            let newlines = new_content.bytes().filter(|&b| b == b'\n').count();
+            Point::new(start_position.row + newlines, new_content.len() - last_nl - 1)
+        } else {
+            Point::new(start_position.row, start_position.column + new_content.len())
+        };
+        let edit = ByteEdit {
             start_byte: offset,
             old_end_byte: offset,
             new_end_byte: offset + new_content.len(),
             start_position,
             old_end_position: start_position,
-            new_end_position: Point::new(0, 0),
+            new_end_position,
         };
         self.push_undo_state(self.snapshot(edit));
         self.active_file_mut().redo_states.clear();
@@ -1600,7 +1798,6 @@ impl App {
         self.active_buffer_mut()
             .insert_text(offset, new_content)
             .expect("editor buffer must be modifiable");
-        edit.new_end_position = self.byte_offset_to_ts_point(offset + new_content.len());
         let current_lf_count = self.active_buffer().tree().get_line_feed_count();
         let new_hard_lines_added = current_lf_count - previous_lf_count;
         self.active_view_mut().cursor.index = offset + new_content.len();
@@ -1608,7 +1805,9 @@ impl App {
         self.compute_position_from_index_due_to_insertion();
         self.compute_new_horizontal_start_line();
         self.reparse_syntax_tree(edit);
-        self.lsp_did_change_incremental(start_pos, start_pos, new_content.to_string());
+        if lsp_opened {
+            self.lsp_did_change_incremental(start_pos, start_pos, new_content.to_string());
+        }
     }
     pub(super) fn matching_closing_pair(ch: char) -> Option<char> {
         match ch {
@@ -1741,37 +1940,41 @@ impl App {
         self.update_completion_after_char(value, s);
     }
     pub(super) fn handle_insert_backspace(&mut self) {
-        if self.active_view().cursor.index == 0 {
+        let cursor = self.active_view().cursor.index;
+        if cursor == 0 {
             return;
         }
-        let (before, at) = self.char_before_and_at_cursor();
+        let (_, line_text, rel) = self.current_line_parts();
+        let before_cursor = &line_text[..rel];
+        let before = before_cursor.chars().next_back();
+        let at = line_text[rel..].chars().next();
         if let (Some(b), Some(a)) = (before, at)
             && Self::is_matching_pair(b, a)
         {
-            self.delete(
-                self.active_view().cursor.index - b.len_utf8(),
-                b.len_utf8() + a.len_utf8(),
-            );
+            self.delete(cursor - b.len_utf8(), b.len_utf8() + a.len_utf8());
             self.update_completion_after_backspace();
             return;
         }
 
-        let (_, line_text, rel) = self.current_line_parts();
-        let before_cursor = &line_text[..rel];
         if !before_cursor.is_empty() && before_cursor.bytes().all(|b| b == b' ') {
             let count = ((before_cursor.len() - 1) % 4) + 1;
-            self.delete(self.active_view().cursor.index - count, count);
+            self.delete(cursor - count, count);
             self.update_completion_after_backspace();
             return;
         }
 
-        let Some((byte_width, _)) = self.grapheme_before_cursor_metrics() else {
-            return;
+        let byte_width = if rel == 0 {
+            let Some((w, _)) = self.grapheme_before_cursor_metrics() else {
+                return;
+            };
+            w
+        } else {
+            let Some(g) = before_cursor.graphemes(true).next_back() else {
+                return;
+            };
+            g.len()
         };
-        self.delete(
-            self.active_view().cursor.index.saturating_sub(byte_width),
-            byte_width,
-        );
+        self.delete(cursor.saturating_sub(byte_width), byte_width);
         self.update_completion_after_backspace();
     }
     pub(super) fn handle_insert_tab(&mut self) {

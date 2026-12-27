@@ -1,7 +1,6 @@
-use textwrap::{Options, wrap};
-use unicode_width::UnicodeWidthStr;
+use textwrap::{Options, WrapAlgorithm, wrap};
 
-use crate::text::TextSource;
+use crate::text::{TextSource, fast_str_width};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LineType {
@@ -124,7 +123,7 @@ impl Viewport {
         self.render_lines.clear();
         self.no_of_hard_lines_queried = 0;
         if wrap {
-            self.compute_line_starts_with_wrap(text, width);
+            self.compute_line_starts_with_wrap_for_height(text, width, height);
         } else {
             self.compute_line_starts_with_no_wrap(text);
         }
@@ -328,7 +327,7 @@ impl Viewport {
                 start_in_buffer: offset,
                 length: line.len(),
                 line_type: LineType::Independent,
-                width: line.width(),
+                width: fast_str_width(line),
             };
             self.render_lines.push(txt_line);
             offset += line.len();
@@ -366,11 +365,182 @@ impl Viewport {
         self.process_wrap_until(usize::MAX, width, text.len());
     }
 
+    pub fn compute_line_starts_with_wrap_for_height(
+        &mut self,
+        text: &dyn TextSource,
+        width: usize,
+        height: usize,
+    ) {
+        self.render_lines.clear();
+        self.wrap_next_offset = 0;
+        self.wrap_pending_line = None;
+        if self.window_text.is_empty() {
+            self.no_of_hard_lines_queried = 0;
+            self.render_lines.push(TextEditorLine {
+                start_in_buffer: 0,
+                length: 0,
+                line_type: LineType::Empty,
+                width: 0,
+            });
+            return;
+        }
+        self.no_of_hard_lines_queried = self.window_text.lines().count();
+        let target = height.saturating_add(1).max(2);
+        self.process_wrap_until(target, width, text.len());
+    }
+
+    /// Ensures the first wrapped hard line in `render_lines` has been wrapped all
+    /// the way to its `LineType::End` row (needed when scrolling upward into the
+    /// bottom row of a long wrapped line).
+    pub fn ensure_first_hard_line_wrapped(&mut self, width: usize, text_len: usize) {
+        while self.wrap_pending_line.is_some()
+            && self
+                .render_lines
+                .first()
+                .is_some_and(|l| matches!(l.line_type, LineType::Start))
+            && !self
+                .render_lines
+                .iter()
+                .any(|l| matches!(l.line_type, LineType::End))
+        {
+            let next_target = self.render_lines.len().saturating_add(64);
+            let prev_len = self.render_lines.len();
+            self.process_wrap_until(next_target, width, text_len);
+            if self.render_lines.len() == prev_len {
+                break;
+            }
+        }
+    }
+
     fn append_ending_to_last_line(&mut self, ending_len: usize) {
         if ending_len > 0
             && let Some(last) = self.render_lines.last_mut()
         {
             last.length += ending_len;
+        }
+    }
+
+    /// Returns a bounded slice end for greedy `FirstFit` wrapping so gigantic
+    /// single lines (e.g. 100 KB minified JSON) only wrap the prefix needed to
+    /// satisfy `needed_lines` instead of O(N^2) re-wrapping the entire tail.
+    fn bounded_wrap_end(slice: &str, width: usize, needed_lines: usize) -> (usize, bool) {
+        if needed_lines == usize::MAX {
+            return (slice.len(), false);
+        }
+        // 4x UTF-8 expansion budget plus 4 extra lines of lookahead guarantees
+        // greedy FirstFit emits identical lines for the first `needed_lines`.
+        let budget = needed_lines
+            .saturating_add(4)
+            .saturating_mul(width.max(1))
+            .saturating_mul(4)
+            .max(2048);
+        if slice.len() <= budget {
+            return (slice.len(), false);
+        }
+        let mut end = slice.ceil_char_boundary(budget);
+        // Extend to the next ASCII whitespace (within a small window) so we
+        // don't split a word right at the lookahead boundary.
+        let search_limit = slice.ceil_char_boundary((end + width.max(1) * 4).min(slice.len()));
+        if let Some(rel) = slice[end..search_limit]
+            .bytes()
+            .position(|b| b == b' ' || b == b'\t')
+        {
+            end += rel + 1;
+        }
+        (end, end < slice.len())
+    }
+
+    /// Fast greedy word-wrapping for pure printable ASCII slices (0x20..=0x7e)
+    /// that matches `textwrap::Options::new(width).wrap_algorithm(FirstFit).preserve_trailing_space(true)`
+    /// without UAX #14 table lookups or `Vec<Cow<str>>` heap allocations.
+    #[inline]
+    fn is_printable_ascii(s: &str) -> bool {
+        s.bytes().all(|b| (0x20..=0x7e).contains(&b))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn wrap_pending_ascii_inline(
+        &mut self,
+        start: usize,
+        slice_end: usize,
+        content_end: usize,
+        ending_len: usize,
+        total_end: usize,
+        width: usize,
+        target_render_lines: usize,
+        is_continuation: bool,
+    ) {
+        let bytes = &self.window_text.as_bytes()[start..slice_end];
+        let len = bytes.len();
+        let reaches_content_end = slice_end == content_end;
+        let mut pos = 0usize;
+        let mut piece_idx = 0usize;
+        while pos < len && self.render_lines.len() < target_render_lines {
+            let remaining = len - pos;
+            let piece_len = if remaining <= width {
+                if !reaches_content_end {
+                    break;
+                }
+                remaining
+            } else {
+                let end_pos = pos + width;
+                if bytes[end_pos] == b' ' {
+                    width
+                } else {
+                    let mut break_at = None;
+                    let mut i = end_pos;
+                    while i > pos {
+                        let prev = bytes[i - 1];
+                        if prev == b' ' {
+                            break_at = Some(i - pos);
+                            break;
+                        }
+                        if prev == b'-' && i > pos + 1 && bytes[i - 2] != b' ' {
+                            break_at = Some(i - pos);
+                            break;
+                        }
+                        i -= 1;
+                    }
+                    break_at.unwrap_or(width)
+                }
+            };
+            let next_pos = pos + piece_len;
+            let is_last = reaches_content_end && next_pos >= len;
+            let line_type = if !is_continuation && piece_idx == 0 && is_last {
+                LineType::Independent
+            } else if !is_continuation && piece_idx == 0 {
+                LineType::Start
+            } else if is_last {
+                LineType::End
+            } else {
+                LineType::Between
+            };
+            self.render_lines.push(TextEditorLine {
+                start_in_buffer: start + pos,
+                length: piece_len,
+                line_type,
+                width: piece_len,
+            });
+            pos = next_pos;
+            piece_idx += 1;
+            self.wrap_next_offset = start + pos;
+            if is_last {
+                if ending_len > 0
+                    && let Some(last) = self.render_lines.last_mut()
+                {
+                    last.length += ending_len;
+                }
+                self.wrap_next_offset = total_end;
+                self.wrap_pending_line = None;
+                return;
+            }
+        }
+        if start + pos < content_end {
+            self.wrap_pending_line = Some(WrapPendingLine {
+                content_end,
+                ending_len,
+            });
+            self.wrap_next_offset = start + pos;
         }
     }
 
@@ -380,7 +550,9 @@ impl Viewport {
         width: usize,
         text_len: usize,
     ) {
+        let width = width.max(1);
         while self.render_lines.len() < target_render_lines {
+            let needed = target_render_lines.saturating_sub(self.render_lines.len());
             if let Some(pending) = self.wrap_pending_line {
                 let start = self.wrap_next_offset;
                 if start >= pending.content_end {
@@ -389,12 +561,30 @@ impl Viewport {
                     self.wrap_next_offset = pending.content_end + pending.ending_len;
                     continue;
                 }
-                let options = Options::new(width).preserve_trailing_space(true);
-                let pieces: Vec<(usize, usize)> =
-                    wrap(&self.window_text[start..pending.content_end], &options)
-                        .into_iter()
-                        .map(|line| (line.len(), line.width()))
-                        .collect();
+                let remaining = &self.window_text[start..pending.content_end];
+                let (slice_len, truncated) = Self::bounded_wrap_end(remaining, width, needed);
+                let sub = &remaining[..slice_len];
+                if Self::is_printable_ascii(sub) {
+                    let total_end = pending.content_end + pending.ending_len;
+                    self.wrap_pending_ascii_inline(
+                        start,
+                        start + slice_len,
+                        pending.content_end,
+                        pending.ending_len,
+                        total_end,
+                        width,
+                        target_render_lines,
+                        true,
+                    );
+                    continue;
+                }
+                let options = Options::new(width)
+                    .wrap_algorithm(WrapAlgorithm::FirstFit)
+                    .preserve_trailing_space(true);
+                let pieces: Vec<(usize, usize)> = wrap(sub, &options)
+                    .into_iter()
+                    .map(|line| (line.len(), fast_str_width(&line)))
+                    .collect();
                 if pieces.is_empty() {
                     self.wrap_pending_line = None;
                     self.append_ending_to_last_line(pending.ending_len);
@@ -408,7 +598,7 @@ impl Viewport {
                         self.wrap_next_offset = inner;
                         break;
                     }
-                    let is_last = i + 1 == total;
+                    let is_last = !truncated && i + 1 == total;
                     let line_type = if is_last {
                         LineType::End
                     } else {
@@ -451,7 +641,14 @@ impl Viewport {
                 } else {
                     (0, content_end)
                 };
-            let line_width = rest[..content_len].width();
+            // Avoid computing full display width of gigantic lines that obviously exceed `width`.
+            let line_str = &rest[..content_len];
+            let obviously_wraps = content_len > width.saturating_mul(4);
+            let line_width = if obviously_wraps {
+                width + 1
+            } else {
+                fast_str_width(line_str)
+            };
             if line_width <= width {
                 self.render_lines.push(TextEditorLine {
                     start_in_buffer: start,
@@ -463,10 +660,26 @@ impl Viewport {
                 continue;
             }
 
-            let options = Options::new(width).preserve_trailing_space(true);
-            let pieces: Vec<(usize, usize)> = wrap(&self.window_text[start..content_end], &options)
+            let (slice_len, truncated) = Self::bounded_wrap_end(line_str, width, needed);
+            if Self::is_printable_ascii(&line_str[..slice_len]) {
+                self.wrap_pending_ascii_inline(
+                    start,
+                    start + slice_len,
+                    content_end,
+                    ending_len,
+                    total_end,
+                    width,
+                    target_render_lines,
+                    false,
+                );
+                continue;
+            }
+            let options = Options::new(width)
+                .wrap_algorithm(WrapAlgorithm::FirstFit)
+                .preserve_trailing_space(true);
+            let pieces: Vec<(usize, usize)> = wrap(&line_str[..slice_len], &options)
                 .into_iter()
-                .map(|line| (line.len(), line.width()))
+                .map(|line| (line.len(), fast_str_width(&line)))
                 .collect();
             let total = pieces.len();
             if total == 0 {
@@ -489,11 +702,12 @@ impl Viewport {
                     self.wrap_next_offset = inner;
                     break;
                 }
-                let line_type = if total == 1 {
+                let is_last = !truncated && i + 1 == total;
+                let line_type = if !truncated && total == 1 {
                     LineType::Independent
                 } else if i == 0 {
                     LineType::Start
-                } else if i + 1 == total {
+                } else if is_last {
                     LineType::End
                 } else {
                     LineType::Between
@@ -506,7 +720,7 @@ impl Viewport {
                 });
                 inner += len;
                 self.wrap_next_offset = inner;
-                if i + 1 == total {
+                if is_last {
                     self.append_ending_to_last_line(ending_len);
                     self.wrap_next_offset = total_end;
                 } else if self.render_lines.len() >= target_render_lines {
@@ -516,6 +730,12 @@ impl Viewport {
                     });
                     break;
                 }
+            }
+            if truncated && self.wrap_pending_line.is_none() {
+                self.wrap_pending_line = Some(WrapPendingLine {
+                    content_end,
+                    ending_len,
+                });
             }
         }
         if self.wrap_pending_line.is_none() && self.wrap_next_offset >= self.window_text.len() {
@@ -564,7 +784,7 @@ impl Viewport {
                 start_in_buffer: offset,
                 length: line.len(),
                 line_type: LineType::Independent,
-                width: line.width(),
+                width: fast_str_width(line),
             };
             self.render_lines.push(txt_line);
             offset += line.len();

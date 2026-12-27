@@ -82,6 +82,8 @@ impl App {
             doc.file.document_opened = false;
             doc.file.diagnostics.clear();
             doc.file.diagnostic_prefix_max_end.clear();
+            doc.file.diagnostic_error_count = 0;
+            doc.file.diagnostic_warning_count = 0;
         }
     }
 

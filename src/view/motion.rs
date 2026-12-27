@@ -1,7 +1,7 @@
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-use super::{BufferView, RenderLine, RenderLineKind, first_nonblank_in_range, layout::LineLayout};
+use super::{BufferView, RenderLine, RenderLineKind, first_nonblank_in_range};
 use crate::text::TextSource;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -137,21 +137,19 @@ pub(super) fn apply_motion(
             move_vertical(view, text, delta as isize);
         }
         Motion::ParagraphForward => {
-            for _ in 0..count {
-                move_paragraph(view, text, true);
-            }
+            let (cur_line, _) = text.line_and_offset_at(view.cursor.index);
+            let (_, target_offset) = compute_paragraph_motion(text, cur_line, true, count);
+            view.cursor.index = target_offset;
             sync_col_hint(view, text);
         }
         Motion::ParagraphBackward => {
-            for _ in 0..count {
-                move_paragraph(view, text, false);
-            }
+            let (cur_line, _) = text.line_and_offset_at(view.cursor.index);
+            let (_, target_offset) = compute_paragraph_motion(text, cur_line, false, count);
+            view.cursor.index = target_offset;
             sync_col_hint(view, text);
         }
         Motion::FindChar { ch, forward, till } => {
-            for _ in 0..count {
-                move_find_char(view, text, ch, forward, till);
-            }
+            move_find_char(view, text, ch, forward, till, count);
             sync_col_hint(view, text);
         }
     }
@@ -262,12 +260,14 @@ pub fn last_grapheme_start_in_line(text: &dyn TextSource, line: &RenderLine) -> 
         .unwrap_or(line.start)
 }
 
-enum WordDirection {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WordDirection {
     Forward,
     Backward,
     End,
 }
 
+#[inline]
 fn char_class(ch: char, big: bool) -> u8 {
     if ch.is_whitespace() {
         0
@@ -279,16 +279,194 @@ fn char_class(ch: char, big: bool) -> u8 {
 }
 
 fn last_valid_cursor_index(text: &dyn TextSource) -> usize {
-    let layout = LineLayout::compute(text, 1, false);
-    let last_line = layout.lines.last().copied().unwrap_or(RenderLine {
-        start: 0,
-        content_len: 0,
-        ending_len: 0,
-        width: 0,
-        kind: RenderLineKind::Empty,
-        logical_line: 0,
-    });
-    last_grapheme_start_in_line(text, &last_line)
+    let last_logical = text.line_count().saturating_sub(1);
+    let start = text.line_start(last_logical);
+    let content_end = text.line_content_end(last_logical);
+    if content_end <= start {
+        return start;
+    }
+    let mut content = String::new();
+    text.copy_range(start, content_end, &mut content);
+    content
+        .grapheme_indices(true)
+        .next_back()
+        .map(|(idx, _)| start + idx)
+        .unwrap_or(start)
+}
+
+/// Forward character cursor over a `TextSource` that reads pieces lazily without
+/// copying the whole buffer.
+struct ForwardCursor<'a> {
+    text: &'a dyn TextSource,
+    text_len: usize,
+    offset: usize,
+    chunk: &'a [u8],
+    chunk_start: usize,
+}
+
+impl<'a> ForwardCursor<'a> {
+    fn new(text: &'a dyn TextSource, start_offset: usize) -> Self {
+        let text_len = text.len();
+        let mut offset = start_offset.min(text_len);
+        let mut cursor = Self {
+            text,
+            text_len,
+            offset,
+            chunk: &[],
+            chunk_start: offset,
+        };
+        // Snap forward to a UTF-8 char boundary if needed.
+        while cursor.offset < text_len {
+            cursor.ensure_chunk();
+            if cursor.chunk.is_empty() {
+                break;
+            }
+            let rel = cursor.offset - cursor.chunk_start;
+            if (cursor.chunk[rel] & 0xC0) != 0x80 {
+                break;
+            }
+            cursor.offset += 1;
+            offset = cursor.offset;
+        }
+        let _ = offset;
+        cursor
+    }
+
+    #[inline]
+    fn ensure_chunk(&mut self) {
+        if self.offset >= self.text_len {
+            self.chunk = &[];
+            return;
+        }
+        if self.offset < self.chunk_start || self.offset >= self.chunk_start + self.chunk.len() {
+            self.chunk_start = self.offset;
+            self.chunk = self.text.chunk_at(self.offset);
+        }
+    }
+
+    #[inline]
+    fn peek(&mut self) -> Option<(usize, char, usize)> {
+        if self.offset >= self.text_len {
+            return None;
+        }
+        self.ensure_chunk();
+        let rel = self.offset - self.chunk_start;
+        if rel >= self.chunk.len() {
+            return None;
+        }
+        let b = self.chunk[rel];
+        if b < 0x80 {
+            Some((self.offset, b as char, self.offset + 1))
+        } else {
+            let s = std::str::from_utf8(&self.chunk[rel..]).ok()?;
+            let ch = s.chars().next()?;
+            Some((self.offset, ch, self.offset + ch.len_utf8()))
+        }
+    }
+
+    #[inline]
+    fn advance(&mut self) -> Option<(usize, char)> {
+        let (pos, ch, next) = self.peek()?;
+        self.offset = next;
+        Some((pos, ch))
+    }
+}
+
+/// Backward character cursor over a `TextSource` that reads pieces lazily without
+/// copying the whole buffer.
+struct BackwardCursor<'a> {
+    text: &'a dyn TextSource,
+    offset: usize,
+    chunk: &'a [u8],
+    chunk_start: usize,
+}
+
+impl<'a> BackwardCursor<'a> {
+    fn new(text: &'a dyn TextSource, offset: usize) -> Self {
+        let len = text.len();
+        let mut off = offset.min(len);
+        // Snap forward to char boundary to match `position(|(byte, _)| *byte >= offset)`.
+        if off < len {
+            let mut probe = ForwardCursor::new(text, off);
+            off = probe.offset;
+            probe.ensure_chunk();
+        }
+        Self {
+            text,
+            offset: off,
+            chunk: &[],
+            chunk_start: off,
+        }
+    }
+
+    #[inline]
+    fn ensure_chunk(&mut self) {
+        if self.offset == 0 {
+            self.chunk = &[];
+            return;
+        }
+        if self.offset <= self.chunk_start || self.offset > self.chunk_start + self.chunk.len() {
+            self.chunk = self.text.chunk_ending_at(self.offset);
+            self.chunk_start = self.offset.saturating_sub(self.chunk.len());
+        }
+    }
+
+    /// Steps backward one char and returns `(char_start_offset, ch)`.
+    #[inline]
+    fn prev(&mut self) -> Option<(usize, char)> {
+        if self.offset == 0 {
+            return None;
+        }
+        self.ensure_chunk();
+        let rel = self.offset - self.chunk_start;
+        if rel == 0 {
+            return None;
+        }
+        let last_b = self.chunk[rel - 1];
+        if last_b < 0x80 {
+            self.offset -= 1;
+            Some((self.offset, last_b as char))
+        } else {
+            let mut start = rel - 1;
+            while start > 0 && (self.chunk[start] & 0xC0) == 0x80 {
+                start -= 1;
+            }
+            let s = std::str::from_utf8(&self.chunk[start..rel]).ok()?;
+            let ch = s.chars().next()?;
+            self.offset = self.chunk_start + start;
+            Some((self.offset, ch))
+        }
+    }
+}
+
+pub fn compute_word_motion(
+    text: &dyn TextSource,
+    start_offset: usize,
+    big: bool,
+    direction: WordDirection,
+    count: usize,
+) -> usize {
+    let len = text.len();
+    if len == 0 {
+        return 0;
+    }
+    let mut current = start_offset.min(len);
+    for _ in 0..count.max(1) {
+        current = match direction {
+            WordDirection::Forward => word_forward_streaming(text, current, big),
+            WordDirection::Backward => word_backward_streaming(text, current, big),
+            WordDirection::End => word_end_streaming(text, current, big),
+        };
+    }
+    if current >= len {
+        if text.chunk_ending_at(len).last() == Some(&b'\n') {
+            len
+        } else {
+            last_valid_cursor_index(text)
+        }
+    } else {
+        current
+    }
 }
 
 fn word_motion(
@@ -298,148 +476,210 @@ fn word_motion(
     direction: WordDirection,
     count: usize,
 ) {
-    let source = text.to_text();
-    let chars: Vec<(usize, char)> = source.char_indices().collect();
-    if chars.is_empty() {
-        view.cursor.index = 0;
-        return;
-    }
-    let mut current = view.cursor.index.min(source.len());
-    for _ in 0..count {
-        current = match direction {
-            WordDirection::Forward => word_forward(&chars, &source, current, big),
-            WordDirection::Backward => word_backward(&chars, &source, current, big),
-            WordDirection::End => word_end(&chars, &source, current, big),
-        };
-    }
-    if current >= source.len() {
-        if source.ends_with('\n') {
-            view.cursor.index = source.len();
-        } else {
-            view.cursor.index = last_valid_cursor_index(text);
-        }
-    } else {
-        view.cursor.index = current;
-    }
+    view.cursor.index = compute_word_motion(text, view.cursor.index, big, direction, count);
     view.cursor.col_hint = 0;
     sync_col_hint(view, text);
 }
 
-fn word_forward(chars: &[(usize, char)], source: &str, offset: usize, big: bool) -> usize {
-    let mut i = chars
-        .iter()
-        .position(|(byte, _)| *byte >= offset)
-        .unwrap_or(chars.len());
-    if i >= chars.len() {
-        return source.len();
-    }
-    let class = char_class(chars[i].1, big);
+fn word_forward_streaming(text: &dyn TextSource, offset: usize, big: bool) -> usize {
+    let mut cursor = ForwardCursor::new(text, offset);
+    let Some((_, first_ch)) = cursor.advance() else {
+        return text.len();
+    };
+    let class = char_class(first_ch, big);
     if class != 0 {
-        while i < chars.len() && char_class(chars[i].1, big) == class {
-            i += 1;
+        while let Some((_, ch, _)) = cursor.peek() {
+            if char_class(ch, big) != class {
+                break;
+            }
+            cursor.advance();
         }
     }
-    while i < chars.len() && char_class(chars[i].1, big) == 0 {
-        i += 1;
+    while let Some((_, ch, _)) = cursor.peek() {
+        if char_class(ch, big) != 0 {
+            break;
+        }
+        cursor.advance();
     }
-    if i < chars.len() {
-        chars[i].0
-    } else {
-        source.len()
-    }
+    cursor.peek().map(|(pos, _, _)| pos).unwrap_or(text.len())
 }
 
-fn word_backward(chars: &[(usize, char)], source: &str, offset: usize, big: bool) -> usize {
+fn word_backward_streaming(text: &dyn TextSource, offset: usize, big: bool) -> usize {
     if offset == 0 {
         return 0;
     }
-    let mut idx = chars
-        .iter()
-        .position(|(byte, _)| *byte >= offset)
-        .unwrap_or(chars.len());
-    if idx >= chars.len() {
-        idx = chars.len();
-    }
-    idx = idx.saturating_sub(1);
-    while idx > 0 && char_class(chars[idx].1, big) == 0 {
-        idx -= 1;
-    }
-    if char_class(chars[idx].1, big) == 0 {
-        return 0;
-    }
-    let class = char_class(chars[idx].1, big);
-    while idx > 0 && char_class(chars[idx - 1].1, big) == class {
-        idx -= 1;
-    }
-    let _ = source;
-    chars[idx].0
-}
-
-fn word_end(chars: &[(usize, char)], source: &str, offset: usize, big: bool) -> usize {
-    let mut idx = chars
-        .iter()
-        .position(|(byte, _)| *byte >= offset)
-        .unwrap_or(chars.len());
-    if idx >= chars.len() {
-        return source.len();
-    }
-    let class = char_class(chars[idx].1, big);
-    if class != 0 {
-        let at_end = idx + 1 >= chars.len() || char_class(chars[idx + 1].1, big) != class;
-        if at_end {
-            idx += 1;
-        }
-    }
-    while idx < chars.len() && char_class(chars[idx].1, big) == 0 {
-        idx += 1;
-    }
-    if idx >= chars.len() {
-        return source.len();
-    }
-    let class = char_class(chars[idx].1, big);
-    while idx + 1 < chars.len() && char_class(chars[idx + 1].1, big) == class {
-        idx += 1;
-    }
-    chars[idx].0
-}
-
-fn move_paragraph(view: &mut BufferView, text: &dyn TextSource, forward: bool) {
-    let layout = view.layout(text);
-    let current_line_idx = view.cursor_line_index(&layout);
-    let current_logical = layout.lines[current_line_idx].logical_line;
-    let last_logical = layout.lines.last().map(|l| l.logical_line).unwrap_or(0);
-    let is_blank = |logical: usize| -> bool {
-        let start = text.line_start(logical);
-        let end = text.line_content_end(logical);
-        let mut line = String::new();
-        text.copy_range(start, end, &mut line);
-        line.chars().all(char::is_whitespace)
+    let mut cursor = BackwardCursor::new(text, offset);
+    let mut cur = match cursor.prev() {
+        Some(pair) => pair,
+        None => return 0,
     };
-    if forward {
-        let mut target = None;
-        for logical in current_logical.saturating_add(1)..=last_logical {
-            if is_blank(logical) {
-                target = Some(logical);
-                break;
-            }
+    while char_class(cur.1, big) == 0 {
+        match cursor.prev() {
+            Some(prev) => cur = prev,
+            None => return 0,
         }
-        let logical = target.unwrap_or(last_logical);
-        let render_idx = layout
-            .first_render_line_for_logical(logical)
-            .unwrap_or(layout.lines.len().saturating_sub(1));
-        view.cursor.index = layout.lines[render_idx].start;
-    } else {
-        let mut target = None;
-        for logical in (0..current_logical).rev() {
-            if is_blank(logical) {
-                target = Some(logical);
-                break;
-            }
-        }
-        let logical = target.unwrap_or(0);
-        let render_idx = layout.first_render_line_for_logical(logical).unwrap_or(0);
-        view.cursor.index = layout.lines[render_idx].start;
     }
+    let class = char_class(cur.1, big);
+    while let Some(prev) = cursor.prev() {
+        if char_class(prev.1, big) != class {
+            break;
+        }
+        cur = prev;
+    }
+    cur.0
+}
+
+fn word_end_streaming(text: &dyn TextSource, offset: usize, big: bool) -> usize {
+    let mut cursor = ForwardCursor::new(text, offset);
+    let Some((first_pos, first_ch, next_off)) = cursor.peek() else {
+        return text.len();
+    };
+    let class = char_class(first_ch, big);
+    if class != 0 {
+        cursor.offset = next_off;
+        let at_end = match cursor.peek() {
+            Some((_, next_ch, _)) => char_class(next_ch, big) != class,
+            None => true,
+        };
+        if !at_end {
+            // Stay starting from `first_pos` so we scan to the end of this word.
+            cursor.offset = first_pos;
+        }
+    }
+    while let Some((_, ch, _)) = cursor.peek() {
+        if char_class(ch, big) != 0 {
+            break;
+        }
+        cursor.advance();
+    }
+    let Some((mut last_pos, start_ch)) = cursor.advance() else {
+        return text.len();
+    };
+    let class = char_class(start_ch, big);
+    while let Some((pos, ch, _)) = cursor.peek() {
+        if char_class(ch, big) != class {
+            break;
+        }
+        last_pos = pos;
+        cursor.advance();
+    }
+    last_pos
+}
+
+fn is_logical_line_blank(text: &dyn TextSource, logical: usize) -> bool {
+    let start = text.line_start(logical);
+    let end = text.line_content_end(logical);
+    let mut pos = start;
+    while pos < end {
+        let chunk = text.chunk_at(pos);
+        if chunk.is_empty() {
+            break;
+        }
+        let take = chunk.len().min(end - pos);
+        let slice = &chunk[..take];
+        if slice.is_ascii() {
+            if slice.iter().any(|b| !b.is_ascii_whitespace()) {
+                return false;
+            }
+        } else if let Ok(s) = std::str::from_utf8(slice) {
+            if s.chars().any(|c| !c.is_whitespace()) {
+                return false;
+            }
+        } else {
+            return false;
+        }
+        pos += take;
+    }
+    true
+}
+
+/// Computes the target `(logical_line, byte_offset)` for `{` / `}` paragraph motions
+/// without laying out the document.
+pub fn compute_paragraph_motion(
+    text: &dyn TextSource,
+    current_logical: usize,
+    forward: bool,
+    count: usize,
+) -> (usize, usize) {
+    let last_logical = text.line_count().saturating_sub(1);
+    let mut line = current_logical.min(last_logical);
+    for _ in 0..count.max(1) {
+        if forward {
+            let mut target = None;
+            for logical in line.saturating_add(1)..=last_logical {
+                if is_logical_line_blank(text, logical) {
+                    target = Some(logical);
+                    break;
+                }
+            }
+            line = target.unwrap_or(last_logical);
+        } else {
+            let mut target = None;
+            for logical in (0..line).rev() {
+                if is_logical_line_blank(text, logical) {
+                    target = Some(logical);
+                    break;
+                }
+            }
+            line = target.unwrap_or(0);
+        }
+    }
+    (line, text.line_start(line))
+}
+
+/// Finds the relative byte offset within `content` for `f`/`F`/`t`/`T` motions
+/// without allocating a character vector.
+pub fn compute_find_char_in_str(
+    content: &str,
+    rel: usize,
+    ch: char,
+    forward: bool,
+    till: bool,
+    count: usize,
+) -> usize {
+    let mut rel = rel.min(content.len());
+    while rel > 0 && !content.is_char_boundary(rel) {
+        rel -= 1;
+    }
+    for _ in 0..count.max(1) {
+        if forward {
+            let Some(cur_ch) = content[rel..].chars().next() else {
+                break;
+            };
+            let search_start = rel + cur_ch.len_utf8();
+            if search_start >= content.len() {
+                break;
+            }
+            if let Some(found_rel) = content[search_start..].find(ch) {
+                let match_byte = search_start + found_rel;
+                rel = if till {
+                    content[..match_byte]
+                        .char_indices()
+                        .next_back()
+                        .map(|(i, _)| i)
+                        .unwrap_or(match_byte)
+                } else {
+                    match_byte
+                };
+            } else {
+                break;
+            }
+        } else if let Some(match_byte) = content[..rel].rfind(ch) {
+            rel = if till {
+                let next_byte = match_byte + ch.len_utf8();
+                if next_byte < content.len() {
+                    next_byte
+                } else {
+                    match_byte
+                }
+            } else {
+                match_byte
+            };
+        } else {
+            break;
+        }
+    }
+    rel
 }
 
 fn move_find_char(
@@ -448,6 +688,7 @@ fn move_find_char(
     ch: char,
     forward: bool,
     till: bool,
+    count: usize,
 ) {
     let layout = view.layout(text);
     let line_idx = view.cursor_line_index(&layout);
@@ -458,46 +699,8 @@ fn move_find_char(
         .index
         .clamp(line.start, line.content_end())
         .saturating_sub(line.start);
-    let chars: Vec<(usize, char)> = content.char_indices().collect();
-    let current_char_idx = chars
-        .iter()
-        .position(|(byte, _)| *byte >= rel)
-        .unwrap_or(chars.len());
-    if forward {
-        let found = chars
-            .iter()
-            .enumerate()
-            .skip(current_char_idx.saturating_add(1))
-            .find(|(_, (_, c))| *c == ch)
-            .map(|(i, (byte, _))| (i, *byte));
-        if let Some((char_idx, byte)) = found {
-            let target_byte = if till && char_idx > 0 {
-                chars[char_idx - 1].0
-            } else {
-                byte
-            };
-            view.cursor.index = line.start + target_byte;
-        }
-    } else {
-        let found = chars
-            .iter()
-            .enumerate()
-            .take(current_char_idx)
-            .rev()
-            .find(|(_, (_, c))| *c == ch)
-            .map(|(i, (byte, _))| (i, *byte));
-        if let Some((char_idx, byte)) = found {
-            let target_byte = if till {
-                chars
-                    .get(char_idx + 1)
-                    .map(|(next_byte, _)| *next_byte)
-                    .unwrap_or(byte)
-            } else {
-                byte
-            };
-            view.cursor.index = line.start + target_byte;
-        }
-    }
+    let target_rel = compute_find_char_in_str(&content, rel, ch, forward, till, count);
+    view.cursor.index = line.start + target_rel;
 }
 
 #[cfg(test)]

@@ -1,17 +1,136 @@
-use std::cmp::{max, min};
+use std::{
+    borrow::Cow,
+    cmp::{max, min},
+};
 
 use ratatui::{
     Frame,
-    layout::{Alignment, Constraint, Direction, Layout, Position},
+    layout::{Alignment, Position},
     prelude::Rect,
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, BorderType, Borders, Clear, List, ListItem, Paragraph, Wrap},
 };
 use unicode_truncate::UnicodeTruncateStr;
-use unicode_width::UnicodeWidthStr;
+
+use crate::text::{fast_str_width, fast_unicode_truncate, fast_unicode_truncate_start};
 
 use super::*;
+
+const SPACES_POOL: &str = "                                                                                                                                                                                                                                                                ";
+
+#[inline]
+fn spaces(n: usize) -> Cow<'static, str> {
+    if n <= SPACES_POOL.len() {
+        Cow::Borrowed(&SPACES_POOL[..n])
+    } else {
+        Cow::Owned(" ".repeat(n))
+    }
+}
+
+/// Writes a slice of text directly to a single row of `ratatui::buffer::Buffer`,
+/// using a zero-overhead ASCII slice fast path and falling back to
+/// `Buffer::set_stringn` for non-ASCII / wide Unicode text. Returns the new `x`.
+#[inline]
+fn write_str_to_row(
+    buf: &mut ratatui::buffer::Buffer,
+    x: u16,
+    y: u16,
+    max_x: u16,
+    text: &str,
+    style: Style,
+) -> u16 {
+    if x >= max_x || text.is_empty() {
+        return x;
+    }
+    let remaining = (max_x - x) as usize;
+    let bytes = text.as_bytes();
+    if bytes.iter().all(|&b| (0x20..=0x7e).contains(&b)) {
+        let count = bytes.len().min(remaining);
+        let row_start = (y - buf.area.y) as usize * buf.area.width as usize + (x - buf.area.x) as usize;
+        let cells = &mut buf.content[row_start..row_start + count];
+        for (cell, &b) in cells.iter_mut().zip(&bytes[..count]) {
+            if b != b' ' || cell.symbol() != " " {
+                cell.set_char(b as char);
+            }
+            cell.set_style(style);
+        }
+        x + count as u16
+    } else {
+        let (next_x, _) = buf.set_stringn(x, y, text, remaining, style);
+        next_x
+    }
+}
+
+/// Fills `x..max_x` on row `y` with spaces using `style`, using direct slice
+/// iteration and avoiding `CompactString` writes on cells already holding `" "`.
+#[inline]
+fn fill_row_rest(
+    buf: &mut ratatui::buffer::Buffer,
+    x: u16,
+    y: u16,
+    max_x: u16,
+    style: Style,
+) {
+    if x >= max_x {
+        return;
+    }
+    let count = (max_x - x) as usize;
+    let row_start =
+        (y - buf.area.y) as usize * buf.area.width as usize + (x - buf.area.x) as usize;
+    let cells = &mut buf.content[row_start..row_start + count];
+    for cell in cells {
+        if cell.symbol() != " " {
+            cell.set_char(' ');
+        }
+        cell.set_style(style);
+    }
+}
+
+/// Renders a single-line slice of `Span`s directly to `buf` and fills the rest
+/// of the row with `bg`.
+fn render_spans_row(
+    buf: &mut ratatui::buffer::Buffer,
+    area: Rect,
+    spans: &[Span<'_>],
+    bg: Color,
+) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let y = area.y;
+    let max_x = area.x + area.width;
+    let base = Style::default().bg(bg);
+    let mut x = area.x;
+    for span in spans {
+        if x >= max_x {
+            break;
+        }
+        let style = base.patch(span.style);
+        x = write_str_to_row(buf, x, y, max_x, span.content.as_ref(), style);
+    }
+    fill_row_rest(buf, x, y, max_x, base);
+}
+
+/// Formats `n` right-aligned into `width` ASCII bytes in `out` without heap allocation.
+#[inline]
+fn format_right_aligned_usize(mut n: usize, width: usize, out: &mut [u8; 20]) -> usize {
+    let w = width.min(out.len());
+    out[..w].fill(b' ');
+    let mut idx = w;
+    loop {
+        if idx == 0 {
+            break;
+        }
+        idx -= 1;
+        out[idx] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    w
+}
 
 impl App {
     pub(super) fn draw_synchronized(&mut self, terminal: &mut DefaultTerminal) -> io::Result<()> {
@@ -53,6 +172,7 @@ impl App {
         if self.screen == Screen::Editor && !self.documents.is_empty() {
             // Line-number thresholds can change the gutter width while editing.
             self.sync_active_document_size();
+            self.ensure_syntax_window_for_viewport();
         }
         if self.screen == Screen::Init || self.documents.is_empty() {
             if self.explorer.open {
@@ -60,12 +180,15 @@ impl App {
                     .clamp(20, 38)
                     .min(area.width.saturating_sub(24));
                 if explorer_width >= 14 {
-                    let split = Layout::default()
-                        .direction(Direction::Horizontal)
-                        .constraints([Constraint::Length(explorer_width), Constraint::Min(1)])
-                        .split(area);
-                    self.draw_file_explorer(frame, split[0]);
-                    self.draw_init_screen(frame, split[1]);
+                    let exp_rect = Rect::new(area.x, area.y, explorer_width, area.height);
+                    let init_rect = Rect::new(
+                        area.x + explorer_width,
+                        area.y,
+                        area.width.saturating_sub(explorer_width),
+                        area.height,
+                    );
+                    self.draw_file_explorer(frame, exp_rect);
+                    self.draw_init_screen(frame, init_rect);
                     return;
                 }
             }
@@ -73,70 +196,48 @@ impl App {
             return;
         }
 
-        frame.render_widget(Block::default().style(Style::default().bg(theme::BG)), area);
+        let top_area = Rect::new(area.x, area.y, area.width, 2);
+        let middle_h = area.height.saturating_sub(5);
+        let middle_area = Rect::new(area.x, area.y + 2, area.width, middle_h);
+        let footer_area = Rect::new(area.x, area.y + 2 + middle_h, area.width, 3);
 
-        let chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(2),
-                Constraint::Min(1),
-                Constraint::Length(3),
-            ])
-            .split(area);
-
-        self.draw_top_bar(frame, chunks[0]);
+        self.draw_top_bar(frame, top_area);
 
         let explorer_area = if self.explorer.open {
-            let explorer_width = (chunks[1].width / 3)
+            let explorer_width = (middle_area.width / 3)
                 .clamp(20, 38)
-                .min(chunks[1].width.saturating_sub(12));
+                .min(middle_area.width.saturating_sub(12));
             if explorer_width >= 14 {
-                let split = Layout::default()
-                    .direction(Direction::Horizontal)
-                    .constraints([Constraint::Length(explorer_width), Constraint::Min(1)])
-                    .split(chunks[1]);
-                Some((split[0], split[1]))
+                let exp_rect =
+                    Rect::new(middle_area.x, middle_area.y, explorer_width, middle_area.height);
+                let ed_rect = Rect::new(
+                    middle_area.x + explorer_width,
+                    middle_area.y,
+                    middle_area.width.saturating_sub(explorer_width),
+                    middle_area.height,
+                );
+                Some((exp_rect, ed_rect))
             } else {
                 None
             }
         } else {
             None
         };
-        let editor_area = explorer_area.map(|(_, e)| e).unwrap_or(chunks[1]);
+        let editor_area = explorer_area.map(|(_, e)| e).unwrap_or(middle_area);
         if let Some((exp_area, _)) = explorer_area {
             self.draw_file_explorer(frame, exp_area);
         }
 
-        frame.render_widget(
-            Block::default().style(Style::default().bg(theme::BG)),
-            editor_area,
+        let gutter_width = self.editor_gutter_width().min(editor_area.width);
+        let gutter_rect = Rect::new(editor_area.x, editor_area.y, gutter_width, editor_area.height);
+        let text_rect = Rect::new(
+            editor_area.x + gutter_width,
+            editor_area.y,
+            editor_area.width.saturating_sub(gutter_width),
+            editor_area.height,
         );
-        let gutter_width = self.editor_gutter_width();
-        let text_section = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Length(gutter_width), Constraint::Min(1)])
-            .split(editor_area);
 
-        frame.render_widget(
-            Block::default().style(Style::default().bg(theme::BG_GUTTER)),
-            text_section[0],
-        );
-        let line_numbers = Paragraph::new(self.get_line_numbers_gutter())
-            .style(Style::default().bg(theme::BG_GUTTER));
-        frame.render_widget(line_numbers, text_section[0]);
-
-        let editor_lines = self.get_display_content();
-        let editor_options = crate::render::TextViewOptions {
-            title: None,
-            border: false,
-            background: Some(theme::BG),
-            base_style: Style::default().fg(theme::TEXT).bg(theme::BG),
-            show_cursor: false,
-            clear: false,
-            line_numbers: false,
-            ..Default::default()
-        };
-        crate::render::draw_lines(frame, text_section[1], editor_lines, &editor_options);
+        self.render_editor_gutter_and_text(frame, gutter_rect, text_rect);
 
         if matches!(
             self.active_document().mode,
@@ -151,14 +252,14 @@ impl App {
             )
         {
             frame.set_cursor_position(Position::new(
-                text_section[1].x + self.active_viewport().column_number as u16,
-                text_section[1].y + self.active_viewport().row_number as u16,
+                text_rect.x + self.active_viewport().column_number as u16,
+                text_rect.y + self.active_viewport().row_number as u16,
             ))
         }
 
         let current_line = self.current_hard_line() + 1;
         let current_col = self.active_viewport().line_column + 1;
-        self.draw_footer(frame, chunks[2], current_line, current_col);
+        self.draw_footer(frame, footer_area, current_line, current_col);
 
         if let Mode::Exiting = self.active_document().mode {
             Self::draw_confirm_dialog(
@@ -192,7 +293,7 @@ impl App {
             && !self.explorer.open
             && matches!(self.active_file().completion, CompletionUiState::Open(_))
         {
-            self.draw_completion_popup(frame, area, text_section[1]);
+            self.draw_completion_popup(frame, area, text_rect);
         }
 
         if matches!(self.active_document().mode, Mode::Normal | Mode::Visual) {
@@ -217,23 +318,241 @@ impl App {
         }
     }
 
-    fn draw_top_bar(&self, frame: &mut Frame, area: Rect) {
-        let rows = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Length(1), Constraint::Length(1)])
-            .split(area);
-        let tab_area = rows[0];
-        let crumb_area = rows[1];
-        let width = tab_area.width as usize;
+    /// Direct zero-allocation renderer for the editor gutter and text viewport.
+    /// Writes directly into `frame.buffer_mut()`, avoiding per-token `String`,
+    /// `Span`, `Line`, and `Paragraph` allocations and redundant background fills.
+    fn render_editor_gutter_and_text(
+        &self,
+        frame: &mut Frame,
+        gutter_rect: Rect,
+        text_rect: Rect,
+    ) {
+        let layers = self.editor_decoration_layers();
+        let viewport = self.active_viewport();
+        let view = self.active_view();
+        let window_text = &viewport.window_text;
+        let active_row = viewport.row_number;
+        let show_active = !self.explorer.open;
+        let number_width = (gutter_rect.width as usize).saturating_sub(1).max(1);
+        let mut line_number_display = viewport.top_visible_line.hard_line_info.hard_line_no + 1;
+        let has_diagnostics = !self.active_file().diagnostics.is_empty();
 
-        frame.render_widget(
-            Block::default().style(Style::default().bg(theme::BG_HEADER)),
-            tab_area,
-        );
-        frame.render_widget(
-            Block::default().style(Style::default().bg(theme::BG_BREADCRUMB)),
-            crumb_area,
-        );
+        let base_text_style = Style::default().fg(theme::TEXT).bg(theme::BG);
+        let gutter_bg_style = Style::default().bg(theme::BG_GUTTER);
+        let text_bg_style = Style::default().bg(theme::BG);
+        let active_bg_style = Style::default().bg(theme::BG_ACTIVE_LINE);
+        let text_max_x = text_rect.x + text_rect.width;
+        let gutter_max_x = gutter_rect.x + gutter_rect.width;
+
+        let mut local_spans: Vec<(usize, usize, Style)> = Vec::with_capacity(32);
+        let mut boundaries: Vec<usize> = Vec::with_capacity(64);
+        let mut num_buf = [b' '; 20];
+
+        let top_idx = viewport.top_visible_line.pos_into_render_lines;
+        let max_rows = (text_rect.height as usize).min(view.height);
+        let render_slice = if top_idx < viewport.render_lines.len() {
+            let end = (top_idx + max_rows).min(viewport.render_lines.len());
+            &viewport.render_lines[top_idx..end]
+        } else {
+            &[]
+        };
+
+        let buf = frame.buffer_mut();
+
+        for (visible_idx, line) in render_slice.iter().enumerate() {
+            let y = text_rect.y + visible_idx as u16;
+            let is_current = show_active && visible_idx == active_row;
+
+            // ── Gutter cell write ──────────────────────────────────────
+            if gutter_rect.width > 0 {
+                let row_bg = if is_current {
+                    theme::BG_ACTIVE_GUTTER
+                } else {
+                    theme::BG_GUTTER
+                };
+                let diag_style = if has_diagnostics {
+                    self.line_diagnostic_severity(line_number_display - 1)
+                        .map(|sev| {
+                            Style::default()
+                                .fg(Self::diagnostic_color(sev))
+                                .bg(row_bg)
+                                .add_modifier(Modifier::BOLD)
+                        })
+                } else {
+                    None
+                };
+                let number_style = diag_style.unwrap_or_else(|| {
+                    if is_current {
+                        Style::default()
+                            .fg(theme::ACCENT_BRIGHT)
+                            .bg(row_bg)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(theme::TEXT_DIM).bg(row_bg)
+                    }
+                });
+                let (show_num, next_line) = match line.line_type {
+                    LineType::Independent | LineType::Empty => {
+                        (true, Some(line_number_display + 1))
+                    }
+                    LineType::Start => (true, None),
+                    LineType::Between => (false, None),
+                    LineType::End => (false, Some(line_number_display + 1)),
+                };
+                let mut gx = gutter_rect.x;
+                if show_num {
+                    let w = format_right_aligned_usize(line_number_display, number_width, &mut num_buf);
+                    let count = w.min(gutter_rect.width.saturating_sub(1) as usize);
+                    let g_start = (y - buf.area.y) as usize * buf.area.width as usize
+                        + (gx - buf.area.x) as usize;
+                    for (cell, &b) in buf.content[g_start..g_start + count]
+                        .iter_mut()
+                        .zip(&num_buf[..count])
+                    {
+                        if b != b' ' || cell.symbol() != " " {
+                            cell.set_char(b as char);
+                        }
+                        cell.set_style(number_style);
+                    }
+                    gx += count as u16;
+                } else {
+                    let blank_style = Style::default().bg(row_bg).fg(theme::TEXT_DIM);
+                    let end_gx = (gutter_rect.x + number_width as u16).min(gutter_max_x);
+                    fill_row_rest(buf, gx, y, end_gx, blank_style);
+                    gx = end_gx;
+                }
+                if gx < gutter_max_x {
+                    let sep = if is_current { '▌' } else { '│' };
+                    let sep_style = if is_current {
+                        Style::default()
+                            .fg(theme::ACCENT)
+                            .bg(row_bg)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(theme::BORDER).bg(row_bg)
+                    };
+                    let cell = &mut buf[(gx, y)];
+                    cell.set_char(sep);
+                    cell.set_style(sep_style);
+                    gx += 1;
+                }
+                if gx < gutter_max_x {
+                    fill_row_rest(buf, gx, y, gutter_max_x, Style::default().bg(row_bg));
+                }
+                if let Some(next) = next_line {
+                    line_number_display = next;
+                }
+            }
+
+            // ── Text cells write ───────────────────────────────────────
+            let tail_style = if is_current {
+                active_bg_style
+            } else {
+                text_bg_style
+            };
+            if matches!(line.line_type, LineType::Empty) {
+                fill_row_rest(buf, text_rect.x, y, text_max_x, tail_style);
+                continue;
+            }
+            let line_end = (line.start_in_buffer + line.length).min(window_text.len());
+            let start = line.start_in_buffer.min(line_end);
+            let raw = &window_text[start..line_end];
+            let display_len = if matches!(line.line_type, LineType::Independent | LineType::End) {
+                let ending_len = if raw.ends_with("\r\n") {
+                    2
+                } else if raw.ends_with('\n') {
+                    1
+                } else {
+                    0
+                };
+                raw.len().saturating_sub(ending_len)
+            } else {
+                raw.len()
+            };
+            let display_end = start + display_len;
+            let (content, global_start) = if view.wrap {
+                (&window_text[start..display_end], viewport.buffer_start_index + start)
+            } else if line.width <= viewport.start_of_line {
+                fill_row_rest(buf, text_rect.x, y, text_max_x, tail_style);
+                continue;
+            } else {
+                let suffix_width = line.width - viewport.start_of_line;
+                let (suffix, _) =
+                    fast_unicode_truncate_start(&window_text[start..display_end], suffix_width);
+                let prefix_difference = display_len.saturating_sub(suffix.len());
+                let (trimmed, _) = fast_unicode_truncate(suffix, view.width);
+                (
+                    trimmed,
+                    viewport.buffer_start_index + start + prefix_difference,
+                )
+            };
+
+            let mut x = text_rect.x;
+            if !content.is_empty() {
+                if layers.is_empty() {
+                    x = write_str_to_row(buf, x, y, text_max_x, content, base_text_style);
+                } else {
+                    let global_end = global_start + content.len();
+                    layers.collect_local_spans(
+                        global_start..global_end,
+                        &mut local_spans,
+                        &mut boundaries,
+                    );
+                    if local_spans.is_empty() {
+                        x = write_str_to_row(buf, x, y, text_max_x, content, base_text_style);
+                    } else {
+                        boundaries.sort_unstable();
+                        boundaries.dedup();
+                        for pair in boundaries.windows(2) {
+                            if x >= text_max_x {
+                                break;
+                            }
+                            let seg_start = pair[0];
+                            let seg_end = pair[1];
+                            if seg_start >= seg_end
+                                || !content.is_char_boundary(seg_start)
+                                || !content.is_char_boundary(seg_end)
+                            {
+                                continue;
+                            }
+                            let mut style = base_text_style;
+                            for &(ls, le, sp_style) in &local_spans {
+                                if ls <= seg_start && seg_start < le {
+                                    style = style.patch(sp_style);
+                                }
+                            }
+                            x = write_str_to_row(
+                                buf,
+                                x,
+                                y,
+                                text_max_x,
+                                &content[seg_start..seg_end],
+                                style,
+                            );
+                        }
+                    }
+                }
+            }
+            if x < text_max_x {
+                fill_row_rest(buf, x, y, text_max_x, tail_style);
+            }
+        }
+
+        // Fill any remaining rows below the last document line.
+        for row in render_slice.len()..text_rect.height as usize {
+            let y = text_rect.y + row as u16;
+            fill_row_rest(buf, gutter_rect.x, y, gutter_max_x, gutter_bg_style);
+            fill_row_rest(buf, text_rect.x, y, text_max_x, text_bg_style);
+        }
+    }
+
+    fn draw_top_bar(&self, frame: &mut Frame, area: Rect) {
+        if area.height < 2 || area.width == 0 {
+            return;
+        }
+        let tab_area = Rect::new(area.x, area.y, area.width, 1);
+        let crumb_area = Rect::new(area.x, area.y + 1, area.width, 1);
+        let width = tab_area.width as usize;
 
         // ── Tab strip ──────────────────────────────────────────────────
         let mut spans = vec![
@@ -257,7 +576,7 @@ impl App {
             ),
         ];
         spans.extend(self.tab_bar_spans());
-        let left_width: usize = spans.iter().map(|s| s.content.width()).sum();
+        let left_width: usize = spans.iter().map(|s| fast_str_width(&s.content)).sum();
 
         let lang = Self::language_label(&self.active_file().file_path);
         let tab_count = self.documents.len();
@@ -278,18 +597,15 @@ impl App {
                 Style::default().fg(theme::TEXT_MUTED).bg(theme::BG_HEADER),
             ),
         ];
-        let right_width: usize = right.iter().map(|s| s.content.width()).sum();
+        let right_width: usize = right.iter().map(|s| fast_str_width(&s.content)).sum();
         if left_width + right_width < width {
             spans.push(Span::styled(
-                " ".repeat(width - left_width - right_width),
+                spaces(width - left_width - right_width),
                 Style::default().bg(theme::BG_HEADER),
             ));
             spans.extend(right);
         }
-        frame.render_widget(
-            Paragraph::new(Line::from(spans)).style(Style::default().bg(theme::BG_HEADER)),
-            tab_area,
-        );
+        render_spans_row(frame.buffer_mut(), tab_area, &spans, theme::BG_HEADER);
 
         // ── Breadcrumb / context strip ─────────────────────────────────
         let mut crumbs = vec![Span::styled(
@@ -307,40 +623,52 @@ impl App {
             ));
         } else {
             let path = Path::new(file_path);
-            let components: Vec<String> = path
-                .components()
-                .filter(|component| {
-                    !matches!(
-                        component,
-                        std::path::Component::RootDir | std::path::Component::CurDir
-                    )
-                })
-                .map(|c| c.as_os_str().to_string_lossy().to_string())
-                .collect();
-            let components = if components.is_empty() {
-                vec![file_path.clone()]
-            } else {
-                components
-            };
-            for (idx, component) in components.iter().enumerate() {
-                let is_last = idx + 1 == components.len();
-                if idx > 0 {
-                    crumbs.push(Span::styled(
-                        "  ›  ",
-                        Style::default().fg(theme::BORDER).bg(theme::BG_BREADCRUMB),
-                    ));
+            let mut count = 0usize;
+            for component in path.components() {
+                if !matches!(
+                    component,
+                    std::path::Component::RootDir | std::path::Component::CurDir
+                ) {
+                    count += 1;
                 }
-                let style = if is_last {
+            }
+            if count == 0 {
+                crumbs.push(Span::styled(
+                    file_path.as_str(),
                     Style::default()
                         .fg(theme::TEXT_BRIGHT)
                         .bg(theme::BG_BREADCRUMB)
-                        .add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default()
-                        .fg(theme::TEXT_MUTED)
-                        .bg(theme::BG_BREADCRUMB)
-                };
-                crumbs.push(Span::styled(component.clone(), style));
+                        .add_modifier(Modifier::BOLD),
+                ));
+            } else {
+                let mut idx = 0usize;
+                for component in path.components() {
+                    if matches!(
+                        component,
+                        std::path::Component::RootDir | std::path::Component::CurDir
+                    ) {
+                        continue;
+                    }
+                    let is_last = idx + 1 == count;
+                    if idx > 0 {
+                        crumbs.push(Span::styled(
+                            "  ›  ",
+                            Style::default().fg(theme::BORDER).bg(theme::BG_BREADCRUMB),
+                        ));
+                    }
+                    let style = if is_last {
+                        Style::default()
+                            .fg(theme::TEXT_BRIGHT)
+                            .bg(theme::BG_BREADCRUMB)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default()
+                            .fg(theme::TEXT_MUTED)
+                            .bg(theme::BG_BREADCRUMB)
+                    };
+                    crumbs.push(Span::styled(component.as_os_str().to_string_lossy(), style));
+                    idx += 1;
+                }
             }
         }
         let dirty = self
@@ -356,7 +684,7 @@ impl App {
                     .add_modifier(Modifier::BOLD),
             ));
         }
-        let crumb_left: usize = crumbs.iter().map(|s| s.content.width()).sum();
+        let crumb_left: usize = crumbs.iter().map(|s| fast_str_width(&s.content)).sum();
         let mut right = Vec::new();
         if let Some(ref info) = self.server_info {
             right.push(Span::styled(
@@ -364,7 +692,7 @@ impl App {
                 Style::default().fg(theme::GREEN).bg(theme::BG_BREADCRUMB),
             ));
             right.push(Span::styled(
-                info.name.clone(),
+                info.name.as_str(),
                 Style::default()
                     .fg(theme::TEXT_MUTED)
                     .bg(theme::BG_BREADCRUMB),
@@ -380,19 +708,16 @@ impl App {
                 .fg(theme::TEXT_DIM)
                 .bg(theme::BG_BREADCRUMB),
         ));
-        let right_width: usize = right.iter().map(|s| s.content.width()).sum();
+        let right_width: usize = right.iter().map(|s| fast_str_width(&s.content)).sum();
         let width = crumb_area.width as usize;
         if crumb_left + right_width < width {
             crumbs.push(Span::styled(
-                " ".repeat(width - crumb_left - right_width),
+                spaces(width - crumb_left - right_width),
                 Style::default().bg(theme::BG_BREADCRUMB),
             ));
             crumbs.extend(right);
         }
-        frame.render_widget(
-            Paragraph::new(Line::from(crumbs)).style(Style::default().bg(theme::BG_BREADCRUMB)),
-            crumb_area,
-        );
+        render_spans_row(frame.buffer_mut(), crumb_area, &crumbs, theme::BG_BREADCRUMB);
     }
 
     pub(super) fn language_label(path: &str) -> &'static str {
@@ -422,22 +747,15 @@ impl App {
     }
 
     fn draw_footer(&self, frame: &mut Frame, area: Rect, current_line: usize, current_col: usize) {
-        let rows = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(1),
-                Constraint::Length(1),
-                Constraint::Length(1),
-            ])
-            .split(area);
+        if area.height < 3 || area.width == 0 {
+            return;
+        }
+        let status_area = Rect::new(area.x, area.y, area.width, 1);
+        let message_area = Rect::new(area.x, area.y + 1, area.width, 1);
+        let hint_area = Rect::new(area.x, area.y + 2, area.width, 1);
         let width = area.width as usize;
 
         // ── Status line ────────────────────────────────────────────────
-        let status_area = rows[0];
-        frame.render_widget(
-            Block::default().style(Style::default().bg(theme::BG_HEADER)),
-            status_area,
-        );
         let (mode_label, mode_color) = match self.active_document().mode {
             Mode::Normal => (" NORMAL ", theme::ACCENT),
             Mode::Insert => (" INSERT ", theme::GREEN),
@@ -454,14 +772,13 @@ impl App {
             ),
             Span::styled("  ", Style::default().bg(theme::BG_HEADER)),
         ];
-        let file_name = if self.active_file().file_path.is_empty() {
-            "untitled".to_string()
+        let file_name: &str = if self.active_file().file_path.is_empty() {
+            "untitled"
         } else {
             Path::new(&self.active_file().file_path)
                 .file_name()
                 .and_then(|n| n.to_str())
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| self.active_file().file_path.clone())
+                .unwrap_or(&self.active_file().file_path)
         };
         left.push(Span::styled(
             file_name,
@@ -530,26 +847,18 @@ impl App {
             Style::default().fg(theme::CYAN).bg(theme::BG_HEADER),
         ));
 
-        let left_width: usize = left.iter().map(|s| s.content.width()).sum();
-        let right_width: usize = right.iter().map(|s| s.content.width()).sum();
+        let left_width: usize = left.iter().map(|s| fast_str_width(&s.content)).sum();
+        let right_width: usize = right.iter().map(|s| fast_str_width(&s.content)).sum();
         if left_width + right_width < width {
             left.push(Span::styled(
-                " ".repeat(width - left_width - right_width),
+                spaces(width - left_width - right_width),
                 Style::default().bg(theme::BG_HEADER),
             ));
             left.extend(right);
         }
-        frame.render_widget(
-            Paragraph::new(Line::from(left)).style(Style::default().bg(theme::BG_HEADER)),
-            status_area,
-        );
+        render_spans_row(frame.buffer_mut(), status_area, &left, theme::BG_HEADER);
 
         // ── Message / diagnostics line ─────────────────────────────────
-        let message_area = rows[1];
-        frame.render_widget(
-            Block::default().style(Style::default().bg(theme::SURFACE)),
-            message_area,
-        );
         let logs = self.build_logs_footer();
         let mut message_spans = vec![Span::styled("  ", Style::default().bg(theme::SURFACE))];
         if logs.spans.is_empty() {
@@ -563,77 +872,78 @@ impl App {
         } else {
             message_spans.extend(logs.spans);
         }
-        frame.render_widget(
-            Paragraph::new(Line::from(message_spans)).style(Style::default().bg(theme::SURFACE)),
-            message_area,
-        );
+        render_spans_row(frame.buffer_mut(), message_area, &message_spans, theme::SURFACE);
 
         // ── Key hints line ─────────────────────────────────────────────
-        let hint_area = rows[2];
-        frame.render_widget(
-            Block::default().style(Style::default().bg(theme::BG_BREADCRUMB)),
-            hint_area,
-        );
-        let hint_line = self.footer_hint_line();
-        frame.render_widget(
-            Paragraph::new(hint_line).style(Style::default().bg(theme::BG_BREADCRUMB)),
-            hint_area,
-        );
+        self.render_footer_hint_row(frame.buffer_mut(), hint_area);
     }
 
-    fn footer_hint_line(&self) -> Line<'static> {
+    fn render_footer_hint_row(&self, buf: &mut ratatui::buffer::Buffer, area: Rect) {
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
+        let y = area.y;
+        let max_x = area.x + area.width;
+        let bg = theme::BG_BREADCRUMB;
         if let Some(input) = &self.active_document().search_input {
-            let prefix = if input.forward { "/" } else { "?" };
-            return Line::from(vec![
-                Span::styled("  ", Style::default().bg(theme::BG_BREADCRUMB)),
-                Span::styled(
-                    format!("{prefix} "),
-                    Style::default()
-                        .fg(theme::YELLOW)
-                        .bg(theme::BG_BREADCRUMB)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    input.query.clone(),
-                    Style::default()
-                        .fg(theme::TEXT_BRIGHT)
-                        .bg(theme::BG_BREADCRUMB),
-                ),
-                Span::styled(
-                    "▏",
-                    Style::default().fg(theme::YELLOW).bg(theme::BG_BREADCRUMB),
-                ),
-            ]);
+            let prefix = if input.forward { "/ " } else { "? " };
+            let mut x = write_str_to_row(buf, area.x, y, max_x, "  ", Style::default().bg(bg));
+            x = write_str_to_row(
+                buf,
+                x,
+                y,
+                max_x,
+                prefix,
+                Style::default()
+                    .fg(theme::YELLOW)
+                    .bg(bg)
+                    .add_modifier(Modifier::BOLD),
+            );
+            x = write_str_to_row(
+                buf,
+                x,
+                y,
+                max_x,
+                &input.query,
+                Style::default().fg(theme::TEXT_BRIGHT).bg(bg),
+            );
+            x = write_str_to_row(
+                buf,
+                x,
+                y,
+                max_x,
+                "▏",
+                Style::default().fg(theme::YELLOW).bg(bg),
+            );
+            fill_row_rest(buf, x, y, max_x, Style::default().bg(bg));
+            return;
         }
 
-        let (text, accent): (String, Color) = if self.explorer.open {
+        let (text, accent): (&'static str, Color) = if self.explorer.open {
             (
-                "(j/k) move / (Enter) open / (h/l) collapse/expand / (Space e/Esc) close"
-                    .to_string(),
+                "(j/k) move / (Enter) open / (h/l) collapse/expand / (Space e/Esc) close",
                 theme::CYAN,
             )
         } else if self.close_tab_confirm {
             (
-                "(y) save & close / (n/q) discard / (Esc) cancel".to_string(),
+                "(y) save & close / (n/q) discard / (Esc) cancel",
                 theme::RED,
             )
         } else if self.active_document().help_popup.is_some() {
             (
-                "(h/j/k/l/w/b) move / (gg/G) ends / (v/y) visual-yank / (/) search / (q/Esc/F1) close"
-                    .to_string(),
+                "(h/j/k/l/w/b) move / (gg/G) ends / (v/y) visual-yank / (/) search / (q/Esc/F1) close",
                 theme::CYAN,
             )
         } else if self.active_document().hover_popup.is_some() {
             (
-                "(h/j/k/l/w/b) move / (gg/G) ends / (v/y) visual-yank / (/) search / (f/t/{/}) / (q/Esc) close"
-                    .to_string(),
+                "(h/j/k/l/w/b) move / (gg/G) ends / (v/y) visual-yank / (/) search / (f/t/{/}) / (q/Esc) close",
                 theme::CYAN,
             )
         } else if matches!(self.active_document().mode, Mode::Normal | Mode::Visual)
             && matches!(self.active_file().code_actions, CodeActionUiState::Open(_))
         {
             (
-                "(j/k/↑/↓) select / (Enter) apply / (Esc) close".to_string(),
+                "(j/k/↑/↓) select / (Enter) apply / (Esc) close",
                 theme::PURPLE,
             )
         } else if matches!(self.active_document().mode, Mode::Normal | Mode::Visual)
@@ -642,123 +952,105 @@ impl App {
                 CodeActionUiState::Pending { .. }
             )
         {
-            ("(Esc) cancel".to_string(), theme::YELLOW)
+            ("(Esc) cancel", theme::YELLOW)
         } else {
             match self.active_document().mode {
                 Mode::Normal => match self.active_document().pending_operator {
                     Some(PendingOperator::Leader) => (
-                        "<Space> ... (e) explorer / (l) lsp / (c) close tab".to_string(),
+                        "<Space> ... (e) explorer / (l) lsp / (c) close tab",
                         theme::YELLOW,
                     ),
                     Some(PendingOperator::Goto) => (
-                        "g ... (d) definition / (t) next tab / (T) previous tab".to_string(),
+                        "g ... (d) definition / (t) next tab / (T) previous tab",
                         theme::YELLOW,
                     ),
                     Some(PendingOperator::LeaderLsp) => (
-                        "<Space>l ... (a) actions / (f) format".to_string(),
+                        "<Space>l ... (a) actions / (f) format",
                         theme::YELLOW,
                     ),
-                    Some(PendingOperator::Delete) => {
-                        ("d ... (d) delete line".to_string(), theme::YELLOW)
-                    }
-                    Some(PendingOperator::Yank) => {
-                        ("y ... (y) yank line".to_string(), theme::YELLOW)
-                    }
+                    Some(PendingOperator::Delete) => ("d ... (d) delete line", theme::YELLOW),
+                    Some(PendingOperator::Yank) => ("y ... (y) yank line", theme::YELLOW),
                     Some(PendingOperator::NextBracket) => {
-                        ("] ... (d) next diagnostic".to_string(), theme::YELLOW)
+                        ("] ... (d) next diagnostic", theme::YELLOW)
                     }
                     Some(PendingOperator::PrevBracket) => {
-                        ("[ ... (d) previous diagnostic".to_string(), theme::YELLOW)
+                        ("[ ... (d) previous diagnostic", theme::YELLOW)
                     }
                     None => (
-                        "(i) insert / (v) visual / (<Space>e) files / (gt) tabs / (C-s) save"
-                            .to_string(),
+                        "(i) insert / (v) visual / (<Space>e) files / (gt) tabs / (C-s) save",
                         theme::ACCENT,
                     ),
                 },
                 Mode::Insert => {
                     if matches!(self.active_file().completion, CompletionUiState::Open(_)) {
                         (
-                            "(↑/↓) select / (F2) focus docs / (Enter/Tab) accept / (Esc) close"
-                                .to_string(),
+                            "(↑/↓) select / (F2) focus docs / (Enter/Tab) accept / (Esc) close",
                             theme::CYAN,
                         )
                     } else {
-                        (
-                            "(Esc) normal / (Ctrl+Space) complete".to_string(),
-                            theme::GREEN,
-                        )
+                        ("(Esc) normal / (Ctrl+Space) complete", theme::GREEN)
                     }
                 }
-                Mode::Exiting => ("(y) save & quit / (n/q) quit".to_string(), theme::RED),
+                Mode::Exiting => ("(y) save & quit / (n/q) quit", theme::RED),
                 Mode::Visual => match self.active_document().pending_operator {
                     Some(PendingOperator::Leader) => (
-                        "<Space> ... (e) explorer / (l) lsp / (c) close tab".to_string(),
+                        "<Space> ... (e) explorer / (l) lsp / (c) close tab",
                         theme::YELLOW,
                     ),
                     Some(PendingOperator::Goto) => (
-                        "g ... (d) definition / (t) next tab / (T) previous tab".to_string(),
+                        "g ... (d) definition / (t) next tab / (T) previous tab",
                         theme::YELLOW,
                     ),
                     Some(PendingOperator::LeaderLsp) => (
-                        "<Space>l ... (a) actions / (f) format".to_string(),
+                        "<Space>l ... (a) actions / (f) format",
                         theme::YELLOW,
                     ),
-                    Some(PendingOperator::Delete) => {
-                        ("d ... (d) delete line".to_string(), theme::YELLOW)
-                    }
-                    Some(PendingOperator::Yank) => {
-                        ("y ... (y) yank line".to_string(), theme::YELLOW)
-                    }
+                    Some(PendingOperator::Delete) => ("d ... (d) delete line", theme::YELLOW),
+                    Some(PendingOperator::Yank) => ("y ... (y) yank line", theme::YELLOW),
                     Some(PendingOperator::NextBracket) => {
-                        ("] ... (d) next diagnostic".to_string(), theme::YELLOW)
+                        ("] ... (d) next diagnostic", theme::YELLOW)
                     }
                     Some(PendingOperator::PrevBracket) => {
-                        ("[ ... (d) previous diagnostic".to_string(), theme::YELLOW)
+                        ("[ ... (d) previous diagnostic", theme::YELLOW)
                     }
                     None => (
-                        "(d) delete / (y) yank / (c) change / (<Space>l) lsp / (Esc) normal"
-                            .to_string(),
+                        "(d) delete / (y) yank / (c) change / (<Space>l) lsp / (Esc) normal",
                         theme::PURPLE,
                     ),
                 },
             }
         };
-        Self::style_hint_line(&text, accent)
-    }
 
-    fn style_hint_line(text: &str, accent: Color) -> Line<'static> {
-        let bg = theme::BG_BREADCRUMB;
-        let mut spans = vec![Span::styled("  ", Style::default().bg(bg))];
         let key_style = Style::default()
             .fg(accent)
             .bg(bg)
             .add_modifier(Modifier::BOLD);
         let desc_style = Style::default().fg(theme::TEXT_MUTED).bg(bg);
+        let mut x = write_str_to_row(buf, area.x, y, max_x, "  ", Style::default().bg(bg));
         let mut rest = text;
-        while !rest.is_empty() {
+        while !rest.is_empty() && x < max_x {
             let Some(pos) = rest.find(['(', '<']) else {
-                spans.push(Span::styled(rest.to_string(), desc_style));
+                x = write_str_to_row(buf, x, y, max_x, rest, desc_style);
                 break;
             };
             if pos > 0 {
-                spans.push(Span::styled(rest[..pos].to_string(), desc_style));
+                x = write_str_to_row(buf, x, y, max_x, &rest[..pos], desc_style);
             }
-            let close = if rest[pos..].starts_with('(') {
+            let close = if rest.as_bytes()[pos] == b'(' {
                 ')'
             } else {
                 '>'
             };
             if let Some(rel_end) = rest[pos + 1..].find(close) {
                 let end = pos + 1 + rel_end + 1;
-                spans.push(Span::styled(rest[pos..end].to_string(), key_style));
+                x = write_str_to_row(buf, x, y, max_x, &rest[pos..end], key_style);
                 rest = &rest[end..];
             } else {
-                spans.push(Span::styled(rest.to_string(), desc_style));
+                x = write_str_to_row(buf, x, y, max_x, rest, desc_style);
                 break;
             }
         }
-        Line::from(spans)
+        fill_row_rest(buf, x, y, max_x, Style::default().bg(bg));
     }
 
     pub(super) fn popup_shadow(frame: &mut Frame, rect: Rect) {
@@ -792,7 +1084,7 @@ impl App {
         discard_label: &str,
         accent: Color,
     ) {
-        let popup_width = (question.width() as u16 + 10)
+        let popup_width = (fast_str_width(question) as u16 + 10)
             .max(68)
             .min(area.width.saturating_sub(2))
             .max(20);
@@ -1051,13 +1343,13 @@ impl App {
             .label_details
             .as_ref()
             .and_then(|ld| ld.detail.as_deref())
-            .map(|d| d.width())
+            .map(fast_str_width)
             .unwrap_or(0);
         let detail_w = Self::completion_inline_detail(item)
-            .map(|d| d.width().min(28) + 2)
+            .map(|d| fast_str_width(d).min(28) + 2)
             .unwrap_or(0);
         // 1 left pad + 3 badge + 1 space + label + label_details + detail + 1 right pad
-        1 + 3 + 1 + item.label.width() + label_detail_w + detail_w + 1
+        1 + 3 + 1 + fast_str_width(&item.label) + label_detail_w + detail_w + 1
     }
     pub(super) fn compute_completion_popup_inner_width(
         items: &[CompletionItem],
@@ -1199,7 +1491,7 @@ impl App {
                 } else {
                     spans.push(Span::styled(&item.label, label_style));
                 }
-                used_width += item.label.width();
+                used_width += fast_str_width(&item.label);
 
                 if let Some(ref ld) = item.label_details
                     && let Some(ref ld_detail) = ld.detail
@@ -1211,7 +1503,7 @@ impl App {
                         theme::TEXT_MUTED
                     });
                     spans.push(Span::styled(ld_detail.as_str(), muted));
-                    used_width += ld_detail.width();
+                    used_width += fast_str_width(ld_detail);
                 }
 
                 if let Some(detail) = Self::completion_inline_detail(item) {
@@ -1441,15 +1733,15 @@ impl App {
         const MAX_VISIBLE: usize = 8;
         let visible_count = request.actions.len().min(MAX_VISIBLE);
         let hint = "Enter: choose / Esc: dismiss / j,k or 1-9: navigate";
-        let max_w = std::iter::once(request.message.width())
-            .chain(std::iter::once(hint.width()))
+        let max_w = std::iter::once(fast_str_width(&request.message))
+            .chain(std::iter::once(fast_str_width(hint)))
             .chain(
                 request
                     .actions
                     .iter()
                     .skip(request.selected.saturating_sub(MAX_VISIBLE - 1))
                     .take(visible_count)
-                    .map(|action| action.title.width() + 2),
+                    .map(|action| fast_str_width(&action.title) + 2),
             )
             .max()
             .unwrap_or(32)
@@ -1594,16 +1886,16 @@ impl App {
             .take(visible_count)
             .map(|action| {
                 let kind_w = Self::code_action_kind_label(action)
-                    .map(|k| k.width() + 3)
+                    .map(|k| fast_str_width(k) + 3)
                     .unwrap_or(0);
-                let title_w = Self::code_action_title(action).width();
+                let title_w = fast_str_width(Self::code_action_title(action));
                 let pref_w = if Self::is_code_action_preferred(action) {
                     2
                 } else {
                     0
                 };
                 let disabled_w = Self::code_action_disabled_reason(action)
-                    .map(|r| r.width() + 13)
+                    .map(|r| fast_str_width(r) + 13)
                     .unwrap_or(0);
                 kind_w + title_w + pref_w + disabled_w
             })
@@ -1723,6 +2015,9 @@ impl App {
         }
     }
     pub(super) fn line_diagnostic_severity(&self, line_no: usize) -> Option<DiagnosticSeverity> {
+        if self.active_file().diagnostics.is_empty() {
+            return None;
+        }
         let line_u32 = line_no as u32;
         let first_candidate = self.first_diagnostic_candidate(line_u32);
         self.active_file().diagnostics[first_candidate..]
@@ -1733,6 +2028,9 @@ impl App {
             .min_by_key(|sev| Self::diagnostic_severity_rank(Some(*sev)))
     }
     pub(super) fn diagnostic_at_cursor_or_line(&self) -> Option<&Diagnostic> {
+        if self.active_file().diagnostics.is_empty() {
+            return None;
+        }
         let cursor_pos = self.byte_offset_to_lsp_position(self.active_view().cursor.index);
         let first_candidate = self.first_diagnostic_candidate(cursor_pos.line);
         self.active_file().diagnostics[first_candidate..]
@@ -1753,9 +2051,16 @@ impl App {
             })
     }
     pub(super) fn diagnostic_counts(&self) -> (usize, usize) {
+        let file = self.active_file();
+        if file.diagnostics.is_empty() {
+            return (0, 0);
+        }
+        if file.diagnostic_prefix_max_end.len() == file.diagnostics.len() {
+            return (file.diagnostic_error_count, file.diagnostic_warning_count);
+        }
         let mut errors = 0;
         let mut warnings = 0;
-        for d in &self.active_file().diagnostics {
+        for d in &file.diagnostics {
             match d.severity {
                 Some(DiagnosticSeverity::Error) | None => errors += 1,
                 Some(DiagnosticSeverity::Warning) => warnings += 1,
@@ -1769,11 +2074,20 @@ impl App {
         visible_start: usize,
         visible_end: usize,
     ) -> Vec<(DiagnosticSeverity, Range<usize>)> {
+        if self.active_file().diagnostics.is_empty() {
+            return Vec::new();
+        }
         let tree_len = self.active_buffer().tree().get_tree_len();
-        let start_line = self.byte_offset_to_lsp_position(visible_start).line;
+        let start_line = self
+            .active_buffer()
+            .tree()
+            .get_line_and_offset_at(visible_start)
+            .0 as u32;
         let end_line = self
-            .byte_offset_to_lsp_position(visible_end.min(tree_len))
-            .line;
+            .active_buffer()
+            .tree()
+            .get_line_and_offset_at(visible_end.min(tree_len))
+            .0 as u32;
         let first_candidate = self.first_diagnostic_candidate(start_line);
         let mut ranges = Vec::new();
         for d in self.active_file().diagnostics[first_candidate..]
@@ -1947,6 +2261,7 @@ impl App {
 
         Line::from(spans)
     }
+    #[cfg(test)]
     pub(super) fn get_line_numbers_gutter(&self) -> Vec<Line<'_>> {
         let mut line_number_display = self
             .active_viewport()
@@ -1961,7 +2276,7 @@ impl App {
         let number_width = (self.editor_gutter_width() as usize)
             .saturating_sub(1)
             .max(1);
-        let blank_number = " ".repeat(number_width);
+        let blank_number = spaces(number_width);
 
         for (visible_idx, line) in self
             .active_viewport()
@@ -2046,15 +2361,18 @@ impl App {
         }
         gutter
     }
-    fn compute_highlight_ranges(&self, query_range: Range<usize>) -> Vec<(Style, Range<usize>)> {
+    fn compute_highlight_layer(
+        &self,
+        query_range: Range<usize>,
+    ) -> Rc<crate::render::IndexedStyleLayer> {
         let (Some(highlights_query), Some(syntax_tree), Some(highlight_styles)) = (
             self.active_file().highlights_query.as_ref(),
             self.active_file().syntax_tree.as_ref(),
             self.active_file().highlight_styles.as_ref(),
         ) else {
-            return Vec::new();
+            return Rc::new(crate::render::IndexedStyleLayer::default());
         };
-        let mut query_cursor = tree_sitter::QueryCursor::new();
+        let mut query_cursor = self.active_file().query_cursor.borrow_mut();
         query_cursor.set_byte_range(query_range);
         let mut binding = |node: TSNode<'_>| -> CursorTextIter {
             let range_of_node = node.byte_range();
@@ -2066,24 +2384,27 @@ impl App {
         };
         let mut captures =
             query_cursor.captures(highlights_query, syntax_tree.root_node(), &mut binding);
-        let mut styles_and_ranges =
+        let mut spans =
             Vec::with_capacity((self.active_view().height * self.active_view().width) / 5);
 
         while let Some((mat, capture_index)) = captures.next() {
             let capture = mat.captures()[*capture_index];
-            let highlight_style = highlight_styles
-                .get(capture.index as usize)
-                .copied()
-                .unwrap_or(DEFAULT_STYLE);
             let byte_range = capture.node.byte_range();
-            styles_and_ranges.push((highlight_style, byte_range));
+            if byte_range.start < byte_range.end {
+                let highlight_style = highlight_styles
+                    .get(capture.index as usize)
+                    .copied()
+                    .unwrap_or(DEFAULT_STYLE);
+                spans.push(crate::text::TextStyleSpan::new(byte_range, highlight_style));
+            }
         }
-        styles_and_ranges.sort_by(|a, b| {
-            a.1.start
-                .cmp(&b.1.start)
-                .then_with(|| b.1.end.cmp(&a.1.end))
+        spans.sort_by(|a, b| {
+            a.range
+                .start
+                .cmp(&b.range.start)
+                .then_with(|| b.range.end.cmp(&a.range.end))
         });
-        styles_and_ranges
+        Rc::new(crate::render::IndexedStyleLayer::from_spans(spans))
     }
     fn editor_decoration_layers(&self) -> crate::render::DecorationLayers {
         let mut layers = crate::render::DecorationLayers::new();
@@ -2106,37 +2427,47 @@ impl App {
             && self.active_file().syntax_tree.is_some()
             && self.active_file().highlight_styles.is_some();
         if highlights_available {
-            let cache_matches = {
+            let cached_layer = {
                 let cache = self.active_file().highlight_cache.borrow();
-                cache.generation == self.active_file().highlight_generation
+                if cache.generation == self.active_file().highlight_generation
                     && cache.start == query_range.start
                     && cache.end == query_range.end
+                {
+                    Some(Rc::clone(&cache.ranges))
+                } else {
+                    None
+                }
             };
-            if !cache_matches {
-                let ranges = self.compute_highlight_ranges(query_range.clone());
-                *self.active_file().highlight_cache.borrow_mut() = HighlightCache {
-                    generation: self.active_file().highlight_generation,
-                    start: query_range.start,
-                    end: query_range.end,
-                    ranges,
-                };
-            }
-            let syntax =
-                crate::render::syntax_spans(&self.active_file().highlight_cache.borrow().ranges);
-            layers.push(syntax);
+            let layer = match cached_layer {
+                Some(layer) => layer,
+                None => {
+                    let layer = self.compute_highlight_layer(query_range.clone());
+                    *self.active_file().highlight_cache.borrow_mut() = HighlightCache {
+                        generation: self.active_file().highlight_generation,
+                        start: query_range.start,
+                        end: query_range.end,
+                        ranges: Rc::clone(&layer),
+                    };
+                    layer
+                }
+            };
+            layers.push_shared(layer);
         }
-        let diagnostics: Vec<(Color, Range<usize>)> = self
-            .visible_diagnostic_ranges(visible_start, visible_end)
-            .into_iter()
-            .map(|(severity, range)| (Self::diagnostic_color(severity), range))
-            .collect();
-        layers.push(crate::render::diagnostic_spans(&diagnostics));
+        if !self.active_file().diagnostics.is_empty() {
+            let diagnostics: Vec<(Color, Range<usize>)> = self
+                .visible_diagnostic_ranges(visible_start, visible_end)
+                .into_iter()
+                .map(|(severity, range)| (Self::diagnostic_color(severity), range))
+                .collect();
+            layers.push(crate::render::diagnostic_spans(&diagnostics));
+        }
         if let Some(range) = self.visual_selection_range() {
             layers.push(crate::render::visual_selection_spans(range));
         }
         layers
     }
 
+    #[cfg(test)]
     pub(super) fn get_display_content(&self) -> Vec<Line<'static>> {
         let layers = self.editor_decoration_layers();
         let mut lines =
@@ -2148,7 +2479,7 @@ impl App {
                 let used = line.width();
                 if used < width {
                     line.spans.push(Span::styled(
-                        " ".repeat(width - used),
+                        spaces(width - used),
                         Style::default().bg(theme::BG_ACTIVE_LINE),
                     ));
                 }

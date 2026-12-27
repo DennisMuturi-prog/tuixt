@@ -19,6 +19,14 @@ pub struct PieceTree {
     last_change_in_buffer: BufferPosition,
     add_compaction_threshold: usize,
     batch_edit_depth: usize,
+    batch_undo_journal: Vec<UndoJournalOp>,
+}
+
+#[derive(Debug)]
+enum UndoJournalOp {
+    PushedBack,
+    PoppedFront(Option<Rc<Node>>),
+    PoppedBack(Option<Rc<Node>>),
 }
 impl Default for PieceTree {
     fn default() -> Self {
@@ -44,9 +52,11 @@ impl PieceTree {
                 last_change_in_buffer: BufferPosition::default(),
                 add_compaction_threshold: MAX_ADD_BUFFER_BYTES,
                 batch_edit_depth: 0,
+                batch_undo_journal: Vec::new(),
             }
         } else {
-            let mut original_line_starts = Vec::new();
+            let mut original_line_starts =
+                Vec::with_capacity((original_content.len() / 40).max(16));
             original_line_starts.push(0);
             let start = BufferPosition { line: 0, column: 0 };
             find_line_starts(original_content, 0, &mut original_line_starts);
@@ -80,6 +90,7 @@ impl PieceTree {
                 last_change_in_buffer: BufferPosition::default(),
                 add_compaction_threshold: MAX_ADD_BUFFER_BYTES,
                 batch_edit_depth: 0,
+                batch_undo_journal: Vec::new(),
                 original_line_starts,
                 add_line_starts: vec![0],
             }
@@ -127,6 +138,347 @@ impl PieceTree {
             &[]
         }
     }
+    /// Returns the slice of bytes in the piece containing `end_index - 1`,
+    /// from the start of that piece up to `end_index`.
+    pub fn get_bytes_ending_at(&self, end_index: usize) -> &[u8] {
+        if end_index == 0 {
+            return &[];
+        }
+        let Some(root_node) = self.root.as_ref() else {
+            return &[];
+        };
+        let clamped = end_index.min(root_node.subtree_len);
+        if clamped == 0 {
+            return &[];
+        }
+        let mut offset = clamped - 1;
+        let mut current_node = root_node.deref();
+        let black_leaf = self.black_leaf.deref();
+        let offset_in_node;
+        loop {
+            if offset < current_node.left_subtree_len {
+                let candidate = current_node.left.as_ref().unwrap().deref();
+                if std::ptr::eq(candidate, black_leaf) {
+                    offset_in_node = offset.min(current_node.length.saturating_sub(1));
+                    break;
+                }
+                current_node = candidate;
+            } else if current_node.left_subtree_len + current_node.length > offset {
+                offset_in_node = offset - current_node.left_subtree_len;
+                break;
+            } else {
+                let candidate = current_node.right.as_ref().unwrap().deref();
+                if std::ptr::eq(candidate, black_leaf) {
+                    offset_in_node = offset.min(current_node.length.saturating_sub(1));
+                    break;
+                }
+                offset -= current_node.left_subtree_len + current_node.length;
+                current_node = candidate;
+            }
+        }
+        let (buffer, line_starts) = self.buffer_and_lines(current_node.buffer_type);
+        let piece_start = line_starts[current_node.start.line] + current_node.start.column;
+        let piece_end = piece_start + (offset_in_node + 1).min(current_node.length);
+        &buffer.as_bytes()[piece_start..piece_end]
+    }
+    /// If the entire document lives in a single piece, returns it directly as `&str`.
+    pub fn as_contiguous_str(&self) -> Option<&str> {
+        let root = self.root.as_ref()?;
+        let black_leaf = self.black_leaf.deref();
+        if std::ptr::eq(root.left.as_ref()?.deref(), black_leaf)
+            && std::ptr::eq(root.right.as_ref()?.deref(), black_leaf)
+        {
+            let (buffer, line_starts) = self.buffer_and_lines(root.buffer_type);
+            let start = line_starts[root.start.line] + root.start.column;
+            let end = line_starts[root.end.line] + root.end.column;
+            Some(&buffer[start..end])
+        } else {
+            None
+        }
+    }
+    /// Finds `(line_number, line_start_byte_offset)` for `byte_offset` in a single
+    /// O(log P) tree descent instead of binary-searching line offsets.
+    pub fn get_line_and_offset_at(&self, byte_offset: usize) -> (usize, usize) {
+        let Some(root_node) = self.root.as_ref() else {
+            return (0, 0);
+        };
+        let clamped = byte_offset.min(root_node.subtree_len);
+        if clamped == 0 {
+            return (0, 0);
+        }
+        let mut rem = clamped;
+        let mut lines_before = 0usize;
+        let mut node_doc_start = 0usize;
+        let mut current = root_node.deref();
+        let black_leaf = self.black_leaf.deref();
+        while !std::ptr::eq(current, black_leaf) {
+            if rem < current.left_subtree_len {
+                current = current.left.as_ref().unwrap().deref();
+            } else if rem <= current.left_subtree_len + current.length {
+                lines_before += current.left_subtree_line_feed_count;
+                node_doc_start += current.left_subtree_len;
+                let offset_in_node = rem - current.left_subtree_len;
+                let (_, line_starts) = self.buffer_and_lines(current.buffer_type);
+                let piece_buf_start = line_starts[current.start.line] + current.start.column;
+                let target_buf_offset = piece_buf_start + offset_in_node;
+                let first_lf_idx = current.start.line + 1;
+                let end_lf_idx = (first_lf_idx + current.line_feed_count).min(line_starts.len());
+                let lf_slice = if first_lf_idx <= end_lf_idx {
+                    &line_starts[first_lf_idx..end_lf_idx]
+                } else {
+                    &[]
+                };
+                let lfs_before = lf_slice.partition_point(|&ls| ls <= target_buf_offset);
+                let line = lines_before + lfs_before;
+                let line_start = if lfs_before > 0 {
+                    node_doc_start + (lf_slice[lfs_before - 1] - piece_buf_start)
+                } else if line == 0 {
+                    0
+                } else {
+                    self.get_start_offset_of_a_line(line)
+                };
+                return (line, line_start);
+            } else {
+                rem -= current.left_subtree_len + current.length;
+                lines_before += current.left_subtree_line_feed_count + current.line_feed_count;
+                node_doc_start += current.left_subtree_len + current.length;
+                current = current.right.as_ref().unwrap().deref();
+            }
+        }
+        let total_lines = root_node.subtree_line_feed_count;
+        (total_lines, self.get_start_offset_of_a_line(total_lines))
+    }
+    /// Computes the UTF-16 code unit count of the range `start..end` without allocating.
+    pub fn utf16_len_in_range(&self, start: usize, end: usize) -> u32 {
+        let len = self.get_tree_len();
+        let mut pos = start.min(len);
+        let end = end.min(len);
+        let mut utf16 = 0u32;
+        while pos < end {
+            let chunk = self.get_bytes_starting_at(pos);
+            if chunk.is_empty() {
+                break;
+            }
+            let take = chunk.len().min(end - pos);
+            let slice = &chunk[..take];
+            if slice.is_ascii() {
+                utf16 += take as u32;
+            } else if let Ok(s) = std::str::from_utf8(slice) {
+                utf16 += s.encode_utf16().count() as u32;
+            } else {
+                // Fallback if `end` landed mid-char (should not happen for valid UTF-8 offsets)
+                let valid_end = (0..=take)
+                    .rev()
+                    .find(|&i| std::str::from_utf8(&slice[..i]).is_ok())
+                    .unwrap_or(0);
+                if let Ok(s) = std::str::from_utf8(&slice[..valid_end]) {
+                    utf16 += s.encode_utf16().count() as u32;
+                }
+                break;
+            }
+            pos += take;
+        }
+        utf16
+    }
+    /// Converts a UTF-16 column on `line` to a document byte offset without allocating.
+    pub fn utf16_col_to_byte_offset(&self, line: usize, target_utf16: u32) -> usize {
+        let total_lines = self.get_line_feed_count() + 1;
+        if line >= total_lines {
+            return self.get_tree_len();
+        }
+        let line_start = self.get_start_offset_of_a_line(line);
+        let line_end = if line + 1 < total_lines {
+            self.get_start_offset_of_a_line(line + 1)
+        } else {
+            self.get_tree_len()
+        };
+        let mut content_end = line_end;
+        if content_end > line_start && self.get_bytes_starting_at(content_end - 1).first() == Some(&b'\n') {
+            content_end -= 1;
+            if content_end > line_start && self.get_bytes_starting_at(content_end - 1).first() == Some(&b'\r') {
+                content_end -= 1;
+            }
+        } else if content_end > line_start && self.get_bytes_starting_at(content_end - 1).first() == Some(&b'\r') {
+            content_end -= 1;
+        }
+        let mut pos = line_start;
+        let mut utf16 = 0u32;
+        while pos < content_end {
+            let chunk = self.get_bytes_starting_at(pos);
+            if chunk.is_empty() {
+                break;
+            }
+            let take = chunk.len().min(content_end - pos);
+            let slice = &chunk[..take];
+            if slice.is_ascii() {
+                let rem = (target_utf16 - utf16) as usize;
+                if rem <= take {
+                    return pos + rem;
+                }
+                utf16 += take as u32;
+                pos += take;
+            } else if let Ok(s) = std::str::from_utf8(slice) {
+                for (byte_idx, ch) in s.char_indices() {
+                    if utf16 >= target_utf16 {
+                        return pos + byte_idx;
+                    }
+                    utf16 += ch.len_utf16() as u32;
+                }
+                pos += take;
+            } else {
+                break;
+            }
+        }
+        content_end
+    }
+    /// Searches for `query` forward or backward from `cursor_offset`, wrapping around
+    /// the document, without copying the entire document into a `String`.
+    pub fn find_wrapped(&self, query: &str, cursor_offset: usize, forward: bool) -> Option<usize> {
+        let len = self.get_tree_len();
+        if query.is_empty() || len == 0 {
+            return None;
+        }
+        if let Some(whole) = self.as_contiguous_str() {
+            let mut from = cursor_offset.min(len);
+            if forward {
+                from = from.saturating_add(1).min(len);
+                while from < len && !whole.is_char_boundary(from) {
+                    from += 1;
+                }
+                return whole[from..]
+                    .find(query)
+                    .map(|idx| from + idx)
+                    .or_else(|| whole.find(query));
+            } else {
+                while from > 0 && !whole.is_char_boundary(from) {
+                    from -= 1;
+                }
+                return whole[..from]
+                    .rfind(query)
+                    .or_else(|| whole.rfind(query));
+            }
+        }
+        let qlen = query.len();
+        let qbytes = query.as_bytes();
+        let mut from = cursor_offset.min(len);
+        if forward {
+            from = from.saturating_add(1).min(len);
+            // Snap `from` forward to a UTF-8 char boundary.
+            while from < len {
+                let b = self.get_bytes_starting_at(from).first().copied().unwrap_or(0);
+                if (b & 0xC0) != 0x80 {
+                    break;
+                }
+                from += 1;
+            }
+            if let Some(found) = self.find_forward_in_range(qbytes, from, len) {
+                return Some(found);
+            }
+            let wrap_end = (from + qlen.saturating_sub(1)).min(len);
+            self.find_forward_in_range(qbytes, 0, wrap_end)
+        } else {
+            while from > 0 {
+                let b = self.get_bytes_starting_at(from).first().copied().unwrap_or(0);
+                if (b & 0xC0) != 0x80 {
+                    break;
+                }
+                from -= 1;
+            }
+            if let Some(found) = self.find_backward_in_range(qbytes, 0, from) {
+                return Some(found);
+            }
+            self.find_backward_in_range(qbytes, 0, len)
+        }
+    }
+    fn find_forward_in_range(&self, needle: &[u8], start: usize, end: usize) -> Option<usize> {
+        let nlen = needle.len();
+        if nlen == 0 || end.saturating_sub(start) < nlen {
+            return None;
+        }
+        let mut pos = start;
+        let mut overlap: Vec<u8> = Vec::new();
+        while pos < end {
+            let chunk = self.get_bytes_starting_at(pos);
+            if chunk.is_empty() {
+                break;
+            }
+            let take = chunk.len().min(end - pos);
+            let slice = &chunk[..take];
+            if !overlap.is_empty() {
+                let prev_len = overlap.len();
+                let head_take = (nlen - 1).min(take);
+                overlap.extend_from_slice(&slice[..head_take]);
+                if let Some(rel) = find_bytes(&overlap, needle) {
+                    return Some(pos - prev_len + rel);
+                }
+                overlap.truncate(prev_len);
+            }
+            if let Some(rel) = find_bytes(slice, needle) {
+                return Some(pos + rel);
+            }
+            if nlen > 1 {
+                let keep = nlen - 1;
+                if take >= keep {
+                    overlap.clear();
+                    overlap.extend_from_slice(&slice[take - keep..]);
+                } else {
+                    let combined_len = overlap.len() + take;
+                    if combined_len > keep {
+                        let drop = combined_len - keep;
+                        overlap.drain(..drop);
+                    }
+                    overlap.extend_from_slice(slice);
+                }
+            }
+            pos += take;
+        }
+        None
+    }
+    fn find_backward_in_range(&self, needle: &[u8], start: usize, end: usize) -> Option<usize> {
+        let nlen = needle.len();
+        if nlen == 0 || end.saturating_sub(start) < nlen {
+            return None;
+        }
+        let mut pos = end;
+        let mut right_head: Vec<u8> = Vec::new();
+        let mut scratch: Vec<u8> = Vec::new();
+        while pos > start {
+            let chunk = self.get_bytes_ending_at(pos);
+            if chunk.is_empty() {
+                break;
+            }
+            let take = chunk.len().min(pos - start);
+            let slice = &chunk[chunk.len() - take..];
+            let chunk_start = pos - take;
+            if !right_head.is_empty() {
+                let tail_take = (nlen - 1).min(take);
+                scratch.clear();
+                scratch.extend_from_slice(&slice[take - tail_take..]);
+                scratch.extend_from_slice(&right_head);
+                if let Some(rel) = rfind_bytes(&scratch, needle) {
+                    return Some(pos - tail_take + rel);
+                }
+            }
+            if let Some(rel) = rfind_bytes(slice, needle) {
+                return Some(chunk_start + rel);
+            }
+            if nlen > 1 {
+                let keep = nlen - 1;
+                if take >= keep {
+                    right_head.clear();
+                    right_head.extend_from_slice(&slice[..keep]);
+                } else {
+                    scratch.clear();
+                    scratch.extend_from_slice(slice);
+                    let take_prev = (keep - take).min(right_head.len());
+                    scratch.extend_from_slice(&right_head[..take_prev]);
+                    std::mem::swap(&mut right_head, &mut scratch);
+                }
+            }
+            pos = chunk_start;
+        }
+        None
+    }
     pub fn get_line_text(&self, line_number: usize, content: &mut String) {
         if let Some(root_node) = self.root.as_ref() {
             let mut descent_to_line = self.node_at_start_of_line(root_node, line_number, content);
@@ -167,7 +519,7 @@ impl PieceTree {
     ) -> LineDescent<'a> {
         let mut line_number = line_number;
         let mut current_node = root;
-        let mut path = Vec::new();
+        let mut path = NodePath::new();
 
         let black_leaf = self.black_leaf.deref();
         if line_number == 0 {
@@ -461,9 +813,17 @@ impl PieceTree {
     }
     fn push_undo(&mut self, node: Option<Rc<Node>>) {
         if self.undo_stack.len() >= MAX_UNDO_HISTORY {
-            self.undo_stack.pop_front();
+            if let Some(evicted) = self.undo_stack.pop_front()
+                && self.batch_edit_depth > 0
+            {
+                self.batch_undo_journal
+                    .push(UndoJournalOp::PoppedFront(evicted));
+            }
         }
         self.undo_stack.push_back(node);
+        if self.batch_edit_depth > 0 {
+            self.batch_undo_journal.push(UndoJournalOp::PushedBack);
+        }
     }
     fn push_redo(&mut self, node: Option<Rc<Node>>) {
         if self.redo_stack.len() >= MAX_UNDO_HISTORY {
@@ -473,6 +833,10 @@ impl PieceTree {
     }
     pub fn undo(&mut self) {
         if let Some(replacement_root) = self.undo_stack.pop_back() {
+            if self.batch_edit_depth > 0 {
+                self.batch_undo_journal
+                    .push(UndoJournalOp::PoppedBack(replacement_root.clone()));
+            }
             self.push_redo(self.root.clone());
             self.root = replacement_root;
         };
@@ -487,7 +851,7 @@ impl PieceTree {
     /// Applies multiple edits (e.g. LSP formatting or code actions) as a single undo step.
     pub fn batch_edit<F: FnOnce(&mut Self)>(&mut self, f: F) {
         let saved_root = self.root.clone();
-        let saved_undo_stack = self.undo_stack.clone();
+        let saved_journal_len = self.batch_undo_journal.len();
         let saved_last_change = self.last_change_in_buffer;
         let saved_add_len = self.add.len();
         self.batch_edit_depth += 1;
@@ -499,14 +863,30 @@ impl PieceTree {
             _ => true,
         };
         if root_changed {
-            // Discard any intermediate undo entries produced inside the batch
-            // (even when the history cap evicted older entries during `f`) and
-            // record the pre-batch state as the single undo step.
-            self.undo_stack = saved_undo_stack;
+            // Rewind only the undo_stack mutations performed inside `f` in O(|ops|)
+            // instead of cloning the entire undo_stack (up to MAX_UNDO_HISTORY).
+            while self.batch_undo_journal.len() > saved_journal_len {
+                match self.batch_undo_journal.pop().unwrap() {
+                    UndoJournalOp::PushedBack => {
+                        self.undo_stack.pop_back();
+                    }
+                    UndoJournalOp::PoppedFront(evicted) => {
+                        self.undo_stack.push_front(evicted);
+                    }
+                    UndoJournalOp::PoppedBack(popped) => {
+                        self.undo_stack.push_back(popped);
+                    }
+                }
+            }
             self.push_undo(saved_root);
             self.redo_stack.clear();
-        } else if self.add.len() == saved_add_len {
-            self.last_change_in_buffer = saved_last_change;
+        } else {
+            if self.batch_edit_depth == 0 {
+                self.batch_undo_journal.clear();
+            }
+            if self.add.len() == saved_add_len {
+                self.last_change_in_buffer = saved_last_change;
+            }
         }
         self.maybe_compact_add();
     }
@@ -721,35 +1101,49 @@ impl PieceTree {
         }
     }
 
-    fn node_at<'a>(&self, root: &'a Node, offset: usize) -> NodePosition<'a> {
+    fn find_node_at<'a>(&self, root: &'a Node, offset: usize) -> (&'a Node, usize, usize) {
         let mut offset = offset;
         let mut start_offset = 0;
         let mut current_node = root;
-        let mut path = Vec::new();
+        let black_leaf = self.black_leaf.deref();
+        let mut last_valid = root;
+        while !std::ptr::eq(current_node, black_leaf) {
+            last_valid = current_node;
+            if offset < current_node.left_subtree_len {
+                current_node = current_node.left.as_ref().unwrap().deref();
+            } else if current_node.left_subtree_len + current_node.length >= offset {
+                let offset_in_node = offset - current_node.left_subtree_len;
+                return (
+                    current_node,
+                    start_offset + current_node.left_subtree_len,
+                    offset_in_node,
+                );
+            } else {
+                offset -= current_node.left_subtree_len + current_node.length;
+                start_offset += current_node.left_subtree_len + current_node.length;
+                current_node = current_node.right.as_ref().unwrap().deref();
+            }
+        }
+        (last_valid, start_offset, 0)
+    }
+
+    fn node_path_at<'a>(&self, root: &'a Node, offset: usize) -> NodePath<'a> {
+        let mut offset = offset;
+        let mut current_node = root;
+        let mut path = NodePath::new();
         let black_leaf = self.black_leaf.deref();
         while !std::ptr::eq(current_node, black_leaf) {
             path.push(current_node);
             if offset < current_node.left_subtree_len {
                 current_node = current_node.left.as_ref().unwrap();
             } else if current_node.left_subtree_len + current_node.length >= offset {
-                let offset_in_node = offset - current_node.left_subtree_len;
-
-                return NodePosition {
-                    start_offset: start_offset + current_node.left_subtree_len,
-                    remainder: offset_in_node,
-                    path,
-                };
+                return path;
             } else {
                 offset -= current_node.left_subtree_len + current_node.length;
-                start_offset += current_node.left_subtree_len + current_node.length;
                 current_node = current_node.right.as_ref().unwrap();
             }
         }
-        NodePosition {
-            start_offset,
-            remainder: 0,
-            path,
-        }
+        path
     }
     fn bytes_for_node_at_offset_helper<'a>(&'a self, root: &Node, offset: usize) -> &'a [u8] {
         let mut offset = offset;
@@ -1074,66 +1468,59 @@ impl PieceTree {
             }
 
             let root_node_deref = root_node.deref();
-            let mut start_node_pos = self.node_at(root_node_deref, offset);
-            let end_node_pos = self.node_at(root_node_deref, offset + length);
-            let start_piece = Self::last(&start_node_pos.path);
-            let end_piece = Self::last(&end_node_pos.path);
+            let (start_piece, start_piece_offset, start_remainder) =
+                self.find_node_at(root_node_deref, offset);
+            let (end_piece, end_piece_offset, end_remainder) =
+                self.find_node_at(root_node_deref, offset + length);
             if std::ptr::eq(start_piece, end_piece) {
-                if start_node_pos.remainder == 0 && end_node_pos.remainder == start_piece.length {
+                if start_remainder == 0 && end_remainder == start_piece.length {
                     let new_root = self.delete_at(root_node_deref, offset);
                     self.set_root_from(new_root);
-                } else if start_node_pos.remainder == 0
-                    && end_node_pos.remainder < start_piece.length
-                {
+                } else if start_remainder == 0 && end_remainder < start_piece.length {
                     let snapped_remainder =
-                        self.get_correct_ending_boundary(end_piece, end_node_pos.remainder);
+                        self.get_correct_ending_boundary(end_piece, end_remainder);
                     let suffix = self.shrink_piece_to_suffix(start_piece, snapped_remainder);
                     if suffix.length == 0 {
-                        let new_root = self.delete_at(root_node_deref, start_node_pos.start_offset);
+                        let new_root = self.delete_at(root_node_deref, start_piece_offset);
                         self.set_root_from(new_root);
                     } else {
                         let new_root =
-                            Self::replace_at(root_node_deref, start_node_pos.start_offset, suffix);
+                            Self::replace_at(root_node_deref, start_piece_offset, suffix);
                         self.root = Some(new_root);
                     }
-                } else if start_node_pos.remainder > 0
-                    && end_node_pos.remainder == start_piece.length
-                {
+                } else if start_remainder > 0 && end_remainder == start_piece.length {
                     let snapped_remainder =
-                        self.get_correct_starting_boundary(start_piece, start_node_pos.remainder);
+                        self.get_correct_starting_boundary(start_piece, start_remainder);
                     let prefix = self.shrink_piece_to_prefix(start_piece, snapped_remainder);
                     if prefix.length == 0 {
-                        let new_root = self.delete_at(root_node_deref, start_node_pos.start_offset);
+                        let new_root = self.delete_at(root_node_deref, start_piece_offset);
                         self.set_root_from(new_root);
                     } else {
                         let new_root =
-                            Self::replace_at(root_node_deref, start_node_pos.start_offset, prefix);
+                            Self::replace_at(root_node_deref, start_piece_offset, prefix);
                         self.root = Some(new_root);
                     }
                 } else {
                     let snapped_remainder_start =
-                        self.get_correct_starting_boundary(start_piece, start_node_pos.remainder);
+                        self.get_correct_starting_boundary(start_piece, start_remainder);
                     let prefix = self.shrink_piece_to_prefix(start_piece, snapped_remainder_start);
                     let snapped_remainder_end =
-                        self.get_correct_ending_boundary(end_piece, end_node_pos.remainder);
+                        self.get_correct_ending_boundary(end_piece, end_remainder);
                     let suffix_info = self.shrink_piece_to_suffix(end_piece, snapped_remainder_end);
                     if prefix.length == 0 && suffix_info.length == 0 {
-                        let new_root = self.delete_at(root_node_deref, start_node_pos.start_offset);
+                        let new_root = self.delete_at(root_node_deref, start_piece_offset);
                         self.set_root_from(new_root);
                     } else if prefix.length == 0 {
-                        let new_root = Self::replace_at(
-                            root_node_deref,
-                            start_node_pos.start_offset,
-                            suffix_info,
-                        );
+                        let new_root =
+                            Self::replace_at(root_node_deref, start_piece_offset, suffix_info);
                         self.root = Some(new_root);
                     } else if suffix_info.length == 0 {
                         let new_root =
-                            Self::replace_at(root_node_deref, start_node_pos.start_offset, prefix);
+                            Self::replace_at(root_node_deref, start_piece_offset, prefix);
                         self.root = Some(new_root);
                     } else {
                         let new_root =
-                            Self::replace_at(root_node_deref, start_node_pos.start_offset, prefix);
+                            Self::replace_at(root_node_deref, start_piece_offset, prefix);
                         let suffix = Rc::new(Node::new(
                             suffix_info.start,
                             suffix_info.end,
@@ -1146,49 +1533,49 @@ impl PieceTree {
                         ));
                         let new_root = self.insert_at(
                             new_root.deref(),
-                            start_node_pos.start_offset + snapped_remainder_start,
+                            start_piece_offset + snapped_remainder_start,
                             suffix,
                         );
                         self.set_root_from(new_root);
                     }
                 }
             } else {
+                let mut path = self.node_path_at(root_node_deref, offset);
                 let snapped_remainder =
-                    self.get_correct_starting_boundary(start_piece, start_node_pos.remainder);
+                    self.get_correct_starting_boundary(start_piece, start_remainder);
                 let left = self.shrink_piece_to_prefix(start_piece, snapped_remainder);
                 let snapped_remainder =
-                    self.get_correct_ending_boundary(end_piece, end_node_pos.remainder);
+                    self.get_correct_ending_boundary(end_piece, end_remainder);
                 let right = self.shrink_piece_to_suffix(end_piece, snapped_remainder);
                 let mut between: Vec<usize> = Vec::new();
-                let path = &mut start_node_pos.path;
-                let mut at = start_node_pos.start_offset + start_piece.length;
-                while self.next(path) && !std::ptr::eq(Self::last(path), end_piece) {
+                let mut at = start_piece_offset + start_piece.length;
+                while self.next(&mut path) && !std::ptr::eq(Self::last(&path), end_piece) {
                     between.push(at);
-                    at += Self::last(path).length;
+                    at += Self::last(&path).length;
                 }
                 let mut new_root = if right.length == 0 {
-                    self.blacken(self.delete_at(root_node_deref, end_node_pos.start_offset))
+                    self.blacken(self.delete_at(root_node_deref, end_piece_offset))
                 } else {
-                    Self::replace_at(root_node_deref, end_node_pos.start_offset, right)
+                    Self::replace_at(root_node_deref, end_piece_offset, right)
                 };
 
                 for &at in between.iter().rev() {
                     new_root = self.blacken(self.delete_at(new_root.deref(), at));
                 }
                 let final_root = if left.length == 0 {
-                    self.delete_at(new_root.deref(), start_node_pos.start_offset)
+                    self.delete_at(new_root.deref(), start_piece_offset)
                 } else {
-                    Self::replace_at(new_root.deref(), start_node_pos.start_offset, left)
+                    Self::replace_at(new_root.deref(), start_piece_offset, left)
                 };
                 self.set_root_from(final_root);
             }
         }
     }
 
-    fn last<'a>(path: &[&'a Node]) -> &'a Node {
-        path[path.len() - 1]
+    fn last<'a>(path: &NodePath<'a>) -> &'a Node {
+        path.last()
     }
-    fn next(&self, path: &mut Vec<&Node>) -> bool {
+    fn next<'a>(&self, path: &mut NodePath<'a>) -> bool {
         let mut node = Self::last(path);
         let right = node.right.as_ref().unwrap().deref();
         let black_leaf = self.black_leaf.deref();
@@ -1296,11 +1683,11 @@ impl PieceTree {
             self.redo_stack.clear();
 
             let root_node_deref = root_node.deref();
-            let node_position = self.node_at(root_node_deref, offset);
-            let piece = Self::last(&node_position.path);
+            let (piece, piece_start_offset, piece_remainder) =
+                self.find_node_at(root_node_deref, offset);
             let can_coalesce = piece.buffer_type == BufferType::Add
                 && piece.end == self.last_change_in_buffer
-                && node_position.start_offset + piece.length == offset
+                && piece_start_offset + piece.length == offset
                 && self.add_line_starts[piece.end.line] + piece.end.column == self.add.len();
             if can_coalesce {
                 find_line_starts(content, self.add.len(), &mut self.add_line_starts);
@@ -1308,34 +1695,32 @@ impl PieceTree {
                 let replacement = self.expand_piece(piece, content.len());
                 self.last_change_in_buffer = replacement.end;
                 let new_root =
-                    Self::replace_at(root_node_deref, node_position.start_offset, replacement);
+                    Self::replace_at(root_node_deref, piece_start_offset, replacement);
                 self.root = Some(self.blacken(new_root));
                 self.maybe_compact_add();
                 return;
             }
             let node_to_insert = self.pre_insert(content);
-            if node_position.start_offset + piece.length > offset
-                && offset != node_position.start_offset
-            {
+            if piece_start_offset + piece.length > offset && offset != piece_start_offset {
                 let snapped_remainder =
-                    self.get_correct_starting_boundary(piece, node_position.remainder);
+                    self.get_correct_starting_boundary(piece, piece_remainder);
                 if snapped_remainder == 0 {
                     self.last_change_in_buffer = node_to_insert.end;
                     let new_root =
-                        self.insert_at(root_node_deref, node_position.start_offset, node_to_insert);
+                        self.insert_at(root_node_deref, piece_start_offset, node_to_insert);
                     self.root = Some(self.blacken(new_root));
                 } else if snapped_remainder == piece.length {
                     self.last_change_in_buffer = node_to_insert.end;
                     let new_root = self.insert_at(
                         root_node_deref,
-                        node_position.start_offset + piece.length,
+                        piece_start_offset + piece.length,
                         node_to_insert,
                     );
                     self.root = Some(self.blacken(new_root));
                 } else {
                     let first_part = self.shrink_piece_to_prefix(piece, snapped_remainder);
                     let new_root =
-                        Self::replace_at(root_node_deref, node_position.start_offset, first_part);
+                        Self::replace_at(root_node_deref, piece_start_offset, first_part);
 
                     let second_part_info = self.shrink_piece_to_suffix(piece, snapped_remainder);
                     let second_part = Rc::new(Node::new(
@@ -1349,7 +1734,7 @@ impl PieceTree {
                         Some(self.black_leaf.clone()),
                     ));
                     self.last_change_in_buffer = node_to_insert.end;
-                    let insert_pos = node_position.start_offset + snapped_remainder;
+                    let insert_pos = piece_start_offset + snapped_remainder;
                     let new_root = self.insert_at(new_root.deref(), insert_pos, node_to_insert);
                     let new_root =
                         self.insert_at(new_root.deref(), insert_pos + content.len(), second_part);
@@ -1911,15 +2296,121 @@ impl Color {
         }
     }
 }
-struct NodePosition<'a> {
-    start_offset: usize,
-    remainder: usize,
-    path: Vec<&'a Node>,
+const INLINE_PATH_CAP: usize = 32;
+
+struct NodePath<'a> {
+    inline: [Option<&'a Node>; INLINE_PATH_CAP],
+    inline_len: usize,
+    overflow: Vec<&'a Node>,
+}
+
+impl<'a> NodePath<'a> {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            inline: [None; INLINE_PATH_CAP],
+            inline_len: 0,
+            overflow: Vec::new(),
+        }
+    }
+
+    #[cfg(test)]
+    fn from_slice(nodes: &[&'a Node]) -> Self {
+        let mut p = Self::new();
+        for &n in nodes {
+            p.push(n);
+        }
+        p
+    }
+
+    #[inline]
+    fn push(&mut self, node: &'a Node) {
+        if self.inline_len < INLINE_PATH_CAP {
+            self.inline[self.inline_len] = Some(node);
+            self.inline_len += 1;
+        } else {
+            self.overflow.push(node);
+        }
+    }
+
+    #[inline]
+    fn pop(&mut self) -> Option<&'a Node> {
+        if !self.overflow.is_empty() {
+            self.overflow.pop()
+        } else if self.inline_len > 0 {
+            self.inline_len -= 1;
+            self.inline[self.inline_len].take()
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.inline_len + self.overflow.len()
+    }
+
+    #[inline]
+    fn last(&self) -> &'a Node {
+        if let Some(&n) = self.overflow.last() {
+            n
+        } else {
+            self.inline[self.inline_len - 1].expect("non-empty path")
+        }
+    }
 }
 
 struct LineDescent<'a> {
     should_continue: bool,
-    path: Vec<&'a Node>,
+    path: NodePath<'a>,
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    let nlen = needle.len();
+    if nlen == 0 {
+        return Some(0);
+    }
+    if haystack.len() < nlen {
+        return None;
+    }
+    if let (Ok(h), Ok(n)) = (std::str::from_utf8(haystack), std::str::from_utf8(needle)) {
+        return h.find(n);
+    }
+    let first = needle[0];
+    let limit = haystack.len() - nlen;
+    let mut i = 0;
+    while i <= limit {
+        if haystack[i] == first && &haystack[i..i + nlen] == needle {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn rfind_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    let nlen = needle.len();
+    if nlen == 0 {
+        return Some(haystack.len());
+    }
+    if haystack.len() < nlen {
+        return None;
+    }
+    if let (Ok(h), Ok(n)) = (std::str::from_utf8(haystack), std::str::from_utf8(needle)) {
+        return h.rfind(n);
+    }
+    let first = needle[0];
+    let mut i = haystack.len() - nlen;
+    loop {
+        if haystack[i] == first && &haystack[i..i + nlen] == needle {
+            return Some(i);
+        }
+        if i == 0 {
+            break;
+        }
+        i -= 1;
+    }
+    None
 }
 fn map_compacted_offset(segments: &[(usize, usize, usize)], offset: usize) -> usize {
     if segments.is_empty() {

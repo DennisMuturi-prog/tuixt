@@ -1,7 +1,6 @@
-use textwrap::{Options, wrap as textwrap_wrap};
-use unicode_width::UnicodeWidthStr;
+use textwrap::{Options, WrapAlgorithm, wrap as textwrap_wrap};
 
-use crate::text::TextSource;
+use crate::text::{TextSource, fast_str_width};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RenderLineKind {
@@ -52,8 +51,9 @@ pub struct LineLayout {
 impl LineLayout {
     pub fn compute(text: &dyn TextSource, width: usize, wrap: bool) -> Self {
         let width = width.max(1);
-        let mut lines = Vec::new();
         let logical_lines = text.line_count().max(1);
+        let mut lines = Vec::with_capacity(logical_lines);
+        let mut content = String::new();
 
         for logical_line in 0..logical_lines {
             let start = text.line_start(logical_line);
@@ -61,7 +61,7 @@ impl LineLayout {
             let line_end = text.line_end(logical_line).max(content_end);
             let ending_len = line_end.saturating_sub(content_end);
 
-            let mut content = String::new();
+            content.clear();
             text.copy_range(start, content_end, &mut content);
 
             if content.is_empty() {
@@ -76,7 +76,7 @@ impl LineLayout {
                 continue;
             }
 
-            let content_width = content.width();
+            let content_width = fast_str_width(&content);
             if !wrap || content_width <= width {
                 lines.push(RenderLine {
                     start,
@@ -89,10 +89,12 @@ impl LineLayout {
                 continue;
             }
 
-            let options = Options::new(width).preserve_trailing_space(true);
+            let options = Options::new(width)
+                .wrap_algorithm(WrapAlgorithm::FirstFit)
+                .preserve_trailing_space(true);
             let pieces: Vec<(usize, usize)> = textwrap_wrap(&content, &options)
                 .into_iter()
-                .map(|piece| (piece.len(), piece.width()))
+                .map(|piece| (piece.len(), fast_str_width(&piece)))
                 .collect();
             let covered_bytes: usize = pieces.iter().map(|(len, _)| *len).sum();
             if pieces.len() <= 1 || covered_bytes != content.len() {
@@ -144,25 +146,30 @@ impl LineLayout {
     }
 
     pub fn line_index_for_offset(&self, offset: usize) -> usize {
-        for (idx, line) in self.lines.iter().enumerate() {
-            if line.content_len == 0 {
-                if offset == line.start {
-                    return idx;
-                }
-            } else if offset >= line.start && offset < line.content_end() {
-                return idx;
-            }
+        if self.lines.is_empty() {
+            return 0;
         }
-        self.lines
-            .iter()
-            .rposition(|line| line.start <= offset)
-            .unwrap_or(0)
+        let idx = self
+            .lines
+            .partition_point(|line| line.start <= offset)
+            .saturating_sub(1);
+        let line = &self.lines[idx];
+        if (line.content_len == 0 && offset == line.start)
+            || (line.content_len > 0 && offset >= line.start && offset < line.content_end())
+        {
+            return idx;
+        }
+        idx
     }
 
     pub fn first_render_line_for_logical(&self, logical_line: usize) -> Option<usize> {
+        let idx = self
+            .lines
+            .partition_point(|line| line.logical_line < logical_line);
         self.lines
-            .iter()
-            .position(|line| line.logical_line == logical_line)
+            .get(idx)
+            .is_some_and(|line| line.logical_line == logical_line)
+            .then_some(idx)
     }
 
     pub fn render_line_content(&self, text: &dyn TextSource, line: &RenderLine) -> String {
