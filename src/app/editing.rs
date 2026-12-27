@@ -8,7 +8,7 @@ use crate::{
 };
 
 /// Maximum visible rows in completion and code-action popups.
-const POPUP_MAX_VISIBLE: usize = 10;
+pub(super) const POPUP_MAX_VISIBLE: usize = 10;
 /// Display column width of a tab stop.
 const TAB_WIDTH: usize = 4;
 /// Spaces inserted per indentation level.
@@ -47,7 +47,7 @@ fn search_direction_from_forward(forward: bool) -> SearchDirection {
     }
 }
 
-fn clamp_popup_scroll(selected: usize, scroll_offset: &mut usize, max_visible: usize) {
+pub(super) fn clamp_popup_scroll(selected: usize, scroll_offset: &mut usize, max_visible: usize) {
     if selected < *scroll_offset {
         *scroll_offset = selected;
     } else if selected >= scroll_offset.saturating_add(max_visible) {
@@ -447,65 +447,19 @@ impl App {
     }
 
     fn handle_code_action_key(&mut self, key: event::KeyEvent, ctx: OperatorContext) {
-        let plain = !has_ctrl_or_alt(&key);
-        if let CodeActionUiState::Open(ref mut state) = self.active_file_mut().code_actions {
-            match key.code {
-                KeyCode::Down | KeyCode::Char('j')
-                    if matches!(key.code, KeyCode::Down) || plain =>
-                {
-                    let len = state.actions.len();
-                    if len > 0 {
-                        state.selected = (state.selected + 1) % len;
-                        clamp_popup_scroll(
-                            state.selected,
-                            &mut state.scroll_offset,
-                            POPUP_MAX_VISIBLE,
-                        );
-                    }
-                }
-                KeyCode::Up | KeyCode::Char('k') if matches!(key.code, KeyCode::Up) || plain => {
-                    let len = state.actions.len();
-                    if len > 0 {
-                        state.selected = if state.selected == 0 {
-                            len - 1
-                        } else {
-                            state.selected - 1
-                        };
-                        clamp_popup_scroll(
-                            state.selected,
-                            &mut state.scroll_offset,
-                            POPUP_MAX_VISIBLE,
-                        );
-                    }
-                }
-                KeyCode::Enter => {
-                    self.apply_selected_code_action();
-                    if ctx == OperatorContext::Visual
-                        && !matches!(
-                            self.active_file().code_actions,
-                            CodeActionUiState::Pending {
-                                resolving: true,
-                                ..
-                            }
-                        )
-                    {
-                        self.exit_visual_mode();
-                    }
-                }
-                KeyCode::Esc | KeyCode::Char('q') if matches!(key.code, KeyCode::Esc) || plain => {
-                    self.active_file_mut().code_actions = CodeActionUiState::Closed;
-                }
-                _ => {}
+        let version = self.active_file().document_version;
+        match self.active_file_mut().code_actions.handle_key(key, version) {
+            CodeActionKeyOutcome::None | CodeActionKeyOutcome::Close => {}
+            CodeActionKeyOutcome::CancelPending(kind) => {
+                self.cancel_code_action_request(kind);
             }
-            return;
-        }
-        if matches!(
-            self.active_file().code_actions,
-            CodeActionUiState::Pending { .. }
-        ) && (matches!(key.code, KeyCode::Esc)
-            || (plain && matches!(key.code, KeyCode::Char('q'))))
-        {
-            self.cancel_pending_code_actions();
+            CodeActionKeyOutcome::Select(selection) => {
+                self.apply_code_action_selection(selection);
+                if ctx == OperatorContext::Visual && !self.active_file().code_actions.is_resolving()
+                {
+                    self.exit_visual_mode();
+                }
+            }
         }
     }
 

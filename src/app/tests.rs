@@ -477,13 +477,13 @@ fn lsp_diagnostics_filtering_counts_and_current_line() {
             make_diag(1, 12, 13, DiagnosticSeverity::Error, "expected expression"),
         ],
     );
-    assert_eq!(app.diagnostic_counts(), (1, 1));
+    assert_eq!(app.active_file().diagnostics.counts(), (1, 1));
     assert_eq!(
-        app.line_diagnostic_severity(1),
+        app.active_file().diagnostics.line_severity(1),
         Some(DiagnosticSeverity::Error)
     );
     assert_eq!(
-        app.line_diagnostic_severity(2),
+        app.active_file().diagnostics.line_severity(2),
         Some(DiagnosticSeverity::Warning)
     );
 
@@ -491,7 +491,7 @@ fn lsp_diagnostics_filtering_counts_and_current_line() {
     app.active_view_mut().cursor.index = "fn main() {\n    let x = ".len();
     assert_eq!(
         app.diagnostic_at_cursor_or_line()
-            .map(App::diagnostic_message_text),
+            .map(diagnostics::message_text),
         Some("expected expression")
     );
     let footer_text: String = app
@@ -604,10 +604,7 @@ fn leader_key_triggers_code_actions_and_formatting_and_cancels() {
     );
     press_key(&mut app, KeyCode::Char('a'));
     assert_eq!(app.active_document().pending_operator, None);
-    assert!(matches!(
-        app.active_file().code_actions,
-        CodeActionUiState::Pending { .. }
-    ));
+    assert!(app.active_file().code_actions.pending_kind().is_some());
     match lsp_rx.try_recv().unwrap() {
         ToLspMessage::Request {
             method,
@@ -629,10 +626,7 @@ fn leader_key_triggers_code_actions_and_formatting_and_cancels() {
 
     // Esc while Pending closes popup and sends Cancel
     press_key(&mut app, KeyCode::Esc);
-    assert!(matches!(
-        app.active_file().code_actions,
-        CodeActionUiState::Closed
-    ));
+    assert!(!app.active_file().code_actions.is_active());
     match lsp_rx.try_recv().unwrap() {
         ToLspMessage::Cancel(LspRequestKind::CodeAction) => {}
         _ => panic!("expected Cancel(CodeAction)"),
@@ -667,15 +661,12 @@ fn leader_key_triggers_code_actions_and_formatting_and_cancels() {
         document_formatting_provider: Some(DocumentFormattingProvider::Bool(false)),
         ..Default::default()
     });
-    app.active_file_mut().code_actions = CodeActionUiState::Closed;
+    app.active_file_mut().code_actions.close();
     app.active_file_mut().formatting_pending_version = None;
     press_key(&mut app, KeyCode::Char(' '));
     press_key(&mut app, KeyCode::Char('l'));
     press_key(&mut app, KeyCode::Char('a'));
-    assert!(matches!(
-        app.active_file().code_actions,
-        CodeActionUiState::Closed
-    ));
+    assert!(!app.active_file().code_actions.is_active());
     assert!(lsp_rx.try_recv().is_err());
 
     press_key(&mut app, KeyCode::Char(' '));
@@ -709,10 +700,7 @@ fn code_actions_popup_navigation_apply_resolve_and_command() {
     press_key(&mut app, KeyCode::Char('a'));
     let _ = lsp_rx.try_recv().unwrap();
     app.handle_lsp_code_actions(vec![]);
-    assert!(matches!(
-        app.active_file().code_actions,
-        CodeActionUiState::Closed
-    ));
+    assert!(!app.active_file().code_actions.is_active());
     assert_eq!(
         app.active_file()
             .lsp_status_message
@@ -746,7 +734,7 @@ fn code_actions_popup_navigation_apply_resolve_and_command() {
         }),
         CodeActionResponse::CodeAction(CodeAction {
             title: "Fix unused variable".to_string(),
-            kind: Some(CodeActionKind::QuickFix),
+            kind: Some(gen_lsp_types::CodeActionKind::QuickFix),
             is_preferred: Some(true),
             edit: Some(WorkspaceEdit {
                 changes: Some(changes),
@@ -773,23 +761,14 @@ fn code_actions_popup_navigation_apply_resolve_and_command() {
     let _ = lsp_rx.try_recv().unwrap();
     app.handle_lsp_code_actions(actions);
 
-    if let CodeActionUiState::Open(ref state) = app.active_file().code_actions {
-        assert_eq!(state.selected, 1);
-    } else {
-        panic!("expected Open code action popup");
-    }
+    assert_eq!(app.active_file().code_actions.selected_index(), Some(1));
 
     // Navigate down -> 2 (command), up -> 1 (edit), Enter -> applies both edits atomically
     press_key(&mut app, KeyCode::Char('j'));
-    if let CodeActionUiState::Open(ref state) = app.active_file().code_actions {
-        assert_eq!(state.selected, 2);
-    }
+    assert_eq!(app.active_file().code_actions.selected_index(), Some(2));
     press_key(&mut app, KeyCode::Char('k'));
     press_key(&mut app, KeyCode::Enter);
-    assert!(matches!(
-        app.active_file().code_actions,
-        CodeActionUiState::Closed
-    ));
+    assert!(!app.active_file().code_actions.is_active());
 
     let mut text = String::new();
     app.active_buffer().tree().get_text(&mut text);
@@ -804,17 +783,19 @@ fn code_actions_popup_navigation_apply_resolve_and_command() {
     let _ = lsp_rx.try_recv().unwrap(); // didChange from undo
 
     // Command action sends workspace/executeCommand
-    app.active_file_mut().code_actions = CodeActionUiState::Open(CodeActionState {
-        actions: vec![CodeActionResponse::Command(Command::new(
+    let version = app.active_file().document_version;
+    app.active_file_mut().code_actions.begin_fetch(version);
+    app.active_file_mut().code_actions.on_actions_received(
+        vec![CodeActionResponse::Command(Command::new(
             "Run test".to_string(),
             None,
             "rust-analyzer.runSingle".to_string(),
             Some(vec![serde_json::json!({ "target": "main" })]),
         ))],
-        selected: 0,
-        scroll_offset: 0,
-        version: app.active_file().document_version,
-    });
+        version,
+        LspActivity::Idle,
+        MenuAvailability::Allowed,
+    );
     press_key(&mut app, KeyCode::Enter);
     match lsp_rx.try_recv().unwrap() {
         ToLspMessage::Request {
@@ -831,21 +812,20 @@ fn code_actions_popup_navigation_apply_resolve_and_command() {
     }
 
     // Unresolved action sends codeAction/resolve and applies resolved edit
-    app.active_file_mut().code_actions = CodeActionUiState::Open(CodeActionState {
-        actions: vec![CodeActionResponse::CodeAction(CodeAction {
+    let version = app.active_file().document_version;
+    app.active_file_mut().code_actions.begin_fetch(version);
+    app.active_file_mut().code_actions.on_actions_received(
+        vec![CodeActionResponse::CodeAction(CodeAction {
             title: "Lazy action".to_string(),
             data: Some(serde_json::json!({ "id": 7 })),
             ..Default::default()
         })],
-        selected: 0,
-        scroll_offset: 0,
-        version: app.active_file().document_version,
-    });
+        version,
+        LspActivity::Idle,
+        MenuAvailability::Allowed,
+    );
     press_key(&mut app, KeyCode::Enter);
-    assert!(matches!(
-        app.active_file().code_actions,
-        CodeActionUiState::Pending { .. }
-    ));
+    assert!(app.active_file().code_actions.is_resolving());
     match lsp_rx.try_recv().unwrap() {
         ToLspMessage::Request { method, kind, .. } => {
             assert_eq!(method, "codeAction/resolve");
@@ -1022,10 +1002,8 @@ fn code_actions_empty_while_indexing_shows_indexing_status() {
         ui_rx,
     );
     app.active_file_mut().document_opened = true;
-    app.active_file_mut().code_actions = CodeActionUiState::Pending {
-        version: app.active_file().document_version,
-        resolving: false,
-    };
+    let version = app.active_file().document_version;
+    app.active_file_mut().code_actions.begin_fetch(version);
     app.lsp_progress.push(LspProgressItem {
         token: ProgressToken::String("idx".to_string()),
         title: "Indexing".to_string(),
@@ -1034,10 +1012,7 @@ fn code_actions_empty_while_indexing_shows_indexing_status() {
     });
 
     app.handle_lsp_code_actions(vec![]);
-    assert!(matches!(
-        app.active_file().code_actions,
-        CodeActionUiState::Closed
-    ));
+    assert!(!app.active_file().code_actions.is_active());
     assert_eq!(
         app.active_file()
             .lsp_status_message
@@ -1142,10 +1117,8 @@ fn draw_renders_loading_code_actions_and_completion_docs_panes() {
         ui_rx,
     );
     app.active_document_mut().compute_line_starts_with_wrap();
-    app.active_file_mut().code_actions = CodeActionUiState::Pending {
-        version: app.active_file().document_version,
-        resolving: false,
-    };
+    let version = app.active_file().document_version;
+    app.active_file_mut().code_actions.begin_fetch(version);
 
     let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
     terminal.draw(|f| app.draw(f)).unwrap();
@@ -1160,7 +1133,7 @@ fn draw_renders_loading_code_actions_and_completion_docs_panes() {
     assert!(buf_text.contains("Press Esc to cancel"));
 
     // Completion list + docs pane
-    app.active_file_mut().code_actions = CodeActionUiState::Closed;
+    app.active_file_mut().code_actions.close();
     app.active_document_mut().mode = Mode::Insert;
     app.active_file_mut().completion = CompletionUiState::Open(Box::new(CompletionState {
         all_items: vec![CompletionItem {
@@ -1352,7 +1325,11 @@ fn zero_width_diagnostic_on_multibyte_char_snaps_to_char_boundary() {
             ..Default::default()
         }],
     );
-    let ranges = app.visible_diagnostic_ranges(0, app.active_buffer().tree().get_tree_len());
+    let tree = app.active_buffer().tree();
+    let ranges = app
+        .active_file()
+        .diagnostics
+        .visible_ranges(0, tree.get_tree_len(), tree);
     assert_eq!(ranges.len(), 1);
     assert_eq!(ranges[0].1, 0..4);
     assert!(

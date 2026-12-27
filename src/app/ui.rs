@@ -39,12 +39,6 @@ pub(super) enum DocLoadingState {
     Loading,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum CodeActionPendingKind {
-    Fetching,
-    Resolving,
-}
-
 struct ConfirmDialog<'a> {
     title: &'a str,
     question: &'a str,
@@ -854,21 +848,17 @@ impl App {
             );
         }
 
-        if matches!(self.active_document().mode, Mode::Normal | Mode::Visual) {
-            match self.active_file().code_actions {
-                CodeActionUiState::Open(ref state) => {
-                    self.draw_code_actions_popup(frame, area, state);
-                }
-                CodeActionUiState::Pending { resolving, .. } => {
-                    let kind = if resolving {
-                        CodeActionPendingKind::Resolving
-                    } else {
-                        CodeActionPendingKind::Fetching
-                    };
-                    self.draw_code_actions_loading_popup(frame, area, kind);
-                }
-                _ => {}
-            }
+        if matches!(self.active_document().mode, Mode::Normal | Mode::Visual)
+            && self.active_file().code_actions.is_active()
+        {
+            let progress_summary = self
+                .active_file()
+                .code_actions
+                .pending_kind()
+                .and_then(|_| self.lsp_progress.first().map(Self::format_progress_item));
+            self.active_file()
+                .code_actions
+                .draw(frame, area, progress_summary.as_deref());
         }
         if self.active_document().hover_popup.is_some() {
             let cursor = if focus == FocusTarget::HoverPopup {
@@ -998,10 +988,13 @@ impl App {
                     theme::BG_GUTTER
                 };
                 let diag_style = if has_diagnostics {
-                    self.line_diagnostic_severity(line_number_display - 1)
+                    let line_u32 = u32::try_from(line_number_display - 1).unwrap_or(u32::MAX);
+                    self.active_file()
+                        .diagnostics
+                        .line_severity(line_u32)
                         .map(|sev| {
                             Style::default()
-                                .fg(Self::diagnostic_color(sev))
+                                .fg(diagnostics::severity_color(sev))
                                 .bg(row_bg)
                                 .add_modifier(Modifier::BOLD)
                         })
@@ -1413,7 +1406,7 @@ impl App {
             ));
         }
 
-        let (errors, warnings) = self.diagnostic_counts();
+        let (errors, warnings) = self.active_file().diagnostics.counts();
         let mut right = Vec::new();
         if errors > 0 {
             right.push(Span::styled(
@@ -1563,14 +1556,7 @@ impl App {
                 "(h/j/k/l/w/b) move / (gg/G) ends / (v/y) visual-yank / (/) search / (f/t/{/}) / (q/Esc) close",
                 theme::CYAN,
             ),
-            FocusTarget::CodeActions => match self.active_file().code_actions {
-                CodeActionUiState::Open(_) => (
-                    "(j/k/↑/↓) select / (Enter) apply / (Esc) close",
-                    theme::PURPLE,
-                ),
-                CodeActionUiState::Pending { .. } => ("(Esc) cancel", theme::YELLOW),
-                CodeActionUiState::Closed => ("", theme::ACCENT),
-            },
+            FocusTarget::CodeActions => self.active_file().code_actions.footer_hint(),
             FocusTarget::CompletionDocs => (
                 "(h/j/k/l/w/b) move / (gg/G) ends / (v/y) yank / (/) search / (Enter/Tab) accept / (F2/Esc) list",
                 theme::YELLOW,
@@ -2380,343 +2366,9 @@ impl App {
         frame.render_widget(Clear, popup_rect);
         frame.render_widget(widget, popup_rect);
     }
-    pub(super) fn draw_code_actions_loading_popup(
-        &self,
-        frame: &mut Frame,
-        area: Rect,
-        kind: CodeActionPendingKind,
-    ) {
-        let loading_text = match kind {
-            CodeActionPendingKind::Resolving => "Applying code action...",
-            CodeActionPendingKind::Fetching => "Loading code actions...",
-        };
-        let mut lines = vec![Line::from(Span::styled(
-            loading_text,
-            Style::default()
-                .fg(theme::ACCENT_BRIGHT)
-                .add_modifier(Modifier::BOLD),
-        ))];
-        if let Some(item) = self.lsp_progress.first() {
-            lines.push(Line::from(Span::styled(
-                Self::format_progress_item(item),
-                Style::default().fg(theme::TEXT_MUTED),
-            )));
-        }
-        lines.push(Line::from(Span::styled(
-            "Press Esc to cancel",
-            Style::default().fg(theme::TEXT_DIM),
-        )));
-
-        let max_line_w = u16::try_from(
-            lines
-                .iter()
-                .map(|l| l.width())
-                .max()
-                .unwrap_or(24)
-                .clamp(26, 60),
-        )
-        .unwrap_or(60);
-        let popup_width = max_line_w.saturating_add(4).min(area.width);
-        let popup_height = u16::try_from(lines.len().saturating_add(2))
-            .unwrap_or(u16::MAX)
-            .min(area.height);
-        let x = area.x + (area.width.saturating_sub(popup_width)) / 2;
-        let y = area.y + (area.height.saturating_sub(popup_height)) / 2;
-        let popup_rect = Rect::new(x, y, popup_width, popup_height);
-
-        let widget = Paragraph::new(lines)
-            .alignment(Alignment::Center)
-            .style(theme::overlay_style())
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .border_type(BorderType::Rounded)
-                    .border_style(Style::default().fg(theme::BORDER_FOCUS))
-                    .title(Span::styled(
-                        " Code Actions ",
-                        Style::default()
-                            .fg(theme::ACCENT_BRIGHT)
-                            .add_modifier(Modifier::BOLD),
-                    ))
-                    .style(theme::overlay_style()),
-            );
-        Self::popup_shadow(frame, popup_rect);
-        frame.render_widget(Clear, popup_rect);
-        frame.render_widget(widget, popup_rect);
-    }
-    pub(super) fn draw_code_actions_popup(
-        &self,
-        frame: &mut Frame,
-        area: Rect,
-        state: &CodeActionState,
-    ) {
-        if state.actions.is_empty() {
-            return;
-        }
-        const MAX_VISIBLE: usize = 10;
-        let visible_count = state.actions.len().min(MAX_VISIBLE);
-        let popup_height = (visible_count as u16 + 2).min(area.height);
-
-        let max_row_width = state
-            .actions
-            .iter()
-            .skip(state.scroll_offset)
-            .take(visible_count)
-            .map(|action| {
-                let kind_w = Self::code_action_kind_label(action)
-                    .map(|k| {
-                        let sanitized = Self::sanitize_single_line(k);
-                        if sanitized.is_empty() {
-                            0
-                        } else {
-                            fast_str_width(&sanitized) + 3
-                        }
-                    })
-                    .unwrap_or(0);
-                let title_w =
-                    fast_str_width(&Self::sanitize_single_line(Self::code_action_title(action)));
-                let pref_w = if Self::is_code_action_preferred(action) {
-                    2
-                } else {
-                    0
-                };
-                let disabled_w = Self::code_action_disabled_reason(action)
-                    .map(|r| fast_str_width(&Self::sanitize_single_line(r)) + 13)
-                    .unwrap_or(0);
-                kind_w + title_w + pref_w + disabled_w
-            })
-            .max()
-            .unwrap_or(24)
-            .clamp(28, 76) as u16;
-        let popup_width = (max_row_width + 4).min(area.width);
-
-        let x = area.x + (area.width.saturating_sub(popup_width)) / 2;
-        let y = area.y + (area.height.saturating_sub(popup_height)) / 2;
-        let popup_rect = Rect::new(x, y, popup_width, popup_height);
-
-        let items: Vec<ListItem> = state
-            .actions
-            .iter()
-            .enumerate()
-            .skip(state.scroll_offset)
-            .take(visible_count)
-            .map(|(idx, action)| {
-                let is_selected = idx == state.selected;
-                let disabled = Self::code_action_disabled_reason(action);
-                let mut spans = Vec::new();
-                let row_bg = if is_selected {
-                    theme::SELECTION_BG
-                } else {
-                    theme::OVERLAY
-                };
-                if let Some(kind) = Self::code_action_kind_label(action) {
-                    let kind = Self::sanitize_single_line(kind);
-                    if !kind.is_empty() {
-                        let kind_color = if is_selected {
-                            theme::ACCENT_BRIGHT
-                        } else if kind.starts_with("quickfix") {
-                            theme::YELLOW
-                        } else if kind.starts_with("refactor") {
-                            theme::PURPLE
-                        } else {
-                            theme::CYAN
-                        };
-                        spans.push(Span::styled(
-                            format!("[{kind}] "),
-                            Style::default()
-                                .fg(kind_color)
-                                .bg(row_bg)
-                                .add_modifier(Modifier::BOLD),
-                        ));
-                    }
-                }
-                let title_style = if disabled.is_some() {
-                    Style::default().fg(theme::TEXT_DIM).bg(row_bg)
-                } else if is_selected {
-                    Style::default()
-                        .fg(theme::TEXT_BRIGHT)
-                        .bg(row_bg)
-                        .add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default().fg(theme::TEXT).bg(row_bg)
-                };
-                spans.push(Span::styled(
-                    Self::sanitize_single_line(Self::code_action_title(action)),
-                    title_style,
-                ));
-                if Self::is_code_action_preferred(action) {
-                    spans.push(Span::styled(
-                        " ★",
-                        Style::default().fg(theme::GREEN).bg(row_bg),
-                    ));
-                }
-                if let Some(reason) = disabled {
-                    let reason = Self::sanitize_single_line(reason);
-                    spans.push(Span::styled(
-                        format!(" (disabled: {reason})"),
-                        Style::default().fg(theme::TEXT_DIM).bg(row_bg),
-                    ));
-                }
-                let row_style = Style::default().bg(row_bg).fg(if is_selected {
-                    theme::TEXT_BRIGHT
-                } else {
-                    theme::TEXT
-                });
-                ListItem::new(Line::from(spans)).style(row_style)
-            })
-            .collect();
-
-        let title = format!(" Code Actions ({}) ", state.actions.len());
-        let list = List::new(items).block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(theme::BORDER_FOCUS))
-                .title(Span::styled(
-                    title,
-                    Style::default()
-                        .fg(theme::ACCENT_BRIGHT)
-                        .add_modifier(Modifier::BOLD),
-                ))
-                .style(theme::overlay_style()),
-        );
-        Self::popup_shadow(frame, popup_rect);
-        frame.render_widget(Clear, popup_rect);
-        frame.render_widget(list, popup_rect);
-    }
-    pub(super) fn diagnostic_severity_rank(severity: Option<DiagnosticSeverity>) -> u8 {
-        match severity {
-            Some(DiagnosticSeverity::Error) => 0,
-            Some(DiagnosticSeverity::Warning) => 1,
-            Some(DiagnosticSeverity::Information) => 2,
-            Some(DiagnosticSeverity::Hint) => 3,
-            Some(DiagnosticSeverity::Custom(_)) | None => 4,
-        }
-    }
-    pub(super) fn diagnostic_color(severity: DiagnosticSeverity) -> Color {
-        match severity {
-            DiagnosticSeverity::Error => Color::Red,
-            DiagnosticSeverity::Warning => Color::Yellow,
-            DiagnosticSeverity::Information => Color::Cyan,
-            DiagnosticSeverity::Hint | DiagnosticSeverity::Custom(_) => Color::DarkGray,
-        }
-    }
-    pub(super) fn diagnostic_message_text(diag: &Diagnostic) -> &str {
-        match &diag.message {
-            gen_lsp_types::Message::String(s) => s.as_str(),
-            gen_lsp_types::Message::MarkupContent(mc) => mc.value.as_str(),
-        }
-    }
-    pub(super) fn line_diagnostic_severity(&self, line_no: usize) -> Option<DiagnosticSeverity> {
-        if self.active_file().diagnostics.is_empty() {
-            return None;
-        }
-        let line_u32 = u32::try_from(line_no).unwrap_or(u32::MAX);
-        let first_candidate = self.first_diagnostic_candidate(line_u32);
-        self.active_file().diagnostics[first_candidate..]
-            .iter()
-            .take_while(|d| d.range.start.line <= line_u32)
-            .filter(|d| d.range.end.line >= line_u32)
-            .map(|d| d.severity.unwrap_or(DiagnosticSeverity::Error))
-            .min_by_key(|sev| Self::diagnostic_severity_rank(Some(*sev)))
-    }
     pub(super) fn diagnostic_at_cursor_or_line(&self) -> Option<&Diagnostic> {
-        if self.active_file().diagnostics.is_empty() {
-            return None;
-        }
         let cursor_pos = self.byte_offset_to_lsp_position(self.active_view().cursor.index);
-        let first_candidate = self.first_diagnostic_candidate(cursor_pos.line);
-        self.active_file().diagnostics[first_candidate..]
-            .iter()
-            .take_while(|d| d.range.start.line <= cursor_pos.line)
-            .filter(|d| {
-                d.range.start.line <= cursor_pos.line && d.range.end.line >= cursor_pos.line
-            })
-            .min_by_key(|d| {
-                let contains_cursor = (d.range.start.line < cursor_pos.line
-                    || d.range.start.character <= cursor_pos.character)
-                    && (d.range.end.line > cursor_pos.line
-                        || d.range.end.character >= cursor_pos.character);
-                (
-                    u8::from(!contains_cursor),
-                    Self::diagnostic_severity_rank(d.severity),
-                )
-            })
-    }
-    pub(super) fn diagnostic_counts(&self) -> (usize, usize) {
-        let file = self.active_file();
-        if file.diagnostics.is_empty() {
-            return (0, 0);
-        }
-        if file.diagnostic_prefix_max_end.len() == file.diagnostics.len() {
-            return (file.diagnostic_error_count, file.diagnostic_warning_count);
-        }
-        let mut errors = 0;
-        let mut warnings = 0;
-        for d in &file.diagnostics {
-            match d.severity {
-                Some(DiagnosticSeverity::Error) | None => errors += 1,
-                Some(DiagnosticSeverity::Warning) => warnings += 1,
-                _ => {}
-            }
-        }
-        (errors, warnings)
-    }
-    pub(super) fn visible_diagnostic_ranges(
-        &self,
-        visible_start: usize,
-        visible_end: usize,
-    ) -> Vec<(DiagnosticSeverity, Range<usize>)> {
-        if self.active_file().diagnostics.is_empty() {
-            return Vec::new();
-        }
-        let tree_len = self.active_buffer().tree().get_tree_len();
-        let start_line = u32::try_from(
-            self.active_buffer()
-                .tree()
-                .get_line_and_offset_at(visible_start)
-                .0,
-        )
-        .unwrap_or(u32::MAX);
-        let end_line = u32::try_from(
-            self.active_buffer()
-                .tree()
-                .get_line_and_offset_at(visible_end.min(tree_len))
-                .0,
-        )
-        .unwrap_or(u32::MAX);
-        let first_candidate = self.first_diagnostic_candidate(start_line);
-        let mut ranges = Vec::new();
-        for d in self.active_file().diagnostics[first_candidate..]
-            .iter()
-            .take_while(|d| d.range.start.line <= end_line)
-            .filter(|d| d.range.end.line >= start_line)
-        {
-            let start = self.lsp_position_to_byte_offset(d.range.start);
-            let mut end = self.lsp_position_to_byte_offset(d.range.end);
-            if end <= start {
-                let rest = self.active_buffer().tree().get_bytes_starting_at(start);
-                let prefix = &rest[..rest.len().min(4)];
-                let step = prefix
-                    .utf8_chunks()
-                    .next()
-                    .and_then(|chunk| chunk.valid().chars().next().map(char::len_utf8))
-                    .unwrap_or(1);
-                end = min(start.saturating_add(step), tree_len);
-            }
-            if end <= visible_start || start >= visible_end {
-                continue;
-            }
-            let clamped_start = max(start, visible_start);
-            let clamped_end = min(end, visible_end);
-            if clamped_start < clamped_end {
-                ranges.push((
-                    d.severity.unwrap_or(DiagnosticSeverity::Error),
-                    clamped_start..clamped_end,
-                ));
-            }
-        }
-        ranges
+        self.active_file().diagnostics.at_position(cursor_pos)
     }
     pub(super) fn sanitize_single_line(text: &str) -> String {
         let first = text
@@ -2784,7 +2436,7 @@ impl App {
     }
     pub(super) fn build_logs_footer(&self) -> Line<'_> {
         let mut spans = Vec::with_capacity(6);
-        let (errors, warnings) = self.diagnostic_counts();
+        let (errors, warnings) = self.active_file().diagnostics.counts();
         if errors > 0 || warnings > 0 {
             if errors > 0 {
                 spans.push(Span::styled(
@@ -2832,7 +2484,7 @@ impl App {
                 DiagnosticSeverity::Information => theme::CYAN,
                 DiagnosticSeverity::Hint | DiagnosticSeverity::Custom(_) => theme::TEXT_MUTED,
             };
-            let msg_text = Self::diagnostic_message_text(diag);
+            let msg_text = diagnostics::message_text(diag);
             let single_line_msg = Self::sanitize_single_line(msg_text);
             spans.push(Span::styled(single_line_msg, Style::default().fg(color)));
             return Line::from(spans);
@@ -2908,9 +2560,11 @@ impl App {
         }
         if !self.active_file().diagnostics.is_empty() {
             let diagnostics: Vec<(Color, Range<usize>)> = self
-                .visible_diagnostic_ranges(visible_start, visible_end)
+                .active_file()
+                .diagnostics
+                .visible_ranges(visible_start, visible_end, self.active_buffer().tree())
                 .into_iter()
-                .map(|(severity, range)| (Self::diagnostic_color(severity), range))
+                .map(|(severity, range)| (diagnostics::severity_color(severity), range))
                 .collect();
             layers.push(crate::render::diagnostic_spans(&diagnostics));
         }
@@ -3095,19 +2749,22 @@ mod tests {
         // 2. Code actions popup
         app.active_file_mut().completion = CompletionUiState::Closed;
         app.active_document_mut().mode = Mode::Normal;
-        app.active_file_mut().code_actions = CodeActionUiState::Open(CodeActionState {
-            actions: vec![CodeActionResponse::CodeAction(CodeAction {
+        app.active_file_mut().code_actions.begin_fetch(0);
+        app.active_file_mut().code_actions.on_actions_received(
+            vec![CodeActionResponse::CodeAction(CodeAction {
                 title: "Import\t\x1b[33mfoo\x1b[0m\nsecond".to_string(),
-                kind: Some(CodeActionKind::Custom("quickfix\x1b[31m\nnext".into())),
+                kind: Some(gen_lsp_types::CodeActionKind::Custom(
+                    "quickfix\x1b[31m\nnext".into(),
+                )),
                 disabled: Some(CodeActionDisabled::new(
                     "bad\x1b[31m\x07reason\nline2".to_string(),
                 )),
                 ..Default::default()
             })],
-            selected: 0,
-            scroll_offset: 0,
-            version: 0,
-        });
+            0,
+            LspActivity::Idle,
+            MenuAvailability::Allowed,
+        );
         terminal.draw(|frame| app.draw(frame)).unwrap();
         let ca_text = buffer_all_text(terminal.backend().buffer());
         assert!(ca_text.contains("[quickfix]"), "got:\n{ca_text}");
@@ -3118,7 +2775,7 @@ mod tests {
         assert!(!ca_text.contains("line2"));
 
         // 3. Show message request action titles
-        app.active_file_mut().code_actions = CodeActionUiState::Closed;
+        app.active_file_mut().code_actions.close();
         app.show_message_request = Some(ShowMessageRequestState {
             id: RequestId::from(2),
             message: "Choose\x1b[31m action\x1b[0m".to_string(),
@@ -3454,13 +3111,17 @@ mod tests {
     fn zero_width_diagnostic_spans_full_multibyte_utf8_character() {
         for (content, expected_len) in [("漢abc\n", "漢".len()), ("😀x\n", "😀".len())] {
             let mut app = ui_test_app(content, 40, 10);
-            app.active_file_mut().diagnostics.push(Diagnostic {
+            app.active_file_mut().diagnostics.replace(vec![Diagnostic {
                 range: LspRange::new(LspPosition::new(0, 0), LspPosition::new(0, 0)),
                 severity: Some(DiagnosticSeverity::Error),
                 message: gen_lsp_types::Message::String("zero-width".to_string()),
                 ..Default::default()
-            });
-            let ranges = app.visible_diagnostic_ranges(0, content.len());
+            }]);
+            let ranges = app.active_file().diagnostics.visible_ranges(
+                0,
+                content.len(),
+                app.active_buffer().tree(),
+            );
             assert_eq!(
                 ranges,
                 vec![(DiagnosticSeverity::Error, 0..expected_len)],
@@ -3568,10 +3229,7 @@ mod tests {
         assert!(hint_row(&app).contains("/ hidden"));
 
         // Overlays with higher precedence MUST NOT be overridden by hidden search_input.
-        app.active_file_mut().code_actions = CodeActionUiState::Pending {
-            version: 0,
-            resolving: false,
-        };
+        app.active_file_mut().code_actions.begin_fetch(0);
         let ca_hint = hint_row(&app);
         assert!(ca_hint.contains("(Esc) cancel"), "got: {ca_hint}");
         assert!(!ca_hint.contains("hidden"), "got: {ca_hint}");
@@ -3612,7 +3270,7 @@ mod tests {
         app.show_message_request = None;
         app.active_document_mut().help_popup = None;
         app.active_document_mut().hover_popup = None;
-        app.active_file_mut().code_actions = CodeActionUiState::Closed;
+        app.active_file_mut().code_actions.close();
         app.active_document_mut().search_input = None;
         app.active_document_mut().mode = Mode::Insert;
         app.active_file_mut().completion = CompletionUiState::Open(Box::new(CompletionState {

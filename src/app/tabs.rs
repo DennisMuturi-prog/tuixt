@@ -110,16 +110,13 @@ impl App {
         for doc in &mut self.documents {
             doc.file.document_opened = false;
             doc.file.diagnostics.clear();
-            doc.file.diagnostic_prefix_max_end.clear();
-            doc.file.diagnostic_error_count = 0;
-            doc.file.diagnostic_warning_count = 0;
         }
     }
 
     pub(super) fn reset_active_transient_state(&mut self) {
         if let Some(doc) = self.documents.get_mut(self.active_document) {
             doc.file.completion = CompletionUiState::Closed;
-            doc.file.code_actions = CodeActionUiState::Closed;
+            doc.file.code_actions.close();
             doc.file.formatting_pending_version = None;
             doc.file.completion_resolve_started_at = None;
             doc.file.completion_popup_inner_width = None;

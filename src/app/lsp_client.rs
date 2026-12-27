@@ -21,12 +21,6 @@ const HOVER_BORDER_WIDTH: usize = 2;
 const HOVER_MIN_HEIGHT: usize = 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum DiagnosticDirection {
-    Next,
-    Prev,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum CursorPlacement {
     PreserveLineCol,
     TrackByteOffset,
@@ -853,10 +847,8 @@ impl App {
         ) {
             return;
         }
-        self.active_file_mut().code_actions = CodeActionUiState::Pending {
-            version: self.active_file().document_version,
-            resolving: false,
-        };
+        let version = self.active_file().document_version;
+        self.active_file_mut().code_actions.begin_fetch(version);
         self.set_lsp_status("Requesting code actions...", MessageType::Info);
     }
     pub(super) fn request_definition(&mut self) {
@@ -985,63 +977,55 @@ impl App {
         self.set_lsp_status("Formatting...", MessageType::Info);
     }
     pub(super) fn handle_lsp_code_actions(&mut self, actions: Vec<CodeActionResponse>) {
-        let CodeActionUiState::Pending {
-            version: pending_version,
-            resolving: false,
-        } = self.active_file().code_actions
-        else {
-            return;
+        let current_version = self.active_file().document_version;
+        let lsp_activity = if self.lsp_progress.is_empty() {
+            LspActivity::Idle
+        } else {
+            LspActivity::Indexing
         };
-        if pending_version != self.active_file().document_version
-            || !matches!(self.active_document().mode, Mode::Normal | Mode::Visual)
-        {
-            self.active_file_mut().code_actions = CodeActionUiState::Closed;
-            return;
-        }
-        if actions.is_empty() {
-            self.active_file_mut().code_actions = CodeActionUiState::Closed;
-            let msg = if self.lsp_progress.is_empty() {
-                "No code actions available"
-            } else {
-                "No code actions yet (LSP still indexing...)"
-            };
-            self.set_lsp_status(msg, MessageType::Info);
-            return;
-        }
-        let selected = actions
-            .iter()
-            .position(|a| Self::code_action_disabled_reason(a).is_none())
-            .unwrap_or(0);
-        self.active_file_mut().lsp_status_message = None;
-        self.active_file_mut().code_actions = CodeActionUiState::Open(CodeActionState {
+        let availability = if matches!(self.active_document().mode, Mode::Normal | Mode::Visual) {
+            MenuAvailability::Allowed
+        } else {
+            MenuAvailability::Blocked
+        };
+        match self.active_file_mut().code_actions.on_actions_received(
             actions,
-            selected,
-            scroll_offset: 0,
-            version: pending_version,
-        });
+            current_version,
+            lsp_activity,
+            availability,
+        ) {
+            CodeActionReceiveOutcome::Opened => {
+                self.active_file_mut().lsp_status_message = None;
+            }
+            CodeActionReceiveOutcome::ClosedWithStatus { message, severity } => {
+                self.set_lsp_status(message, severity);
+            }
+            CodeActionReceiveOutcome::Closed | CodeActionReceiveOutcome::Ignored => {}
+        }
     }
     pub(super) fn handle_lsp_code_action_resolved(&mut self, action: CodeAction) {
-        let CodeActionUiState::Pending {
-            version: pending_version,
-            resolving: true,
-        } = self.active_file().code_actions
-        else {
-            return;
-        };
-        self.active_file_mut().code_actions = CodeActionUiState::Closed;
-        if pending_version != self.active_file().document_version {
-            self.set_lsp_status(
-                "Code action discarded (buffer changed)",
-                MessageType::Warning,
-            );
-            if matches!(self.active_document().mode, Mode::Visual) {
-                self.enter_normal_mode();
+        let current_version = self.active_file().document_version;
+        match self
+            .active_file_mut()
+            .code_actions
+            .on_resolved(action, current_version)
+        {
+            CodeActionResolveOutcome::Execute(action) => {
+                self.execute_code_action(*action);
+                if matches!(self.active_document().mode, Mode::Visual) {
+                    self.enter_normal_mode();
+                }
             }
-            return;
-        }
-        self.execute_code_action(action);
-        if matches!(self.active_document().mode, Mode::Visual) {
-            self.enter_normal_mode();
+            CodeActionResolveOutcome::StaleVersion => {
+                self.set_lsp_status(
+                    "Code action discarded (buffer changed)",
+                    MessageType::Warning,
+                );
+                if matches!(self.active_document().mode, Mode::Visual) {
+                    self.enter_normal_mode();
+                }
+            }
+            CodeActionResolveOutcome::Ignored => {}
         }
     }
     pub(super) fn handle_lsp_formatting_edits(&mut self, edits: Vec<TextEdit>) {
@@ -1065,56 +1049,47 @@ impl App {
             self.set_lsp_status("Already formatted", MessageType::Info);
         }
     }
+    #[cfg(test)]
     pub(super) fn apply_selected_code_action(&mut self) {
-        let old = std::mem::replace(
-            &mut self.active_file_mut().code_actions,
-            CodeActionUiState::Closed,
-        );
-        let CodeActionUiState::Open(state) = old else {
-            return;
-        };
-        if state.version != self.active_file().document_version {
-            self.set_lsp_status(
-                "Code action discarded (buffer changed)",
-                MessageType::Warning,
-            );
-            return;
-        }
-        let Some(action) = state.actions.into_iter().nth(state.selected) else {
-            return;
-        };
-        if let Some(reason) = Self::code_action_disabled_reason(&action) {
-            let msg = format!("Action disabled: {reason}");
-            self.set_lsp_status(msg, MessageType::Warning);
-            return;
-        }
-        match action {
-            CodeActionResponse::Command(cmd) => {
+        let version = self.active_file().document_version;
+        let selection = self.active_file_mut().code_actions.select_current(version);
+        self.apply_code_action_selection(selection);
+    }
+    pub(super) fn apply_code_action_selection(&mut self, selection: CodeActionSelection) {
+        match selection {
+            CodeActionSelection::None => {}
+            CodeActionSelection::StaleVersion => {
+                self.set_lsp_status(
+                    "Code action discarded (buffer changed)",
+                    MessageType::Warning,
+                );
+            }
+            CodeActionSelection::Disabled(msg) => {
+                self.set_lsp_status(msg, MessageType::Warning);
+            }
+            CodeActionSelection::ExecuteCommand(cmd) => {
                 self.execute_lsp_command(&cmd);
             }
-            CodeActionResponse::CodeAction(ca) => {
-                if ca.edit.is_none() && ca.command.is_none() && ca.data.is_some() {
-                    if self.to_lsp_tx.is_none() {
-                        self.set_lsp_status("LSP not ready", MessageType::Warning);
-                        return;
-                    }
-                    let Ok(params) = serde_json::to_value(&ca) else {
-                        return;
-                    };
-                    if !self.send_lsp_request(
-                        "codeAction/resolve",
-                        params,
-                        LspRequestKind::CodeActionResolve,
-                    ) {
-                        return;
-                    }
-                    self.active_file_mut().code_actions = CodeActionUiState::Pending {
-                        version: self.active_file().document_version,
-                        resolving: true,
-                    };
-                } else {
-                    self.execute_code_action(ca);
+            CodeActionSelection::ExecuteAction(ca) => {
+                self.execute_code_action(*ca);
+            }
+            CodeActionSelection::Resolve(ca) => {
+                if self.to_lsp_tx.is_none() {
+                    self.set_lsp_status("LSP not ready", MessageType::Warning);
+                    return;
                 }
+                let Ok(params) = serde_json::to_value(ca.as_ref()) else {
+                    return;
+                };
+                if !self.send_lsp_request(
+                    "codeAction/resolve",
+                    params,
+                    LspRequestKind::CodeActionResolve,
+                ) {
+                    return;
+                }
+                let version = self.active_file().document_version;
+                self.active_file_mut().code_actions.begin_resolve(version);
             }
         }
     }
@@ -1439,51 +1414,7 @@ impl App {
         self.lsp_did_change_full();
         ApplyEditsOutcome::Applied
     }
-    pub(super) fn code_action_title(action: &CodeActionResponse) -> &str {
-        match action {
-            CodeActionResponse::Command(cmd) => cmd.title.as_str(),
-            CodeActionResponse::CodeAction(ca) => ca.title.as_str(),
-        }
-    }
-    pub(super) fn code_action_kind_label(action: &CodeActionResponse) -> Option<&str> {
-        let CodeActionResponse::CodeAction(ca) = action else {
-            return Some("command");
-        };
-        match ca.kind.as_ref()? {
-            CodeActionKind::Empty => None,
-            CodeActionKind::QuickFix => Some("quickfix"),
-            CodeActionKind::Refactor => Some("refactor"),
-            CodeActionKind::RefactorExtract => Some("refactor.extract"),
-            CodeActionKind::RefactorInline => Some("refactor.inline"),
-            CodeActionKind::RefactorMove => Some("refactor.move"),
-            CodeActionKind::RefactorRewrite => Some("refactor.rewrite"),
-            CodeActionKind::Source => Some("source"),
-            CodeActionKind::SourceOrganizeImports => Some("source.organizeImports"),
-            CodeActionKind::SourceFixAll => Some("source.fixAll"),
-            CodeActionKind::Notebook => Some("notebook"),
-            CodeActionKind::Custom(s) => Some(s.as_ref()),
-        }
-    }
-    pub(super) fn code_action_disabled_reason(action: &CodeActionResponse) -> Option<&str> {
-        match action {
-            CodeActionResponse::CodeAction(ca) => ca.disabled.as_ref().map(|d| d.reason.as_str()),
-            CodeActionResponse::Command(_) => None,
-        }
-    }
-    pub(super) fn is_code_action_preferred(action: &CodeActionResponse) -> bool {
-        matches!(action, CodeActionResponse::CodeAction(ca) if ca.is_preferred == Some(true))
-    }
-    pub(super) fn cancel_pending_code_actions(&mut self) {
-        let cancel_kind = match self.active_file().code_actions {
-            CodeActionUiState::Pending {
-                resolving: false, ..
-            } => LspRequestKind::CodeAction,
-            CodeActionUiState::Pending {
-                resolving: true, ..
-            } => LspRequestKind::CodeActionResolve,
-            _ => return,
-        };
-        self.active_file_mut().code_actions = CodeActionUiState::Closed;
+    pub(super) fn cancel_code_action_request(&mut self, cancel_kind: LspRequestKind) {
         self.pending_lsp_requests.remove(&cancel_kind);
         if let Some(ref tx) = self.to_lsp_tx {
             let _ = tx.send(ToLspMessage::Cancel(cancel_kind));
@@ -1549,7 +1480,7 @@ impl App {
         &mut self,
         uri: Uri,
         version: Option<i32>,
-        mut diagnostics: Vec<Diagnostic>,
+        diagnostics: Vec<Diagnostic>,
     ) -> bool {
         let Some(idx) = self
             .documents
@@ -1563,80 +1494,19 @@ impl App {
         if version.is_some_and(|v| v < doc.file.document_version) {
             return false;
         }
-        diagnostics.sort_by(|a, b| {
-            a.range
-                .start
-                .line
-                .cmp(&b.range.start.line)
-                .then_with(|| a.range.start.character.cmp(&b.range.start.character))
-                .then_with(|| {
-                    Self::diagnostic_severity_rank(a.severity)
-                        .cmp(&Self::diagnostic_severity_rank(b.severity))
-                })
-        });
-        doc.file.diagnostic_prefix_max_end.clear();
-        let mut max_end = 0u32;
-        let mut error_count = 0usize;
-        let mut warning_count = 0usize;
-        for diagnostic in &diagnostics {
-            max_end = max_end.max(diagnostic.range.end.line);
-            doc.file.diagnostic_prefix_max_end.push(max_end);
-            match diagnostic.severity {
-                Some(DiagnosticSeverity::Error) | None => error_count += 1,
-                Some(DiagnosticSeverity::Warning) => warning_count += 1,
-                _ => {}
-            }
-        }
-        doc.file.diagnostic_error_count = error_count;
-        doc.file.diagnostic_warning_count = warning_count;
-        doc.file.diagnostics = diagnostics;
+        doc.file.diagnostics.replace(diagnostics);
         active
     }
-    pub(super) fn first_diagnostic_candidate(&self, line: u32) -> usize {
-        if self.active_file().diagnostic_prefix_max_end.len()
-            == self.active_file().diagnostics.len()
-        {
-            self.active_file()
-                .diagnostic_prefix_max_end
-                .partition_point(|&max_end| max_end < line)
-        } else {
-            0
-        }
-    }
     pub(super) fn jump_to_diagnostic(&mut self, direction: DiagnosticDirection) {
-        if self.active_file().diagnostics.is_empty() {
-            return;
-        }
-        let cursor_offset = self.active_view().cursor.index;
-        let targets: Vec<(usize, usize)> = self
+        let cursor_pos = self.byte_offset_to_lsp_position(self.active_view().cursor.index);
+        let Some(target) = self
             .active_file()
             .diagnostics
-            .iter()
-            .map(|d| {
-                (
-                    usize::try_from(d.range.start.line).unwrap_or(usize::MAX),
-                    self.lsp_position_to_byte_offset(d.range.start),
-                )
-            })
-            .collect();
-
-        let target = match direction {
-            DiagnosticDirection::Next => targets
-                .iter()
-                .copied()
-                .find(|&(_, off)| off > cursor_offset)
-                .or_else(|| targets.first().copied()),
-            DiagnosticDirection::Prev => targets
-                .iter()
-                .copied()
-                .rev()
-                .find(|&(_, off)| off < cursor_offset)
-                .or_else(|| targets.last().copied()),
-        };
-        let Some((target_line, target_offset)) = target else {
+            .adjacent_position(cursor_pos, direction)
+        else {
             return;
         };
-        self.jump_to_byte_offset(target_line, target_offset);
+        self.jump_to_lsp_position(target);
     }
     pub(super) fn jump_to_lsp_position(&mut self, position: LspPosition) {
         let target_offset = self.lsp_position_to_byte_offset(position);
@@ -2432,10 +2302,7 @@ mod tests {
         // Code action request on closed channel must not stick in Pending.
         app.active_file_mut().lsp_status_message = None;
         app.request_code_actions();
-        assert!(matches!(
-            app.active_file().code_actions,
-            CodeActionUiState::Closed
-        ));
+        assert!(!app.active_file().code_actions.is_active());
         assert!(
             !app.pending_lsp_requests
                 .contains_key(&LspRequestKind::CodeAction)
@@ -2450,21 +2317,20 @@ mod tests {
 
         // Code action resolve on closed channel must not stick in Pending.
         app.active_file_mut().lsp_status_message = None;
-        app.active_file_mut().code_actions = CodeActionUiState::Open(CodeActionState {
-            actions: vec![CodeActionResponse::CodeAction(CodeAction {
+        let version = app.active_file().document_version;
+        app.active_file_mut().code_actions.begin_fetch(version);
+        app.active_file_mut().code_actions.on_actions_received(
+            vec![CodeActionResponse::CodeAction(CodeAction {
                 title: "Deferred action".to_string(),
                 data: Some(serde_json::json!({ "id": 1 })),
                 ..Default::default()
             })],
-            selected: 0,
-            scroll_offset: 0,
-            version: app.active_file().document_version,
-        });
+            version,
+            LspActivity::Idle,
+            MenuAvailability::Allowed,
+        );
         app.apply_selected_code_action();
-        assert!(matches!(
-            app.active_file().code_actions,
-            CodeActionUiState::Closed
-        ));
+        assert!(!app.active_file().code_actions.is_active());
         assert!(
             !app.pending_lsp_requests
                 .contains_key(&LspRequestKind::CodeActionResolve)

@@ -18,10 +18,10 @@ use crossterm::{
     terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate},
 };
 use gen_lsp_types::{
-    CodeAction, CodeActionContext, CodeActionKind, CodeActionParams, CodeActionResponse,
-    CodeActionTriggerKind, Command, CompletionItem, CompletionItemKind, CompletionItemTag,
-    CompletionItemTextEdit, CompletionTriggerKind, Contents, DefinitionParams, DefinitionProvider,
-    Diagnostic, DiagnosticSeverity, DidChangeTextDocumentParams, DidCloseTextDocumentParams,
+    CodeAction, CodeActionContext, CodeActionParams, CodeActionResponse, CodeActionTriggerKind,
+    Command, CompletionItem, CompletionItemKind, CompletionItemTag, CompletionItemTextEdit,
+    CompletionTriggerKind, Contents, DefinitionParams, DefinitionProvider, Diagnostic,
+    DiagnosticSeverity, DidChangeTextDocumentParams, DidCloseTextDocumentParams,
     DidOpenTextDocumentParams, DidSaveTextDocumentParams, DocumentChange, DocumentFormattingParams,
     Documentation, Edit, ExecuteCommandParams, Hover, HoverParams, HoverProvider, Location,
     MarkupContent, MarkupKind, MessageActionItem, MessageType, PartialResultParams,
@@ -42,11 +42,16 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_truncate::UnicodeTruncateStr;
 use url::Url;
 
+use code_actions::{
+    CodeActionKeyOutcome, CodeActionMenu, CodeActionReceiveOutcome, CodeActionResolveOutcome,
+    CodeActionSelection, LspActivity, MenuAvailability,
+};
+use diagnostics::{DiagnosticDirection, DiagnosticsStore};
 use document::EditorDocument;
 use explorer::FileExplorer;
 use file_state::FileState;
 use init_screen::InitScreenState;
-use lsp_client::{CursorPlacement, DiagnosticDirection};
+use lsp_client::CursorPlacement;
 use tabs::OpenMode;
 
 use crate::{
@@ -223,11 +228,7 @@ impl App {
             if doc.hover_popup.is_some() {
                 return FocusTarget::HoverPopup;
             }
-            if matches!(doc.mode, Mode::Normal | Mode::Visual)
-                && matches!(
-                    doc.file.code_actions,
-                    CodeActionUiState::Open(_) | CodeActionUiState::Pending { .. }
-                )
+            if matches!(doc.mode, Mode::Normal | Mode::Visual) && doc.file.code_actions.is_active()
             {
                 return FocusTarget::CodeActions;
             }
@@ -354,17 +355,6 @@ enum Screen {
     Editor,
 }
 
-enum CodeActionUiState {
-    Closed,
-    Pending { version: i32, resolving: bool },
-    Open(CodeActionState),
-}
-struct CodeActionState {
-    actions: Vec<CodeActionResponse>,
-    selected: usize,
-    scroll_offset: usize,
-    version: i32,
-}
 struct ShowMessageRequestState {
     id: RequestId,
     message: String,
@@ -929,9 +919,7 @@ impl App {
                         };
                     }
                     LspRequestKind::CodeAction | LspRequestKind::CodeActionResolve => {
-                        let was_open =
-                            !matches!(self.active_file().code_actions, CodeActionUiState::Closed);
-                        self.active_file_mut().code_actions = CodeActionUiState::Closed;
+                        let was_open = self.active_file_mut().code_actions.close();
                         return if was_open {
                             EventRedrawKind::Immediate
                         } else {
@@ -982,7 +970,7 @@ impl App {
                         };
                     }
                     LspRequestKind::CodeAction | LspRequestKind::CodeActionResolve => {
-                        self.active_file_mut().code_actions = CodeActionUiState::Closed;
+                        self.active_file_mut().code_actions.close();
                     }
                     LspRequestKind::Formatting => {
                         self.active_file_mut().formatting_pending_version = None;
@@ -1263,6 +1251,8 @@ fn file_path_to_uri(file_path: &str) -> Option<Uri> {
 }
 
 mod buffer_view;
+mod code_actions;
+mod diagnostics;
 mod document;
 mod editing;
 mod explorer;
@@ -1373,10 +1363,7 @@ mod event_routing_tests {
 
         // 3. CodeAction Pending -> Closed
         let ca_token = app.track_lsp_request(LspRequestKind::CodeAction);
-        app.active_file_mut().code_actions = CodeActionUiState::Pending {
-            version: 1,
-            resolving: false,
-        };
+        app.active_file_mut().code_actions.begin_fetch(1);
         let redraw = app
             .process_ui_event(UIEvent::Lsp(LspEvent::RequestCancelled {
                 token: ca_token,
@@ -1384,10 +1371,7 @@ mod event_routing_tests {
             }))
             .unwrap();
         assert_eq!(redraw, EventRedrawKind::Immediate);
-        assert!(matches!(
-            app.active_file().code_actions,
-            CodeActionUiState::Closed
-        ));
+        assert!(!app.active_file().code_actions.is_active());
         assert!(app.active_file().lsp_status_message.is_none());
 
         // 4. Formatting, Hover, Definition, ExecuteCommand clear pending tokens silently
@@ -1773,17 +1757,14 @@ mod event_routing_tests {
         };
 
         // 1. CodeActions blocks paste without corrupting buffer or hidden search_input.
-        app.active_file_mut().code_actions = CodeActionUiState::Pending {
-            version: 0,
-            resolving: false,
-        };
+        app.active_file_mut().code_actions.begin_fetch(0);
         assert_eq!(
             app.process_ui_event(UIEvent::PasteEvent("BOOM".to_string()))
                 .unwrap(),
             EventRedrawKind::None
         );
         assert_unchanged(&app);
-        app.active_file_mut().code_actions = CodeActionUiState::Closed;
+        app.active_file_mut().code_actions.close();
 
         // 2. Idle HoverPopup ignores paste; active HoverPopup search prompt accepts sanitized paste.
         app.active_document_mut().hover_popup = Some(FloatingPane::new_read_only(
