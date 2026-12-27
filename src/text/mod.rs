@@ -2,8 +2,6 @@ use std::ops::Range;
 
 use ratatui::style::Style;
 
-use crate::piece_tree::PieceTree;
-
 /// Direction for wrapped text search.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SearchDirection {
@@ -335,89 +333,6 @@ impl TextSource for ReadOnlyText {
     }
 }
 
-impl TextSource for PieceTree {
-    fn len(&self) -> usize {
-        PieceTree::len(self)
-    }
-
-    fn line_count(&self) -> usize {
-        self.get_line_feed_count() + 1
-    }
-
-    fn line_start(&self, line: usize) -> usize {
-        self.get_start_offset_of_a_line(line)
-    }
-
-    fn line_end(&self, line: usize) -> usize {
-        if let Some(next) = line.checked_add(1)
-            && next < self.line_count()
-        {
-            self.get_start_offset_of_a_line(next)
-        } else {
-            self.len()
-        }
-    }
-
-    fn line_content_end(&self, line: usize) -> usize {
-        let start = self.line_start(line);
-        let mut end = self.line_end(line);
-        if end > start {
-            let tail = self.get_bytes_ending_at(end);
-            if let Some(&last) = tail.last() {
-                if last == b'\n' {
-                    end -= 1;
-                    if end > start {
-                        let prev = if tail.len() >= 2 {
-                            tail.get(tail.len() - 2).copied()
-                        } else {
-                            self.get_bytes_ending_at(end).last().copied()
-                        };
-                        if prev == Some(b'\r') {
-                            end -= 1;
-                        }
-                    }
-                } else if last == b'\r' {
-                    end -= 1;
-                }
-            }
-        }
-        end
-    }
-
-    fn copy_range(&self, start: usize, end: usize, out: &mut String) {
-        let start = self.floor_char_boundary(start);
-        let end = self.floor_char_boundary(end);
-        if start < end {
-            self.get_sub_text(out, start, end - start);
-        }
-    }
-
-    fn chunk_at(&self, offset: usize) -> &[u8] {
-        self.get_bytes_starting_at(offset)
-    }
-
-    fn chunk_ending_at(&self, end_offset: usize) -> &[u8] {
-        self.get_bytes_ending_at(end_offset)
-    }
-
-    fn line_and_offset_at(&self, byte_offset: usize) -> (usize, usize) {
-        self.get_line_and_offset_at(byte_offset)
-    }
-
-    fn find_wrapped(
-        &self,
-        query: &str,
-        cursor_offset: usize,
-        direction: SearchDirection,
-    ) -> Option<usize> {
-        PieceTree::find_wrapped(self, query, cursor_offset, direction)
-    }
-
-    fn copy_lines(&self, start_line: usize, line_count: usize, out: &mut String) {
-        self.get_lines_text(start_line, line_count, out);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -455,17 +370,6 @@ mod tests {
         let mut copied = String::new();
         text.copy_range(0, "héllo".len(), &mut copied);
         assert_eq!(copied, "héllo");
-    }
-
-    #[test]
-    fn piece_tree_implements_text_source() {
-        let tree = PieceTree::new("one\ntwo\nthree\n");
-        assert_eq!(tree.len(), 14);
-        assert_eq!(tree.line_count(), 4);
-        assert_eq!(tree.line_start(1), 4);
-        assert_eq!(tree.line_content_end(1), 7);
-        assert_eq!(tree.line_text(2), "three");
-        assert_eq!(tree.chunk_at(0).first(), Some(&b'o'));
     }
 
     struct DefaultFindSource(ReadOnlyText);
@@ -509,16 +413,7 @@ mod tests {
     fn find_wrapped_backward_handles_overlapping_and_cursor_containing_matches() {
         let ro_overlap = source("ababa");
         let default_overlap = DefaultFindSource(source("ababa"));
-        let tree_single_overlap = PieceTree::new("ababa");
-        let mut tree_multi_overlap = PieceTree::new("ab");
-        tree_multi_overlap.insert("aba", 2);
-        assert!(tree_multi_overlap.as_contiguous_str().is_none());
-        for src in [
-            &ro_overlap as &dyn TextSource,
-            &default_overlap,
-            &tree_single_overlap,
-            &tree_multi_overlap,
-        ] {
+        for src in [&ro_overlap as &dyn TextSource, &default_overlap] {
             assert_eq!(
                 src.find_wrapped("aba", 2, SearchDirection::Backward),
                 Some(0)
@@ -531,16 +426,7 @@ mod tests {
 
         let ro_hello = source("hello world hello");
         let default_hello = DefaultFindSource(source("hello world hello"));
-        let tree_single_hello = PieceTree::new("hello world hello");
-        let mut tree_multi_hello = PieceTree::new("hello ");
-        tree_multi_hello.insert("world hello", 6);
-        assert!(tree_multi_hello.as_contiguous_str().is_none());
-        for src in [
-            &ro_hello as &dyn TextSource,
-            &default_hello,
-            &tree_single_hello,
-            &tree_multi_hello,
-        ] {
+        for src in [&ro_hello as &dyn TextSource, &default_hello] {
             assert_eq!(
                 src.find_wrapped("hello", 2, SearchDirection::Backward),
                 Some(0)
@@ -552,25 +438,14 @@ mod tests {
         }
 
         let ro_utf8 = source("ab🦀cd");
-        let tree_single_utf8 = PieceTree::new("ab🦀cd");
-        let mut tree_multi_utf8 = PieceTree::new("ab");
-        tree_multi_utf8.insert("🦀", 2);
-        tree_multi_utf8.insert("cd", 6);
-        assert!(tree_multi_utf8.as_contiguous_str().is_none());
-        for src in [
-            &ro_utf8 as &dyn TextSource,
-            &tree_single_utf8,
-            &tree_multi_utf8,
-        ] {
-            assert_eq!(
-                src.find_wrapped("b🦀c", 2, SearchDirection::Backward),
-                Some(1)
-            );
-            assert_eq!(
-                src.find_wrapped("b🦀c", 3, SearchDirection::Backward),
-                Some(1)
-            );
-        }
+        assert_eq!(
+            ro_utf8.find_wrapped("b🦀c", 2, SearchDirection::Backward),
+            Some(1)
+        );
+        assert_eq!(
+            ro_utf8.find_wrapped("b🦀c", 3, SearchDirection::Backward),
+            Some(1)
+        );
     }
 
     #[test]
@@ -578,53 +453,5 @@ mod tests {
         let ro = source("alpha\nbeta");
         assert_eq!(ro.line_end(usize::MAX), ro.len());
         assert_eq!(ro.line_content_end(usize::MAX), ro.len());
-
-        let tree = PieceTree::new("alpha\nbeta");
-        assert_eq!(tree.line_end(usize::MAX), tree.len());
-        assert_eq!(tree.line_content_end(usize::MAX), tree.len());
-    }
-
-    #[test]
-    fn copy_range_matches_between_read_only_text_and_piece_tree_on_mid_utf8() {
-        let raw = "aé🦀b";
-        let ro = source(raw);
-        let tree_single = PieceTree::new(raw);
-        let mut tree_multi = PieceTree::new("aé");
-        tree_multi.insert("🦀b", tree_multi.len());
-
-        let ranges = [
-            (0, 1),
-            (0, 2),
-            (1, 2),
-            (1, 3),
-            (2, 2),
-            (2, 3),
-            (2, 4),
-            (3, 4),
-            (3, 5),
-            (4, 5),
-            (4, 6),
-            (5, 8),
-            (6, 2),
-            (0, 100),
-            (100, 200),
-        ];
-
-        for (start, end) in ranges {
-            let mut ro_out = String::new();
-            let mut single_out = String::new();
-            let mut multi_out = String::new();
-            ro.copy_range(start, end, &mut ro_out);
-            tree_single.copy_range(start, end, &mut single_out);
-            tree_multi.copy_range(start, end, &mut multi_out);
-            assert_eq!(
-                ro_out, single_out,
-                "ReadOnlyText vs single-piece PieceTree mismatch for {start}..{end}"
-            );
-            assert_eq!(
-                ro_out, multi_out,
-                "ReadOnlyText vs multi-piece PieceTree mismatch for {start}..{end}"
-            );
-        }
     }
 }

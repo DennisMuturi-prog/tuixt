@@ -2968,3 +2968,122 @@ fn find_wrapped_multi_piece_utf8_wrap_and_backward() {
         None
     );
 }
+
+#[test]
+fn piece_tree_implements_text_source() {
+    use crate::text::TextSource;
+
+    let tree = PieceTree::new("one\ntwo\nthree\n");
+    assert_eq!(tree.len(), 14);
+    assert_eq!(tree.line_count(), 4);
+    assert_eq!(tree.line_start(1), 4);
+    assert_eq!(tree.line_content_end(1), 7);
+    assert_eq!(tree.line_text(2), "three");
+    assert_eq!(tree.chunk_at(0).first(), Some(&b'o'));
+}
+
+#[test]
+fn piece_tree_find_wrapped_backward_handles_overlapping_and_cursor_containing_matches() {
+    use crate::text::TextSource;
+
+    let tree_single_overlap = PieceTree::new("ababa");
+    let mut tree_multi_overlap = PieceTree::new("ab");
+    tree_multi_overlap.insert("aba", 2);
+    assert!(tree_multi_overlap.as_contiguous_str().is_none());
+    for src in [&tree_single_overlap, &tree_multi_overlap] {
+        assert_eq!(
+            TextSource::find_wrapped(src, "aba", 2, SearchDirection::Backward),
+            Some(0)
+        );
+        assert_eq!(
+            TextSource::find_wrapped(src, "aba", 0, SearchDirection::Backward),
+            Some(2)
+        );
+    }
+
+    let tree_single_hello = PieceTree::new("hello world hello");
+    let mut tree_multi_hello = PieceTree::new("hello ");
+    tree_multi_hello.insert("world hello", 6);
+    assert!(tree_multi_hello.as_contiguous_str().is_none());
+    for src in [&tree_single_hello, &tree_multi_hello] {
+        assert_eq!(
+            TextSource::find_wrapped(src, "hello", 2, SearchDirection::Backward),
+            Some(0)
+        );
+        assert_eq!(
+            TextSource::find_wrapped(src, "hello", 0, SearchDirection::Backward),
+            Some(12)
+        );
+    }
+
+    let tree_single_utf8 = PieceTree::new("ab🦀cd");
+    let mut tree_multi_utf8 = PieceTree::new("ab");
+    tree_multi_utf8.insert("🦀", 2);
+    tree_multi_utf8.insert("cd", 6);
+    assert!(tree_multi_utf8.as_contiguous_str().is_none());
+    for src in [&tree_single_utf8, &tree_multi_utf8] {
+        assert_eq!(
+            TextSource::find_wrapped(src, "b🦀c", 2, SearchDirection::Backward),
+            Some(1)
+        );
+        assert_eq!(
+            TextSource::find_wrapped(src, "b🦀c", 3, SearchDirection::Backward),
+            Some(1)
+        );
+    }
+}
+
+#[test]
+fn piece_tree_line_end_usize_max_does_not_overflow() {
+    use crate::text::TextSource;
+
+    let tree = PieceTree::new("alpha\nbeta");
+    assert_eq!(tree.line_end(usize::MAX), tree.len());
+    assert_eq!(tree.line_content_end(usize::MAX), tree.len());
+}
+
+#[test]
+fn copy_range_matches_between_read_only_text_and_piece_tree_on_mid_utf8() {
+    use crate::text::{ReadOnlyText, TextSource};
+
+    let raw = "aé🦀b";
+    let ro = ReadOnlyText::new(raw);
+    let tree_single = PieceTree::new(raw);
+    let mut tree_multi = PieceTree::new("aé");
+    tree_multi.insert("🦀b", tree_multi.len());
+
+    let ranges = [
+        (0, 1),
+        (0, 2),
+        (1, 2),
+        (1, 3),
+        (2, 2),
+        (2, 3),
+        (2, 4),
+        (3, 4),
+        (3, 5),
+        (4, 5),
+        (4, 6),
+        (5, 8),
+        (6, 2),
+        (0, 100),
+        (100, 200),
+    ];
+
+    for (start, end) in ranges {
+        let mut ro_out = String::new();
+        let mut single_out = String::new();
+        let mut multi_out = String::new();
+        ro.copy_range(start, end, &mut ro_out);
+        tree_single.copy_range(start, end, &mut single_out);
+        tree_multi.copy_range(start, end, &mut multi_out);
+        assert_eq!(
+            ro_out, single_out,
+            "ReadOnlyText vs single-piece PieceTree mismatch for {start}..{end}"
+        );
+        assert_eq!(
+            ro_out, multi_out,
+            "ReadOnlyText vs multi-piece PieceTree mismatch for {start}..{end}"
+        );
+    }
+}

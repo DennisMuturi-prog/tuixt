@@ -42,13 +42,14 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_truncate::UnicodeTruncateStr;
 use url::Url;
 
+use document::EditorDocument;
 use file_state::FileState;
 use lsp_client::{CursorPlacement, DiagnosticDirection};
 use tabs::OpenMode;
 use ui::DocLoadingState;
 
 use crate::{
-    buffer::{BufferId, BufferStore},
+    buffer::{Buffer, BufferId},
     language::Language,
     lsp::{LspEvent, LspHandle, LspProgressKind, LspRequestKind, ToLspMessage, path_to_uri},
     surface::{FloatingPane, PaneKeyOutcome},
@@ -74,23 +75,6 @@ fn spaces(count: usize) -> Cow<'static, str> {
     }
 }
 
-struct Document {
-    mode: Mode,
-    view: BufferView,
-    viewport: Viewport,
-    buffer_id: BufferId,
-    file: FileState,
-    yank_buffer: String,
-    yank_is_linewise: bool,
-    pending_operator: Option<PendingOperator>,
-    hover_popup: Option<FloatingPane>,
-    help_popup: Option<FloatingPane>,
-    keymap: NormalKeyParser,
-    search_query: Option<String>,
-    search_direction_forward: bool,
-    search_input: Option<SearchInput>,
-}
-
 type LspStarter = Box<dyn FnMut(Language, Option<&Path>, u64) -> LspHandle>;
 
 struct ActiveLspSession {
@@ -105,9 +89,8 @@ pub struct App {
     terminal_width: u16,
     terminal_height: u16,
     screen: Screen,
-    documents: Vec<Document>,
+    documents: Vec<EditorDocument>,
     active_document: usize,
-    buffers: BufferStore,
     ui_event_rx: Receiver<UIEvent>,
     to_lsp_tx: Option<Sender<ToLspMessage>>,
     server_capabilities: Option<ServerCapabilities>,
@@ -137,7 +120,6 @@ impl fmt::Debug for App {
             .field("screen", &self.screen)
             .field("documents", &self.documents.len())
             .field("active_document", &self.active_document)
-            .field("buffers", &self.buffers.len())
             .field("has_lsp_session", &self.lsp_session.is_some())
             .field("pending_lsp_requests", &self.pending_lsp_requests.len())
             .field("explorer_open", &self.explorer.open)
@@ -155,22 +137,20 @@ impl Drop for App {
 }
 
 impl App {
-    fn active_document(&self) -> &Document {
+    fn active_document(&self) -> &EditorDocument {
         &self.documents[self.active_document]
     }
 
-    fn active_document_mut(&mut self) -> &mut Document {
+    fn active_document_mut(&mut self) -> &mut EditorDocument {
         &mut self.documents[self.active_document]
     }
 
-    fn active_buffer(&self) -> &crate::buffer::Buffer {
-        let id = self.active_document().buffer_id;
-        self.buffers.get(id).expect("active tab has a buffer")
+    fn active_buffer(&self) -> &Buffer {
+        &self.active_document().buffer
     }
 
-    fn active_buffer_mut(&mut self) -> &mut crate::buffer::Buffer {
-        let id = self.active_document().buffer_id;
-        self.buffers.get_mut(id).expect("active tab has a buffer")
+    fn active_buffer_mut(&mut self) -> &mut Buffer {
+        &mut self.active_document_mut().buffer
     }
 
     fn active_view(&self) -> &BufferView {
@@ -345,41 +325,6 @@ struct DocLinesCache {
     text: Rc<crate::text::ReadOnlyText>,
 }
 
-impl Document {
-    fn new(
-        buffer_id: BufferId,
-        text: &dyn crate::text::TextSource,
-        initial_content: &str,
-        window_width: usize,
-        window_height: usize,
-        wrap: bool,
-        file_path: String,
-    ) -> Self {
-        let window_width = window_width.max(1);
-        let window_height = window_height.max(1);
-        let mut viewport = Viewport::default();
-        viewport.window_text.reserve(window_height * window_width);
-        text.copy_lines(0, window_height, &mut viewport.window_text);
-        let file = FileState::new(initial_content, file_path);
-        Self {
-            buffer_id,
-            viewport,
-            view: BufferView::new(window_width, window_height, wrap),
-            file,
-            mode: Mode::Normal,
-            yank_buffer: String::new(),
-            yank_is_linewise: false,
-            pending_operator: None,
-            hover_popup: None,
-            help_popup: None,
-            keymap: NormalKeyParser::default(),
-            search_query: None,
-            search_direction_forward: true,
-            search_input: None,
-        }
-    }
-}
-
 impl App {
     /// runs the application's main loop until the user quits
     pub fn new(
@@ -390,24 +335,18 @@ impl App {
         file_path: String,
         ui_event_rx: Receiver<UIEvent>,
     ) -> Self {
-        let mut buffers = BufferStore::new();
-        let buffer_id = buffers.insert(crate::buffer::Buffer::editable(
-            file_path.clone(),
-            initial_content,
-        ));
+        let buffer = Buffer::editable(file_path.clone(), initial_content);
         let terminal_width =
             u16::try_from(window_width.saturating_add(usize::from(EDITOR_CHROME_ROWS)))
                 .unwrap_or(u16::MAX);
         let terminal_height =
             u16::try_from(window_height.saturating_add(usize::from(EDITOR_CHROME_ROWS)))
                 .unwrap_or(u16::MAX);
-        let buffer = buffers.get(buffer_id).expect("just inserted buffer");
         let line_count = buffer.tree().get_line_feed_count() + 1;
         let gutter_width = Self::gutter_width_for_line_count(line_count);
         let content_width = terminal_width.saturating_sub(gutter_width).max(1) as usize;
-        let document = Document::new(
-            buffer_id,
-            buffer.text(),
+        let document = EditorDocument::new(
+            buffer,
             initial_content,
             content_width,
             window_height,
@@ -421,7 +360,6 @@ impl App {
             screen: Screen::Editor,
             documents: vec![document],
             active_document: 0,
-            buffers,
             ui_event_rx,
             to_lsp_tx: None,
             server_capabilities: None,
@@ -453,7 +391,6 @@ impl App {
             screen: Screen::Init,
             documents: Vec::new(),
             active_document: 0,
-            buffers: BufferStore::new(),
             ui_event_rx,
             to_lsp_tx: None,
             server_capabilities: None,
@@ -489,7 +426,8 @@ impl App {
 
     pub fn run(&mut self, terminal: &mut DefaultTerminal) -> Result<(), Box<dyn Error>> {
         if self.screen == Screen::Editor && !self.documents.is_empty() {
-            self.refresh_content_for_current_visible_window();
+            self.active_document_mut()
+                .refresh_content_for_current_visible_window();
         }
         let mut needs_redraw = true;
         let mut throttled_redraw_at: Option<Instant> = None;
@@ -1193,6 +1131,7 @@ fn file_path_to_uri(file_path: &str) -> Option<Uri> {
 }
 
 mod buffer_view;
+mod document;
 mod editing;
 mod explorer;
 mod file_state;
@@ -1214,7 +1153,8 @@ mod event_routing_tests {
     fn test_editor_app(content: &str, path: &str) -> App {
         let (_tx, rx) = mpsc::channel();
         let mut app = App::new(content, 80, 24, true, path.to_string(), rx);
-        app.refresh_content_for_current_visible_window();
+        app.active_document_mut()
+            .refresh_content_for_current_visible_window();
         app
     }
 

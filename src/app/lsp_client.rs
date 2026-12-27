@@ -584,9 +584,8 @@ impl App {
         let Some(ref mut syntax) = doc.file.syntax else {
             return false;
         };
-        let buffer = self.buffers.get(doc.buffer_id).expect("tab buffer");
         let cursor_index = doc.view.cursor.index;
-        syntax.is_in_comment_or_string(buffer.text(), cursor_index)
+        syntax.is_in_comment_or_string(doc.buffer.text(), cursor_index)
     }
     pub(super) fn completion_item_matches(
         item: &CompletionItem,
@@ -699,7 +698,7 @@ impl App {
         log.document_id = if self.documents.is_empty() || self.screen != Screen::Editor {
             None
         } else {
-            Some(self.active_document().buffer_id)
+            Some(self.active_document().id())
         };
         if self.server_logs.len() >= MAX_SERVER_LOGS {
             self.server_logs.pop_front();
@@ -710,7 +709,7 @@ impl App {
         if self.documents.is_empty() {
             return None;
         }
-        let active_id = self.active_document().buffer_id;
+        let active_id = self.active_document().id();
         let now = Instant::now();
         self.server_logs.iter().rev().find(|log| {
             (log.document_id.is_none() || log.document_id == Some(active_id))
@@ -1318,7 +1317,7 @@ impl App {
         }
 
         let orig_cursor = self.active_view().cursor.index;
-        let orig_line = self.current_hard_line();
+        let orig_line = self.active_document().current_hard_line();
         let orig_col = self.active_viewport().line_column;
         let orig_top_line = self
             .active_viewport()
@@ -1432,40 +1431,9 @@ impl App {
 
         let clamped_top = orig_top_line.min(new_total_lines.saturating_sub(1));
         let new_top_line = clamped_top_line(clamped_top, self.active_view().height, target_line, 0);
-
-        self.active_viewport_mut().buffer_start_index = self
-            .active_buffer()
-            .tree()
-            .get_start_offset_of_a_line(new_top_line);
-        self.active_viewport_mut().top_visible_line = TopVisibleLine {
-            pos_into_render_lines: 0,
-            hard_line_info: HardLineInfo {
-                start_idx_in_global_buf: self.active_viewport().buffer_start_index,
-                hard_line_no: new_top_line,
-                pos_into_render_lines: 0,
-            },
-        };
-        self.refresh_content_for_current_visible_window();
-        self.active_view_mut().cursor.index = new_cursor;
-        while self.active_view().cursor.index
-            >= self.active_viewport().buffer_start_index + self.active_viewport().window_text.len()
-            && self
-                .active_viewport()
-                .top_visible_line
-                .hard_line_info
-                .hard_line_no
-                + self.active_viewport().no_of_hard_lines_queried
-                < new_total_lines
-        {
-            let prev_len = self.active_viewport().window_text.len();
-            self.request_more_lines();
-            if self.active_viewport().window_text.len() == prev_len {
-                break;
-            }
-        }
-        if self.active_view().wrap && new_cursor >= self.active_viewport().buffer_start_index {
-            self.ensure_wrap_covers_offset(new_cursor - self.active_viewport().buffer_start_index);
-        }
+        let doc = self.active_document_mut();
+        doc.view.cursor.index = new_cursor;
+        doc.reanchor_viewport_to_line(new_top_line);
         self.compute_position_from_index_due_to_insertion();
         self.compute_new_horizontal_start_line();
 
@@ -1695,37 +1663,17 @@ impl App {
             self.active_viewport().buffer_start_index + self.active_viewport().window_text.len();
         if target_offset < self.active_viewport().buffer_start_index || target_offset >= buf_end {
             let new_top_line = target_line.saturating_sub(self.active_view().height / 2);
-            self.active_viewport_mut().buffer_start_index = self
-                .active_buffer()
-                .tree()
-                .get_start_offset_of_a_line(new_top_line);
-            self.active_viewport_mut().top_visible_line = TopVisibleLine {
-                pos_into_render_lines: 0,
-                hard_line_info: HardLineInfo {
-                    start_idx_in_global_buf: self.active_viewport().buffer_start_index,
-                    hard_line_no: new_top_line,
-                    pos_into_render_lines: 0,
-                },
-            };
-            self.refresh_content_for_current_visible_window();
-            while target_offset
-                >= self.active_viewport().buffer_start_index
-                    + self.active_viewport().window_text.len()
-                && self.has_more_hard_lines()
-            {
-                let prev_len = self.active_viewport().window_text.len();
-                self.request_more_lines();
-                if self.active_viewport().window_text.len() == prev_len {
-                    break;
-                }
+            let doc = self.active_document_mut();
+            doc.view.cursor.index = target_offset;
+            doc.reanchor_viewport_to_line(new_top_line);
+        } else {
+            let doc = self.active_document_mut();
+            if doc.view.wrap && target_offset >= doc.viewport.buffer_start_index {
+                let relative_offset = target_offset - doc.viewport.buffer_start_index;
+                doc.ensure_wrap_covers_offset(relative_offset);
             }
+            doc.view.cursor.index = target_offset;
         }
-        if self.active_view().wrap && target_offset >= self.active_viewport().buffer_start_index {
-            self.ensure_wrap_covers_offset(
-                target_offset - self.active_viewport().buffer_start_index,
-            );
-        }
-        self.active_view_mut().cursor.index = target_offset;
         if target_offset
             < self
                 .active_viewport()
@@ -1846,7 +1794,7 @@ mod tests {
     fn transient_status_clears_without_resurfacing_as_stale_log() {
         let (_tx, rx) = mpsc::channel();
         let mut app = App::new("one\ntwo\n", 80, 24, false, "test.txt".to_string(), rx);
-        app.compute_line_starts_with_no_wrap();
+        app.active_document_mut().compute_line_starts_with_no_wrap();
         app.set_lsp_status("Saved", MessageType::Info);
         assert!(app.server_logs.is_empty());
         assert!(footer_text(&app).contains("Saved"));
@@ -1889,8 +1837,8 @@ mod tests {
             first.to_string_lossy().to_string(),
             rx,
         );
-        app.compute_line_starts_with_no_wrap();
-        let first_id = app.active_document().buffer_id;
+        app.active_document_mut().compute_line_starts_with_no_wrap();
+        let first_id = app.active_document().id();
         app.push_server_log(ServerLog::new("first-file log", MessageType::Info));
         assert!(footer_text(&app).contains("first-file log"));
         let deadline = app
@@ -1983,7 +1931,7 @@ mod tests {
         let content = format!("{long_line}\ntarget_line\n");
         let (_tx, rx) = mpsc::channel();
         let mut app = App::new(&content, 10, 4, true, "wrap.rs".to_string(), rx);
-        app.compute_line_starts_with_wrap();
+        app.active_document_mut().compute_line_starts_with_wrap();
         // Initial wrap is capped by height, so render_lines does not yet cover deep inside line 0.
         let deep_in_line0 = long_line.len() - 5;
         assert!(deep_in_line0 < app.active_viewport().window_text.len());
@@ -2015,7 +1963,7 @@ mod tests {
         let content = "line0\nline1\nline2\nline3\nline4\n";
         let (_tx, rx) = mpsc::channel();
         let mut app = App::new(content, 80, 4, false, "short.rs".to_string(), rx);
-        app.compute_line_starts_with_no_wrap();
+        app.active_document_mut().compute_line_starts_with_no_wrap();
 
         app.jump_to_lsp_position(LspPosition::new(500, 10));
         let total_lines = app.active_buffer().tree().get_line_feed_count() + 1;
@@ -2035,7 +1983,7 @@ mod tests {
     fn apply_text_edits_preserves_order_for_same_position_inserts() {
         let (_tx, rx) = mpsc::channel();
         let mut app = App::new("hello world\n", 80, 24, false, "order.rs".to_string(), rx);
-        app.compute_line_starts_with_no_wrap();
+        app.active_document_mut().compute_line_starts_with_no_wrap();
         app.active_view_mut().cursor.index = 5;
 
         let pos = LspPosition::new(0, 5);
@@ -2058,7 +2006,7 @@ mod tests {
     fn apply_text_edits_records_true_new_end_position_in_undo_stack() {
         let (_tx, rx) = mpsc::channel();
         let mut app = App::new("fn main() {}\n", 80, 24, false, "undo.rs".to_string(), rx);
-        app.compute_line_starts_with_no_wrap();
+        app.active_document_mut().compute_line_starts_with_no_wrap();
 
         assert!(app.apply_text_edits(
             &[TextEdit::new(
@@ -2084,7 +2032,7 @@ mod tests {
 
         let (_tx, rx) = mpsc::channel();
         let mut app = App::new("hello\n", 80, 24, false, "ws.rs".to_string(), rx);
-        app.compute_line_starts_with_no_wrap();
+        app.active_document_mut().compute_line_starts_with_no_wrap();
         let doc_uri = file_path_to_uri("/tmp/ws.rs").unwrap();
         let other_uri = file_path_to_uri("/tmp/other.rs").unwrap();
         app.active_file_mut().document_uri = Some(doc_uri.clone());
@@ -2695,7 +2643,7 @@ mod tests {
 
         let (_tx, rx) = mpsc::channel();
         let mut app = App::new("hello\n", 80, 24, false, "snip.rs".to_string(), rx);
-        app.compute_line_starts_with_no_wrap();
+        app.active_document_mut().compute_line_starts_with_no_wrap();
         let doc_uri = file_path_to_uri("/tmp/snip.rs").unwrap();
         app.active_file_mut().document_uri = Some(doc_uri.clone());
         app.active_file_mut().document_opened = true;

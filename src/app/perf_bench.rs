@@ -45,9 +45,9 @@ fn make_rust_app(source: &str, width: usize, height: usize, wrap: bool) -> App {
     let (_tx, rx) = mpsc::channel();
     let mut app = App::new(source, width, height, wrap, "src/bench.rs".to_string(), rx);
     if wrap {
-        app.compute_line_starts_with_wrap();
+        app.active_document_mut().compute_line_starts_with_wrap();
     } else {
-        app.compute_line_starts_with_no_wrap();
+        app.active_document_mut().compute_line_starts_with_no_wrap();
     }
     app
 }
@@ -229,7 +229,7 @@ fn run_perf_benchmarks() {
         let (_tx, rx) = mpsc::channel();
         let mut app = App::new(&long_line, 80, 30, true, "long.txt".to_string(), rx);
         let t0 = Instant::now();
-        app.compute_line_starts_with_wrap();
+        app.active_document_mut().compute_line_starts_with_wrap();
         for _ in 0..50 {
             app.move_down();
         }
@@ -444,7 +444,7 @@ fn windowed_syntax_highlighting_and_direct_draw_work_on_large_files() {
     else {
         panic!("expected windowed syntax state after jumping deep into large file");
     };
-    let vis_start = app.visible_start_byte();
+    let vis_start = app.active_document().visible_start_byte();
     assert!(vis_start >= win_start && vis_start < win_end);
 
     let buf = terminal.backend().buffer();

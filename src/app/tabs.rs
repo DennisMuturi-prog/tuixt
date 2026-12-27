@@ -232,23 +232,17 @@ impl App {
             .get(self.active_document)
             .map(|doc| doc.view.wrap)
             .unwrap_or(true);
-        let buffer_id = self
-            .buffers
-            .insert(crate::buffer::Buffer::editable(path.to_string(), &content));
-        let doc = {
-            let buffer = self.buffers.get(buffer_id).expect("buffer was inserted");
-            let line_count = buffer.tree().get_line_feed_count() + 1;
-            let gutter_width = Self::gutter_width_for_line_count(line_count);
-            Document::new(
-                buffer_id,
-                buffer.text(),
-                &content,
-                self.content_window_width_for_gutter(gutter_width),
-                self.content_window_height(),
-                wrap,
-                path.to_string(),
-            )
-        };
+        let buffer = Buffer::editable(path.to_string(), &content);
+        let line_count = buffer.tree().get_line_feed_count() + 1;
+        let gutter_width = Self::gutter_width_for_line_count(line_count);
+        let doc = EditorDocument::new(
+            buffer,
+            &content,
+            self.content_window_width_for_gutter(gutter_width),
+            self.content_window_height(),
+            wrap,
+            path.to_string(),
+        );
 
         if !self.documents.is_empty() {
             self.reset_active_transient_state();
@@ -256,7 +250,6 @@ impl App {
         self.documents.push(doc);
         self.active_document = self.documents.len() - 1;
         self.screen = Screen::Editor;
-        self.refresh_content_for_current_visible_window();
         self.sync_active_document_size();
         self.maybe_start_lsp();
         self.lsp_did_open();
@@ -303,8 +296,7 @@ impl App {
         self.lsp_did_close();
         self.reset_active_transient_state();
         let removed = self.active_document.min(self.documents.len() - 1);
-        let removed_doc = self.documents.remove(removed);
-        self.buffers.remove(removed_doc.buffer_id);
+        self.documents.remove(removed);
         if self.documents.is_empty() {
             self.stop_lsp();
             self.screen = Screen::Init;
@@ -552,23 +544,22 @@ mod tests {
             first.to_string_lossy().to_string(),
             rx,
         );
-        app.compute_line_starts_with_no_wrap();
-        assert_eq!(app.buffers.len(), 1);
-        let first_id = app.documents[0].buffer_id;
+        app.active_document_mut().compute_line_starts_with_no_wrap();
+        assert_eq!(app.documents.len(), 1);
+        let first_id = app.documents[0].id();
         assert_eq!(app.active_buffer().title(), first.to_string_lossy());
 
         app.open_file_in_tab(&second.to_string_lossy(), OpenMode::ExistingOnly)
             .unwrap();
-        assert_eq!(app.buffers.len(), 2);
-        let second_id = app.documents[1].buffer_id;
+        assert_eq!(app.documents.len(), 2);
+        let second_id = app.documents[1].id();
         assert_ne!(first_id, second_id);
         assert_eq!(app.active_buffer().title(), second.to_string_lossy());
         assert_eq!(app.active_buffer().text().to_text(), "bbb\n");
 
         app.close_current_tab();
         assert_eq!(app.documents.len(), 1);
-        assert_eq!(app.buffers.len(), 1);
-        assert!(app.buffers.get(second_id).is_none());
+        assert_eq!(app.documents[0].id(), first_id);
         assert_eq!(app.active_buffer().text().to_text(), "aaa\n");
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -700,7 +691,7 @@ mod tests {
             small1.to_string_lossy().to_string(),
             rx,
         );
-        app.compute_line_starts_with_no_wrap();
+        app.active_document_mut().compute_line_starts_with_no_wrap();
         assert!(!app.active_view().wrap);
         assert_eq!(app.editor_gutter_width(), 5);
 
@@ -736,7 +727,8 @@ mod tests {
             "sizing.txt".to_string(),
             rx,
         );
-        app.refresh_content_for_current_visible_window();
+        app.active_document_mut()
+            .refresh_content_for_current_visible_window();
         assert_eq!(app.terminal_width, 100);
         assert_eq!(app.terminal_height, 24);
         assert_eq!(app.editor_gutter_width(), 5);

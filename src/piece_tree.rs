@@ -2901,6 +2901,89 @@ impl PieceTree {
     }
 }
 
+impl TextSource for PieceTree {
+    fn len(&self) -> usize {
+        PieceTree::len(self)
+    }
+
+    fn line_count(&self) -> usize {
+        self.get_line_feed_count() + 1
+    }
+
+    fn line_start(&self, line: usize) -> usize {
+        self.get_start_offset_of_a_line(line)
+    }
+
+    fn line_end(&self, line: usize) -> usize {
+        if let Some(next) = line.checked_add(1)
+            && next < self.line_count()
+        {
+            self.get_start_offset_of_a_line(next)
+        } else {
+            self.len()
+        }
+    }
+
+    fn line_content_end(&self, line: usize) -> usize {
+        let start = self.line_start(line);
+        let mut end = self.line_end(line);
+        if end > start {
+            let tail = self.get_bytes_ending_at(end);
+            if let Some(&last) = tail.last() {
+                if last == b'\n' {
+                    end -= 1;
+                    if end > start {
+                        let prev = if tail.len() >= 2 {
+                            tail.get(tail.len() - 2).copied()
+                        } else {
+                            self.get_bytes_ending_at(end).last().copied()
+                        };
+                        if prev == Some(b'\r') {
+                            end -= 1;
+                        }
+                    }
+                } else if last == b'\r' {
+                    end -= 1;
+                }
+            }
+        }
+        end
+    }
+
+    fn copy_range(&self, start: usize, end: usize, out: &mut String) {
+        let start = self.floor_char_boundary(start);
+        let end = self.floor_char_boundary(end);
+        if start < end {
+            self.get_sub_text(out, start, end - start);
+        }
+    }
+
+    fn chunk_at(&self, offset: usize) -> &[u8] {
+        self.get_bytes_starting_at(offset)
+    }
+
+    fn chunk_ending_at(&self, end_offset: usize) -> &[u8] {
+        self.get_bytes_ending_at(end_offset)
+    }
+
+    fn line_and_offset_at(&self, byte_offset: usize) -> (usize, usize) {
+        self.get_line_and_offset_at(byte_offset)
+    }
+
+    fn find_wrapped(
+        &self,
+        query: &str,
+        cursor_offset: usize,
+        direction: SearchDirection,
+    ) -> Option<usize> {
+        PieceTree::find_wrapped(self, query, cursor_offset, direction)
+    }
+
+    fn copy_lines(&self, start_line: usize, line_count: usize, out: &mut String) {
+        self.get_lines_text(start_line, line_count, out);
+    }
+}
+
 // ============================================================================
 // Tests for node identity.
 //

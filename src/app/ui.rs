@@ -450,7 +450,7 @@ impl App {
             frame.set_cursor_position(Position::new(cursor_x, cursor_y));
         }
 
-        let current_line = self.current_hard_line() + 1;
+        let current_line = self.active_document().current_hard_line() + 1;
         let current_col = self.active_viewport().line_column + 1;
         self.draw_footer(frame, footer_area, current_line, current_col);
 
@@ -893,10 +893,7 @@ impl App {
                 }
             }
         }
-        let dirty = self
-            .buffers
-            .get(self.active_document().buffer_id)
-            .is_some_and(|buffer| buffer.is_dirty());
+        let dirty = self.active_document().is_dirty();
         if dirty {
             crumbs.push(Span::styled(
                 "  ● unsaved",
@@ -998,11 +995,7 @@ impl App {
                 .bg(theme::BG_HEADER)
                 .add_modifier(Modifier::BOLD),
         ));
-        if self
-            .buffers
-            .get(self.active_document().buffer_id)
-            .is_some_and(|buffer| buffer.is_dirty())
-        {
+        if self.active_document().is_dirty() {
             left.push(Span::styled(
                 " ●",
                 Style::default()
@@ -1431,10 +1424,7 @@ impl App {
             } else {
                 name
             };
-            let dirty = self
-                .buffers
-                .get(doc.buffer_id)
-                .is_some_and(|buffer| buffer.is_dirty());
+            let dirty = doc.is_dirty();
             if idx == self.active_document {
                 spans.push(Span::styled(
                     "▌",
@@ -2771,7 +2761,7 @@ impl App {
     }
     fn editor_decoration_layers(&self) -> crate::render::DecorationLayers {
         let mut layers = crate::render::DecorationLayers::new();
-        let visible_start = self.visible_start_byte();
+        let visible_start = self.active_document().visible_start_byte();
         let visible_end =
             self.active_viewport().buffer_start_index + self.active_viewport().window_text.len();
         if !self.explorer.open {
@@ -2785,7 +2775,7 @@ impl App {
                 )]);
             }
         }
-        let query_range = self.query_range(visible_start);
+        let query_range = self.active_document().query_range(visible_start);
         if let Some(ref syntax) = self.active_file().syntax {
             layers.push_shared(syntax.highlight_range(self.active_buffer().text(), query_range));
         }
@@ -2869,27 +2859,9 @@ mod tests {
         // Dirty tab 1
         app.active_buffer_mut().insert_text(0, "x").unwrap();
         // Add a second dirty tab
-        let buf2_id = app.buffers.insert(crate::buffer::Buffer::editable(
-            "src/other.rs".to_string(),
-            "second\n",
-        ));
-        app.buffers
-            .get_mut(buf2_id)
-            .unwrap()
-            .insert_text(0, "y")
-            .unwrap();
-        let doc2 = {
-            let buffer = app.buffers.get(buf2_id).unwrap();
-            Document::new(
-                buf2_id,
-                buffer.text(),
-                "ysecond\n",
-                75,
-                19,
-                true,
-                "src/other.rs".to_string(),
-            )
-        };
+        let mut buf2 = crate::buffer::Buffer::editable("src/other.rs".to_string(), "second\n");
+        buf2.insert_text(0, "y").unwrap();
+        let doc2 = EditorDocument::new(buf2, "ysecond\n", 75, 19, true, "src/other.rs".to_string());
         app.documents.push(doc2);
         app.active_document_mut().mode = Mode::Exiting;
         assert_eq!(app.dirty_tab_count(), 2);
@@ -2916,7 +2888,7 @@ mod tests {
         );
 
         // When only 1 tab is dirty, keep singular wording
-        app.buffers.get_mut(buf2_id).unwrap().mark_clean();
+        app.documents[1].mark_clean();
         assert_eq!(app.dirty_tab_count(), 1);
         normal.draw(|frame| app.draw(frame)).unwrap();
         let singular_text = buffer_all_text(normal.backend().buffer());
@@ -3280,7 +3252,7 @@ mod tests {
         for (content, expected_row) in [("漢abc\n", " abc"), ("😀xy\n", " xy ")] {
             let mut app = ui_test_app(content, 20, 6);
             app.active_view_mut().wrap = false;
-            app.compute_line_starts_with_no_wrap();
+            app.active_document_mut().compute_line_starts_with_no_wrap();
             app.active_viewport_mut().start_of_line = 1;
 
             let gutter_rect = Rect::new(0, 0, 3, 2);

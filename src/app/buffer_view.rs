@@ -91,39 +91,18 @@ impl App {
         if self.active_viewport().render_lines.is_empty()
             && !(width_changed && self.active_view().wrap)
         {
-            self.refresh_content_for_current_visible_window();
+            self.active_document_mut()
+                .refresh_content_for_current_visible_window();
         }
 
         if width_changed && self.active_view().wrap {
-            self.active_viewport_mut()
-                .top_visible_line
-                .hard_line_info
-                .pos_into_render_lines = 0;
-            self.active_viewport_mut()
-                .top_visible_line
-                .pos_into_render_lines = 0;
-            self.active_viewport_mut().buffer_start_index = self
+            let top_hard_line = self
                 .active_viewport()
                 .top_visible_line
                 .hard_line_info
-                .start_idx_in_global_buf;
-            self.refresh_content_for_current_visible_window();
-            while self.active_view().cursor.index
-                >= self.active_viewport().buffer_start_index
-                    + self.active_viewport().window_text.len()
-                && self.has_more_hard_lines()
-            {
-                let prev_len = self.active_viewport().window_text.len();
-                self.request_more_lines();
-                if self.active_viewport().window_text.len() == prev_len {
-                    break;
-                }
-            }
-            if self.active_view().cursor.index >= self.active_viewport().buffer_start_index {
-                self.ensure_wrap_covers_offset(
-                    self.active_view().cursor.index - self.active_viewport().buffer_start_index,
-                );
-            }
+                .hard_line_no;
+            self.active_document_mut()
+                .reanchor_viewport_to_line(top_hard_line);
             self.compute_position_from_index_due_to_insertion();
         } else if height_changed && self.active_viewport().row_number >= self.active_view().height {
             self.compute_position_from_index_due_to_insertion();
@@ -133,26 +112,11 @@ impl App {
             self.compute_new_horizontal_start_line();
         }
 
-        while self.active_viewport().render_lines.len().saturating_sub(
-            self.active_viewport()
-                .top_visible_line
-                .pos_into_render_lines,
-        ) < self.active_view().height
-            && self.has_more_render_lines_available()
-        {
-            let prev_buffer_len = self.active_viewport().window_text.len();
-            let prev_render_len = self.active_viewport().render_lines.len();
-            self.fill_render_lines_for_viewport();
-            if self.active_viewport().window_text.len() == prev_buffer_len
-                && self.active_viewport().render_lines.len() == prev_render_len
-            {
-                break;
-            }
-        }
+        self.active_document_mut().fill_viewport_height();
     }
 
     pub(super) fn current_line_byte_range(&self) -> Range<usize> {
-        let line_no = self.current_hard_line();
+        let line_no = self.active_document().current_hard_line();
         let line_start = self
             .active_buffer()
             .tree()
@@ -184,7 +148,7 @@ impl App {
     }
 
     pub(super) fn delete_current_line(&mut self) {
-        let line_no = self.current_hard_line();
+        let line_no = self.active_document().current_hard_line();
         let total_lines = self.active_buffer().tree().get_line_feed_count() + 1;
         let line_range = self.current_line_byte_range();
         let mut yanked = String::new();
@@ -265,7 +229,7 @@ impl App {
         let yanked = std::mem::take(&mut self.active_document_mut().yank_buffer);
         if self.active_document().yank_is_linewise {
             let line_range = self.current_line_byte_range();
-            let line_no = self.current_hard_line();
+            let line_no = self.active_document().current_hard_line();
             let total_lines = self.active_buffer().tree().get_line_feed_count() + 1;
             let target_cursor = if line_no + 1 < total_lines {
                 self.insert(line_range.end, &yanked);
@@ -452,13 +416,13 @@ impl App {
             Motion::WordEnd => self.apply_word_motion(false, WordDirection::End, count),
             Motion::WordEndBig => self.apply_word_motion(true, WordDirection::End, count),
             Motion::ParagraphForward => {
-                let cur_line = self.current_hard_line();
+                let cur_line = self.active_document().current_hard_line();
                 let (target_line, target_offset) =
                     compute_paragraph_motion(self.active_buffer().tree(), cur_line, true, count);
                 self.jump_to_byte_offset(target_line, target_offset);
             }
             Motion::ParagraphBackward => {
-                let cur_line = self.current_hard_line();
+                let cur_line = self.active_document().current_hard_line();
                 let (target_line, target_offset) =
                     compute_paragraph_motion(self.active_buffer().tree(), cur_line, false, count);
                 self.jump_to_byte_offset(target_line, target_offset);
@@ -531,7 +495,8 @@ impl App {
                     },
                 };
                 self.active_viewport_mut().row_number = 0;
-                self.refresh_content_for_current_visible_window();
+                self.active_document_mut()
+                    .refresh_content_for_current_visible_window();
             }
             self.compute_next_line_col();
             self.compute_index_from_row_and_col();
@@ -663,19 +628,19 @@ impl App {
                         pos_into_render_lines: 0,
                     },
                 };
-                self.refresh_content_for_current_visible_window();
+                self.active_document_mut()
+                    .refresh_content_for_current_visible_window();
                 if target_sub_row > 0 {
                     let doc = &mut self.documents[self.active_document];
-                    let buf = self.buffers.get(doc.buffer_id).expect("tab buffer");
                     let target_render = target_sub_row + height + 1;
                     doc.viewport.process_wrap_until(
                         target_render,
                         width,
-                        buf.tree().get_tree_len(),
+                        doc.buffer.tree().get_tree_len(),
                     );
                     doc.viewport.top_visible_line.pos_into_render_lines =
                         target_sub_row.min(doc.viewport.render_lines.len().saturating_sub(1));
-                    self.fill_render_lines_for_viewport();
+                    doc.fill_render_lines_for_viewport();
                 }
             }
         }
@@ -701,7 +666,7 @@ impl App {
             .pos_into_render_lines = new_top;
         if matches!(line.line_type, LineType::Independent | LineType::End) {
             let hard_start_pos = if matches!(line.line_type, LineType::End) {
-                self.snap_to_hard_line_start(new_top)
+                self.active_document().snap_to_hard_line_start(new_top)
             } else {
                 new_top
             };
@@ -747,7 +712,7 @@ impl App {
                     + target_row
                     + 1;
                 if needed_render > self.active_viewport().render_lines.len() {
-                    self.fill_render_lines_for_viewport();
+                    self.active_document_mut().fill_render_lines_for_viewport();
                 }
                 let remaining = self.active_viewport().render_lines.len().saturating_sub(
                     self.active_viewport()
@@ -772,7 +737,8 @@ impl App {
                     },
                 };
                 self.active_viewport_mut().row_number = height - 1;
-                self.refresh_content_for_current_visible_window();
+                self.active_document_mut()
+                    .refresh_content_for_current_visible_window();
                 let remaining = self.active_viewport().render_lines.len();
                 if self.active_viewport().row_number >= remaining {
                     self.active_viewport_mut().row_number = remaining.saturating_sub(1);
@@ -810,10 +776,11 @@ impl App {
                 },
             };
             self.active_viewport_mut().row_number = 0;
-            self.refresh_content_for_current_visible_window();
-            while self.has_more_hard_lines() {
+            self.active_document_mut()
+                .refresh_content_for_current_visible_window();
+            while self.active_document().has_more_hard_lines() {
                 let prev_len = self.active_viewport().window_text.len();
-                self.request_more_lines();
+                self.active_document_mut().request_more_lines();
                 if self.active_viewport().window_text.len() == prev_len {
                     break;
                 }
@@ -833,7 +800,7 @@ impl App {
                         hard_line_no += 1;
                     }
                 }
-                let hard_start_pos = self.snap_to_hard_line_start(target_top);
+                let hard_start_pos = self.active_document().snap_to_hard_line_start(target_top);
                 let hard_start_buf = self
                     .active_buffer()
                     .tree()
@@ -870,8 +837,8 @@ impl App {
                     .pos_into_render_lines;
                 if pos + height < self.active_viewport().render_lines.len() {
                     self.step_top_visible_down_buffered();
-                } else if self.has_more_render_lines_available() {
-                    self.fill_render_lines_for_viewport();
+                } else if self.active_document().has_more_render_lines_available() {
+                    self.active_document_mut().fill_render_lines_for_viewport();
                     if pos + height < self.active_viewport().render_lines.len() {
                         self.step_top_visible_down_buffered();
                     } else {
@@ -896,7 +863,8 @@ impl App {
                                 pos_into_render_lines: 0,
                             },
                         };
-                        self.refresh_content_for_current_visible_window();
+                        self.active_document_mut()
+                            .refresh_content_for_current_visible_window();
                         if offset.saturating_sub(start_scan_offset) >= MAX_SCAN_BYTES {
                             let rem_steps = steps - step_idx - 1;
                             if rem_steps > 0 {
@@ -922,7 +890,8 @@ impl App {
                                     },
                                 };
                                 self.active_viewport_mut().row_number = 0;
-                                self.refresh_content_for_current_visible_window();
+                                self.active_document_mut()
+                                    .refresh_content_for_current_visible_window();
                             }
                             break;
                         }
@@ -1122,7 +1091,8 @@ impl App {
                         vp.top_visible_line.hard_line_info.start_idx_in_global_buf = new_offset;
                         vp.top_visible_line.hard_line_info.pos_into_render_lines = 0;
                     }
-                    self.refresh_content_for_current_visible_window();
+                    self.active_document_mut()
+                        .refresh_content_for_current_visible_window();
                     if self
                         .active_viewport()
                         .render_lines
@@ -1170,8 +1140,8 @@ impl App {
                 self.step_top_visible_down_buffered();
                 self.compute_next_line_col();
                 self.compute_index_from_row_and_col();
-            } else if self.has_more_render_lines_available() {
-                self.fill_render_lines_for_viewport();
+            } else if self.active_document().has_more_render_lines_available() {
+                self.active_document_mut().fill_render_lines_for_viewport();
                 if pos.saturating_add(height) < self.active_viewport().render_lines.len() {
                     self.step_top_visible_down_buffered();
                     self.compute_next_line_col();
@@ -1275,7 +1245,8 @@ impl App {
     }
     fn ensure_render_lines_non_empty(&mut self) -> bool {
         if self.active_viewport().render_lines.is_empty() {
-            self.refresh_content_for_current_visible_window();
+            self.active_document_mut()
+                .refresh_content_for_current_visible_window();
             if self.active_viewport().render_lines.is_empty() {
                 self.active_viewport_mut().row_number = 0;
                 self.active_viewport_mut().line_column = 0;
@@ -1287,12 +1258,10 @@ impl App {
     }
 
     fn ensure_wrap_covers_cursor(&mut self) {
-        if self.active_view().wrap
-            && self.active_view().cursor.index >= self.active_viewport().buffer_start_index
-        {
-            self.ensure_wrap_covers_offset(
-                self.active_view().cursor.index - self.active_viewport().buffer_start_index,
-            );
+        let doc = self.active_document_mut();
+        if doc.view.wrap && doc.view.cursor.index >= doc.viewport.buffer_start_index {
+            let relative_offset = doc.view.cursor.index - doc.viewport.buffer_start_index;
+            doc.ensure_wrap_covers_offset(relative_offset);
         }
     }
 
@@ -1373,7 +1342,7 @@ impl App {
                 .active_buffer()
                 .tree()
                 .get_start_offset_of_a_line(new_hard_line_no);
-            let snapped_pos = self.snap_to_hard_line_start(new_top);
+            let snapped_pos = self.active_document().snap_to_hard_line_start(new_top);
             let vp = self.active_viewport_mut();
             vp.top_visible_line.pos_into_render_lines = new_top;
             vp.top_visible_line.hard_line_info.hard_line_no = new_hard_line_no;
@@ -1383,7 +1352,7 @@ impl App {
             vp.top_visible_line.hard_line_info.start_idx_in_global_buf = new_start_idx;
             vp.top_visible_line.hard_line_info.pos_into_render_lines = snapped_pos;
             vp.row_number = 0;
-            self.fill_render_lines_for_viewport();
+            self.active_document_mut().fill_render_lines_for_viewport();
         }
         self.active_view_mut().cursor.col_hint = self.active_viewport().line_column;
     }
@@ -1464,7 +1433,7 @@ impl App {
                     LineType::Between | LineType::End => {}
                 }
             }
-            i = self.snap_to_hard_line_start(i);
+            i = self.active_document().snap_to_hard_line_start(i);
             let old_hard_line_no = self
                 .active_viewport()
                 .top_visible_line
@@ -1535,108 +1504,6 @@ impl App {
     }
 }
 
-impl App {
-    pub(super) fn snap_to_hard_line_start(&self, i: usize) -> usize {
-        self.active_viewport().snap_to_hard_line_start(i)
-    }
-    pub(super) fn current_hard_line(&self) -> usize {
-        self.active_viewport().current_hard_line()
-    }
-    pub(super) fn prev_byte_is_cr(&self, index: usize) -> bool {
-        index.checked_sub(1).and_then(|i| {
-            self.active_buffer()
-                .tree()
-                .get_bytes_starting_at(i)
-                .first()
-                .copied()
-        }) == Some(b'\r')
-    }
-    #[cfg(test)]
-    pub(super) fn compute_line_starts_with_no_wrap(&mut self) {
-        let doc = &mut self.documents[self.active_document];
-        let buffer = self.buffers.get(doc.buffer_id).expect("tab buffer");
-        doc.viewport.compute_line_starts_with_no_wrap(buffer.tree());
-    }
-    #[cfg(test)]
-    pub(super) fn compute_line_starts_with_wrap(&mut self) {
-        let doc = &mut self.documents[self.active_document];
-        let width = doc.view.width;
-        let buffer = self.buffers.get(doc.buffer_id).expect("tab buffer");
-        doc.viewport
-            .compute_line_starts_with_wrap(buffer.tree(), width);
-    }
-    pub(super) fn refresh_content_for_current_visible_window(&mut self) {
-        let doc = &mut self.documents[self.active_document];
-        let width = doc.view.width;
-        let height = doc.view.height;
-        let wrap = doc.view.wrap;
-        let buffer = self.buffers.get(doc.buffer_id).expect("tab buffer");
-        doc.viewport
-            .refresh_content_for_current_visible_window(buffer.tree(), width, height, wrap);
-    }
-    pub(super) fn refresh_to_append_content(&mut self, new_hard_lines_created: usize) {
-        let doc = &mut self.documents[self.active_document];
-        let width = doc.view.width;
-        let height = doc.view.height;
-        let wrap = doc.view.wrap;
-        let cursor = doc.view.cursor.index;
-        let buffer = self.buffers.get(doc.buffer_id).expect("tab buffer");
-        doc.viewport.refresh_to_append_content(
-            buffer.tree(),
-            new_hard_lines_created,
-            width,
-            height,
-            wrap,
-            cursor,
-        );
-    }
-    pub(super) fn visible_start_byte(&self) -> usize {
-        self.active_viewport().visible_start_byte()
-    }
-    pub(super) fn query_range(&self, start: usize) -> Range<usize> {
-        self.active_viewport().query_range(
-            start,
-            self.active_buffer().tree().get_tree_len(),
-            self.active_view().height,
-        )
-    }
-    pub(super) fn has_more_hard_lines(&self) -> bool {
-        self.active_viewport()
-            .has_more_hard_lines(self.active_buffer().tree())
-    }
-    pub(super) fn has_more_render_lines_available(&self) -> bool {
-        self.active_viewport()
-            .has_more_render_lines_available(self.active_buffer().tree(), self.active_view().wrap)
-    }
-    pub(super) fn ensure_wrap_covers_offset(&mut self, relative_offset: usize) {
-        let doc = &mut self.documents[self.active_document];
-        let width = doc.view.width;
-        let height = doc.view.height;
-        let buffer = self.buffers.get(doc.buffer_id).expect("tab buffer");
-        let text_len = buffer.tree().get_tree_len();
-        doc.viewport
-            .ensure_wrap_covers_offset(relative_offset, width, height, text_len);
-    }
-    pub(super) fn fill_render_lines_for_viewport(&mut self) {
-        let doc = &mut self.documents[self.active_document];
-        let width = doc.view.width;
-        let height = doc.view.height;
-        let wrap = doc.view.wrap;
-        let buffer = self.buffers.get(doc.buffer_id).expect("tab buffer");
-        doc.viewport
-            .fill_render_lines_for_viewport(buffer.tree(), width, height, wrap);
-    }
-    pub(super) fn request_more_lines(&mut self) {
-        let doc = &mut self.documents[self.active_document];
-        let width = doc.view.width;
-        let height = doc.view.height;
-        let wrap = doc.view.wrap;
-        let buffer = self.buffers.get(doc.buffer_id).expect("tab buffer");
-        doc.viewport
-            .request_more_lines(buffer.tree(), width, height, wrap);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1647,9 +1514,9 @@ mod tests {
         let (_tx, rx) = mpsc::channel();
         let mut app = App::new(content, width, height, wrap, "test.txt".to_string(), rx);
         if wrap {
-            app.compute_line_starts_with_wrap();
+            app.active_document_mut().compute_line_starts_with_wrap();
         } else {
-            app.compute_line_starts_with_no_wrap();
+            app.active_document_mut().compute_line_starts_with_no_wrap();
         }
         app
     }
@@ -1739,7 +1606,7 @@ mod tests {
         let mut app = app_with("abc\n\ndef", 40, 10, false);
         press(&mut app, KeyCode::Char('j'));
         assert_eq!(app.active_view().cursor.index, 4);
-        assert_eq!(app.current_hard_line(), 1);
+        assert_eq!(app.active_document().current_hard_line(), 1);
 
         for key in ['0', '$', '^'] {
             press(&mut app, KeyCode::Char(key));
@@ -1748,7 +1615,7 @@ mod tests {
                 4,
                 "pressing '{key}' on empty line must not advance past '\\n'"
             );
-            assert_eq!(app.current_hard_line(), 1);
+            assert_eq!(app.active_document().current_hard_line(), 1);
         }
 
         press(&mut app, KeyCode::Char('i'));
@@ -1779,23 +1646,23 @@ mod tests {
 
         // Down onto shorter line 1 ("ef\n", bytes 5..8): cursor must land at EOL (index 7), NOT 8.
         press(&mut app, KeyCode::Down);
-        assert_eq!(app.current_hard_line(), 1);
+        assert_eq!(app.active_document().current_hard_line(), 1);
         assert_eq!(app.active_view().cursor.index, 7);
         assert_eq!(app.active_viewport().line_column, 2);
 
         // Down onto line 2 ("ghij", bytes 8..12): cursor lands at col 4 (index 12).
         press(&mut app, KeyCode::Down);
-        assert_eq!(app.current_hard_line(), 2);
+        assert_eq!(app.active_document().current_hard_line(), 2);
         assert_eq!(app.active_view().cursor.index, 12);
 
         // Up back onto line 1 ("ef\n"): cursor must stay at index 7 (before '\n'), NOT 8.
         press(&mut app, KeyCode::Up);
-        assert_eq!(app.current_hard_line(), 1);
+        assert_eq!(app.active_document().current_hard_line(), 1);
         assert_eq!(app.active_view().cursor.index, 7);
 
         // Up back onto line 0 ("abcd\n"): cursor must land at index 4 (before '\n'), NOT 5.
         press(&mut app, KeyCode::Up);
-        assert_eq!(app.current_hard_line(), 0);
+        assert_eq!(app.active_document().current_hard_line(), 0);
         assert_eq!(app.active_view().cursor.index, 4);
     }
 
@@ -1808,12 +1675,12 @@ mod tests {
         for _ in 0..23 {
             press(&mut app, KeyCode::Char('j'));
         }
-        assert_eq!(app.current_hard_line(), 23);
+        assert_eq!(app.active_document().current_hard_line(), 23);
         assert_eq!(app.active_viewport().row_number, 23);
 
         // Open a new line below at the bottom visible row (triggers row_number >= height).
         press(&mut app, KeyCode::Char('o'));
-        assert_eq!(app.current_hard_line(), 24);
+        assert_eq!(app.active_document().current_hard_line(), 24);
         assert_eq!(app.active_viewport().row_number, 0);
 
         // Viewport should have fetched lines below row 0 and preserved the invariant
@@ -1840,7 +1707,7 @@ mod tests {
         app.active_file_mut().file_path.clear();
         press(&mut app, KeyCode::Esc);
         press(&mut app, KeyCode::Char('j'));
-        assert_eq!(app.current_hard_line(), 25);
+        assert_eq!(app.active_document().current_hard_line(), 25);
         let (_, line_text, _) = app.current_line_parts();
         assert_eq!(line_text, "line-24\n");
 
@@ -1852,9 +1719,9 @@ mod tests {
         press(&mut app2, KeyCode::Char('$'));
         press(&mut app2, KeyCode::Char('a'));
         press(&mut app2, KeyCode::Enter);
-        assert_eq!(app2.current_hard_line(), 24);
+        assert_eq!(app2.active_document().current_hard_line(), 24);
         press(&mut app2, KeyCode::Down);
-        assert_eq!(app2.current_hard_line(), 25);
+        assert_eq!(app2.active_document().current_hard_line(), 25);
         let (_, line_text2, _) = app2.current_line_parts();
         assert_eq!(line_text2, "line-24\n");
     }
@@ -1915,7 +1782,7 @@ mod tests {
         type_chars(&mut app, "yy");
         press(&mut app, KeyCode::Char('p'));
         assert_eq!(buffer_text(&app), "first\nsecond\nsecond");
-        assert_eq!(app.current_hard_line(), 2);
+        assert_eq!(app.active_document().current_hard_line(), 2);
         assert_eq!(app.active_view().cursor.index, 13);
 
         // Linewise p at bottom visible row where `insert` scrolls past target cursor.
@@ -1925,9 +1792,9 @@ mod tests {
         for _ in 0..4 {
             press(&mut scroll_app, KeyCode::Char('j'));
         }
-        assert_eq!(scroll_app.current_hard_line(), 4);
+        assert_eq!(scroll_app.active_document().current_hard_line(), 4);
         press(&mut scroll_app, KeyCode::Char('p'));
-        assert_eq!(scroll_app.current_hard_line(), 5);
+        assert_eq!(scroll_app.active_document().current_hard_line(), 5);
         let (_, pasted_line, rel) = scroll_app.current_line_parts();
         assert_eq!(pasted_line, "row00\n");
         assert_eq!(rel, 0);
@@ -1942,7 +1809,7 @@ mod tests {
         assert_eq!(empty_app.active_view().cursor.index, 4);
         press(&mut empty_app, KeyCode::Char('p'));
         assert_eq!(buffer_text(&empty_app), "abc\na\ndef");
-        assert_eq!(empty_app.current_hard_line(), 1);
+        assert_eq!(empty_app.active_document().current_hard_line(), 1);
         assert_eq!(empty_app.active_view().cursor.index, 4);
 
         // Charwise p on a CRLF empty line must also paste on that empty line.
@@ -1953,7 +1820,7 @@ mod tests {
         assert_eq!(crlf_app.active_view().cursor.index, 5);
         press(&mut crlf_app, KeyCode::Char('p'));
         assert_eq!(buffer_text(&crlf_app), "abc\r\na\r\ndef");
-        assert_eq!(crlf_app.current_hard_line(), 1);
+        assert_eq!(crlf_app.active_document().current_hard_line(), 1);
         assert_eq!(crlf_app.active_view().cursor.index, 5);
     }
 
@@ -1974,11 +1841,12 @@ mod tests {
             },
         };
         app.active_viewport_mut().row_number = 0;
-        app.refresh_content_for_current_visible_window();
+        app.active_document_mut()
+            .refresh_content_for_current_visible_window();
 
         // Moving up 2 rows from line 5 must land on line 3 (not line 4!).
         app.move_up_steps(2);
-        assert_eq!(app.current_hard_line(), 3);
+        assert_eq!(app.active_document().current_hard_line(), 3);
         assert_eq!(
             app.active_viewport()
                 .top_visible_line
@@ -1993,7 +1861,7 @@ mod tests {
         let big: String = (0..500).map(|i| format!("line-{i:04}-payload\n")).collect();
         let mut big_app = app_with(&big, 20, 10, true);
         big_app.move_down_steps(10_000_000);
-        assert_eq!(big_app.current_hard_line(), 500);
+        assert_eq!(big_app.active_document().current_hard_line(), 500);
         assert_eq!(big_app.active_view().cursor.index, big.len());
         assert!(
             big_app.active_viewport().window_text.len() < big.len() / 2,
@@ -2001,7 +1869,7 @@ mod tests {
         );
 
         big_app.move_up_steps(10_000_000);
-        assert_eq!(big_app.current_hard_line(), 0);
+        assert_eq!(big_app.active_document().current_hard_line(), 0);
         assert_eq!(big_app.active_view().cursor.index, 0);
     }
 
@@ -2023,7 +1891,7 @@ mod tests {
         for wrap in [false, true] {
             let mut app = app_with("a\nb\n", 20, 1, wrap);
             app.move_down();
-            assert_eq!(app.current_hard_line(), 1, "wrap={wrap}");
+            assert_eq!(app.active_document().current_hard_line(), 1, "wrap={wrap}");
             assert_eq!(app.active_view().cursor.index, 2, "wrap={wrap}");
 
             app.move_down();
@@ -2036,7 +1904,7 @@ mod tests {
                 top.hard_line_info.start_idx_in_global_buf, 4,
                 "start_idx_in_global_buf must track trailing EOF offset (wrap={wrap})"
             );
-            assert_eq!(app.current_hard_line(), 2, "wrap={wrap}");
+            assert_eq!(app.active_document().current_hard_line(), 2, "wrap={wrap}");
             assert_eq!(app.active_view().cursor.index, 4, "wrap={wrap}");
             assert_eq!(
                 app.active_viewport().render_lines[top.pos_into_render_lines].line_type,
@@ -2045,7 +1913,7 @@ mod tests {
             );
 
             app.move_up();
-            assert_eq!(app.current_hard_line(), 1, "wrap={wrap}");
+            assert_eq!(app.active_document().current_hard_line(), 1, "wrap={wrap}");
             assert_eq!(app.active_view().cursor.index, 2, "wrap={wrap}");
         }
     }
