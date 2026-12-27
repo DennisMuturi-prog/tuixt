@@ -43,12 +43,15 @@ use unicode_truncate::UnicodeTruncateStr;
 use url::Url;
 
 use document::EditorDocument;
+use explorer::FileExplorer;
 use file_state::FileState;
+use init_screen::InitScreenState;
 use lsp_client::{CursorPlacement, DiagnosticDirection};
 use tabs::OpenMode;
 
 use crate::{
     buffer::{Buffer, BufferId},
+    fs::{RealFs, WorkspaceFs},
     language::Language,
     lsp::{LspEvent, LspHandle, LspProgressKind, LspRequestKind, ToLspMessage, path_to_uri},
     surface::{FloatingPane, PaneKeyOutcome},
@@ -103,6 +106,7 @@ pub struct App {
     next_lsp_session_id: u64,
     lsp_session: Option<ActiveLspSession>,
     stopping_lsp_threads: Vec<std::thread::JoinHandle<()>>,
+    fs: Box<dyn WorkspaceFs>,
     explorer: FileExplorer,
     init_screen: InitScreenState,
     close_tab_confirm: bool,
@@ -336,53 +340,6 @@ enum Screen {
     Editor,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum InitInputMode {
-    NewFile,
-    OpenFile,
-}
-
-#[derive(Default)]
-struct InitScreenState {
-    selected: usize,
-    input_mode: Option<InitInputMode>,
-    input: String,
-    error: Option<String>,
-    leader: LeaderToggle,
-}
-
-struct ExplorerRow {
-    path: PathBuf,
-    name: String,
-    depth: usize,
-    is_dir: bool,
-    expanded: bool,
-}
-
-struct FileExplorer {
-    open: bool,
-    root: PathBuf,
-    rows: Vec<ExplorerRow>,
-    selected: usize,
-    expanded: std::collections::HashSet<PathBuf>,
-    error: Option<String>,
-    leader: LeaderToggle,
-}
-
-impl Default for FileExplorer {
-    fn default() -> Self {
-        Self {
-            open: false,
-            root: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
-            rows: Vec::new(),
-            selected: 0,
-            expanded: std::collections::HashSet::new(),
-            error: None,
-            leader: LeaderToggle::default(),
-        }
-    }
-}
-
 const LOG_REDRAW_INTERVAL: Duration = Duration::from_millis(50);
 const DOC_LOADING_DELAY: Duration = Duration::from_millis(120);
 const SERVER_LOG_TTL: Duration = Duration::from_secs(5);
@@ -529,6 +486,7 @@ impl App {
             next_lsp_session_id: 0,
             lsp_session: None,
             stopping_lsp_threads: Vec::new(),
+            fs: Box::new(RealFs),
             explorer: FileExplorer::default(),
             init_screen: InitScreenState::default(),
             close_tab_confirm: false,
@@ -561,11 +519,16 @@ impl App {
             next_lsp_session_id: 0,
             lsp_session: None,
             stopping_lsp_threads: Vec::new(),
+            fs: Box::new(RealFs),
             explorer: FileExplorer::default(),
             init_screen: InitScreenState::default(),
             close_tab_confirm: false,
             last_cursor_style: None,
         }
+    }
+
+    pub fn set_fs(&mut self, fs: Box<dyn WorkspaceFs>) {
+        self.fs = fs;
     }
 
     fn shutdown_all_lsp(&mut self) {
@@ -681,12 +644,9 @@ impl App {
             UIEvent::KeyPressEvent(key_event) => self.handle_key_event(key_event),
             UIEvent::PasteEvent(pasted_string) => match self.focus_target() {
                 FocusTarget::InitInput => {
-                    let sanitized = sanitize_single_line_paste(&pasted_string);
-                    if sanitized.is_empty() {
+                    if !self.init_screen.handle_paste(&pasted_string) {
                         return Ok(EventRedrawKind::None);
                     }
-                    self.init_screen.input.push_str(&sanitized);
-                    self.init_screen.error = None;
                 }
                 FocusTarget::EditorSearch => {
                     let sanitized = sanitize_single_line_paste(&pasted_string);
@@ -1326,6 +1286,7 @@ mod tests;
 
 #[cfg(test)]
 mod event_routing_tests {
+    use super::init_screen::InitInputMode;
     use super::*;
     use std::sync::mpsc;
 
@@ -1706,12 +1667,12 @@ mod event_routing_tests {
         let (_tx, rx) = mpsc::channel();
         let mut init_app = App::new_init(80, 24, rx);
         init_app.init_screen.input_mode = Some(InitInputMode::OpenFile);
-        init_app.init_screen.error = Some("previous error".to_string());
+        init_app.init_screen.set_error("previous error".to_string());
         init_app
             .process_ui_event(UIEvent::PasteEvent("/tmp/hello.rs\r\n".to_string()))
             .unwrap();
-        assert_eq!(init_app.init_screen.input, "/tmp/hello.rs");
-        assert!(init_app.init_screen.error.is_none());
+        assert_eq!(init_app.init_screen.input(), "/tmp/hello.rs");
+        assert!(init_app.init_screen.error().is_none());
     }
 
     #[test]

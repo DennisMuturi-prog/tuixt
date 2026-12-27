@@ -1,5 +1,6 @@
 pub mod app;
 pub mod buffer;
+pub mod fs;
 pub mod language;
 pub mod lsp;
 pub mod piece_tree;

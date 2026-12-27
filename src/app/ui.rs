@@ -788,12 +788,12 @@ impl App {
                         area.width.saturating_sub(explorer_width),
                         area.height,
                     );
-                    self.draw_file_explorer(frame, exp_rect);
-                    self.draw_init_screen(frame, init_rect);
+                    self.explorer.draw(frame, exp_rect);
+                    self.init_screen.draw(frame, init_rect);
                     return;
                 }
             }
-            self.draw_init_screen(frame, area);
+            self.init_screen.draw(frame, area);
             return;
         }
 
@@ -801,7 +801,7 @@ impl App {
         let layout = self.editor_layout(area);
         self.draw_top_bar(frame, layout.top);
         if let Some(exp_area) = layout.explorer {
-            self.draw_file_explorer(frame, exp_area);
+            self.explorer.draw(frame, exp_area);
         }
 
         let empty_layers = crate::render::DecorationLayers::new();

@@ -1,17 +1,15 @@
-use std::{fs, io, path::PathBuf};
+use std::{io, path::PathBuf};
 
 use crossterm::event::{KeyCode, KeyEvent};
 
 use super::*;
 
-fn resolve_path(path: &str) -> PathBuf {
+fn resolve_path(fs: &dyn WorkspaceFs, path: &str) -> PathBuf {
     let path = PathBuf::from(path);
     if path.is_absolute() {
         path
     } else {
-        std::env::current_dir()
-            .map(|cwd| cwd.join(&path))
-            .unwrap_or(path)
+        fs.current_dir().map(|cwd| cwd.join(&path)).unwrap_or(path)
     }
 }
 
@@ -21,9 +19,9 @@ pub(super) enum OpenMode {
     CreateIfMissing,
 }
 
-pub(super) fn file_identity(path: &str) -> PathBuf {
-    let abs = resolve_path(path);
-    fs::canonicalize(&abs).unwrap_or(abs)
+fn file_identity(fs: &dyn WorkspaceFs, path: &str) -> PathBuf {
+    let abs = resolve_path(fs, path);
+    fs.canonicalize(&abs).unwrap_or(abs)
 }
 
 impl App {
@@ -68,7 +66,7 @@ impl App {
                 return;
             };
             let start = if file_path.is_empty() {
-                std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+                self.fs.current_dir().unwrap_or_else(|_| PathBuf::from("."))
             } else {
                 PathBuf::from(file_path)
             };
@@ -197,7 +195,8 @@ impl App {
 
     fn find_tab_by_identity(&self, identity: &std::path::Path) -> Option<usize> {
         self.documents.iter().position(|doc| {
-            !doc.file.file_path.is_empty() && file_identity(&doc.file.file_path) == *identity
+            !doc.file.file_path.is_empty()
+                && file_identity(&*self.fs, &doc.file.file_path) == *identity
         })
     }
 
@@ -209,19 +208,19 @@ impl App {
             ));
         }
         let disk_path = PathBuf::from(path);
-        if disk_path.is_dir() {
+        if self.fs.is_dir(&disk_path) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "path is a directory",
             ));
         }
-        let identity = file_identity(path);
+        let identity = file_identity(&*self.fs, path);
         if let Some(existing) = self.find_tab_by_identity(&identity) {
             self.switch_tab(existing);
             return Ok(());
         }
         let create_if_missing = matches!(mode, OpenMode::CreateIfMissing);
-        let content = match fs::read_to_string(&disk_path) {
+        let content = match self.fs.read_to_string(&disk_path) {
             Ok(content) => content,
             Err(err) if err.kind() == io::ErrorKind::NotFound && create_if_missing => String::new(),
             Err(err) => return Err(err),
@@ -301,10 +300,8 @@ impl App {
             self.stop_lsp();
             self.screen = Screen::Init;
             self.active_document = 0;
-            self.explorer.open = false;
-            self.explorer.rows.clear();
-            self.explorer.leader.clear();
-            self.init_screen = InitScreenState::default();
+            self.explorer.reset();
+            self.init_screen.reset();
             return;
         }
         self.active_document = removed.min(self.documents.len() - 1);
@@ -835,7 +832,7 @@ mod tests {
     fn open_file_in_tab_dot_with_unnamed_tab_rejects_directory() {
         let (_tx, rx) = mpsc::channel();
         let mut app = App::new("scratch\n", 80, 24, true, String::new(), rx);
-        let cwd_identity = file_identity(".");
+        let cwd_identity = file_identity(&*app.fs, ".");
         assert_eq!(app.find_tab_by_identity(&cwd_identity), None);
 
         let err = app

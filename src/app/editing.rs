@@ -1,9 +1,4 @@
-use std::{
-    fs, io,
-    ops::Range,
-    path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
-};
+use std::{io, ops::Range, path::Path};
 
 use super::*;
 use crate::{
@@ -12,8 +7,6 @@ use crate::{
     view::TextEditorLine,
 };
 
-/// Maximum symlink traversal depth when resolving a dangling symlink save target.
-const SYMLINK_MAX_DEPTH: usize = 40;
 /// Maximum visible rows in completion and code-action popups.
 const POPUP_MAX_VISIBLE: usize = 10;
 /// Display column width of a tab stop.
@@ -40,8 +33,6 @@ enum MessageResponse {
     Dismiss,
     Select(usize),
 }
-
-static SAVE_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn has_ctrl_or_alt(key: &event::KeyEvent) -> bool {
     key.modifiers
@@ -76,44 +67,6 @@ fn split_line_ending(line: &str) -> (&str, &str) {
     }
 }
 
-fn resolve_write_target(target: &Path) -> io::Result<PathBuf> {
-    let meta = match fs::symlink_metadata(target) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(target.to_path_buf()),
-        Err(err) => return Err(err),
-    };
-    if !meta.file_type().is_symlink() {
-        return Ok(target.to_path_buf());
-    }
-    match fs::canonicalize(target) {
-        Ok(resolved) => Ok(resolved),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            let mut current = target.to_path_buf();
-            for _ in 0..SYMLINK_MAX_DEPTH {
-                let m = match fs::symlink_metadata(&current) {
-                    Ok(m) => m,
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(current),
-                    Err(err) => return Err(err),
-                };
-                if !m.file_type().is_symlink() {
-                    return Ok(current);
-                }
-                let link_dest = fs::read_link(&current)?;
-                current = if link_dest.is_absolute() {
-                    link_dest
-                } else {
-                    current
-                        .parent()
-                        .map(|p| p.join(&link_dest))
-                        .unwrap_or(link_dest)
-                };
-            }
-            Err(io::Error::other("too many levels of symbolic links"))
-        }
-        Err(err) => Err(err),
-    }
-}
-
 impl App {
     pub(super) fn dirty_tab_count(&self) -> usize {
         self.documents.iter().filter(|doc| doc.is_dirty()).count()
@@ -143,55 +96,7 @@ impl App {
             content
         };
 
-        let target = Path::new(&file_path);
-        let write_target = resolve_write_target(target)?;
-        let existing_perms = match fs::metadata(&write_target) {
-            Ok(m) => Some(m.permissions()),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
-            Err(err) => return Err(err),
-        };
-
-        let seq = SAVE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp_name = format!(
-            ".{}.tuixt-tmp-{}-{}",
-            write_target
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("file"),
-            std::process::id(),
-            seq
-        );
-        let tmp_path = write_target.with_file_name(tmp_name);
-
-        let write_result = (|| -> io::Result<()> {
-            use std::io::Write;
-            let mut opts = fs::OpenOptions::new();
-            opts.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-                if let Some(ref perms) = existing_perms {
-                    // Create with restrictive bits immediately so sensitive files
-                    // (e.g. 0600) are never momentarily world-readable.
-                    opts.mode(perms.mode() & 0o777);
-                }
-            }
-            let mut file = opts.open(&tmp_path)?;
-            file.write_all(content.as_bytes())?;
-            file.flush()?;
-            if let Some(ref perms) = existing_perms {
-                // Apply exact permissions (unaffected by process umask, preserving +x etc.)
-                // before atomically renaming into place.
-                file.set_permissions(perms.clone())?;
-            }
-            drop(file);
-            fs::rename(&tmp_path, &write_target)
-        })();
-
-        if let Err(err) = write_result {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(err);
-        }
+        self.fs.write_atomic(Path::new(&file_path), &content)?;
 
         if let Some(doc) = self.documents.get_mut(tab_idx) {
             doc.mark_clean();
@@ -2733,7 +2638,7 @@ mod tests {
     #[test]
     fn visual_ctrl_r_and_change_clear_visual_anchor_safely() {
         let mut app = test_app("héllo world\n");
-        app.active_file_mut().file_path.clear();
+        app.set_fs(Box::new(crate::fs::MemoryFs::new()));
         // Create a redo entry that replaces ASCII with multibyte text.
         app.insert(0, "🦀");
         app.undo();

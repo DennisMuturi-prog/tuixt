@@ -1,4 +1,8 @@
-use std::{borrow::Cow, collections::HashSet, fs, path::Path};
+use std::{
+    borrow::Cow,
+    collections::HashSet,
+    path::{Path, PathBuf},
+};
 
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
@@ -11,12 +15,39 @@ use ratatui::{
 use unicode_truncate::UnicodeTruncateStr;
 use unicode_width::UnicodeWidthStr;
 
-use super::{tabs::OpenMode, *};
+use super::{App, LeaderToggle, MessageType, spaces, tabs::OpenMode, theme};
+use crate::fs::WorkspaceFs;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ExplorerMove {
     Next,
     Prev,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum ExplorerAction {
+    None,
+    Close,
+    OpenFile(PathBuf),
+}
+
+pub(super) struct ExplorerRow {
+    pub(super) path: PathBuf,
+    pub(super) name: String,
+    depth: usize,
+    is_dir: bool,
+    expanded: bool,
+}
+
+#[derive(Default)]
+pub(super) struct FileExplorer {
+    pub(super) open: bool,
+    pub(super) root: PathBuf,
+    pub(super) rows: Vec<ExplorerRow>,
+    selected: usize,
+    expanded: HashSet<PathBuf>,
+    error: Option<String>,
+    leader: LeaderToggle,
 }
 
 struct ExplorerScan {
@@ -26,11 +57,13 @@ struct ExplorerScan {
 }
 
 fn collect_explorer_rows(
+    fs: &dyn WorkspaceFs,
     root: &Path,
     expanded: &HashSet<PathBuf>,
     probe_dir: Option<&Path>,
 ) -> ExplorerScan {
     struct Collector<'a> {
+        fs: &'a dyn WorkspaceFs,
         expanded: &'a HashSet<PathBuf>,
         probe_dir: Option<&'a Path>,
         ancestors: HashSet<PathBuf>,
@@ -41,42 +74,33 @@ fn collect_explorer_rows(
 
     impl Collector<'_> {
         fn visit(&mut self, dir: &Path, depth: usize) {
-            let canonical = fs::canonicalize(dir).ok();
+            let canonical = self.fs.canonicalize(dir).ok();
             if let Some(ref canon) = canonical
                 && !self.ancestors.insert(canon.clone())
             {
                 return;
             }
-            let read_dir_res = fs::read_dir(dir);
+            let read_dir_res = self.fs.read_dir(dir);
             if self.probe_dir == Some(dir) {
                 self.probe_ok = Some(read_dir_res.is_ok());
             }
             match read_dir_res {
-                Ok(read_dir) => {
-                    let mut entries = Vec::new();
-                    for entry_res in read_dir {
-                        match entry_res {
-                            Ok(entry) => {
-                                let path = entry.path();
-                                let is_dir =
-                                    fs::metadata(&path).map(|m| m.is_dir()).unwrap_or(false);
-                                let name = entry.file_name().to_string_lossy().into_owned();
-                                let sort_key = name.to_lowercase();
-                                entries.push((path, name, is_dir, sort_key));
-                            }
-                            Err(err) => {
-                                if self.error.is_none() {
-                                    self.error = Some(format!("Read dir failed: {err}"));
-                                }
-                            }
-                        }
-                    }
-                    entries.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.3.cmp(&b.3)));
-                    for (path, name, is_dir, _) in entries {
-                        let is_expanded = is_dir && self.expanded.contains(&path);
+                Ok(dir_entries) => {
+                    let mut entries: Vec<_> = dir_entries
+                        .into_iter()
+                        .map(|entry| {
+                            let sort_key = entry.name.to_lowercase();
+                            (entry, sort_key)
+                        })
+                        .collect();
+                    entries.sort_by(|a, b| b.0.is_dir.cmp(&a.0.is_dir).then_with(|| a.1.cmp(&b.1)));
+                    for (entry, _) in entries {
+                        let is_expanded = entry.is_dir && self.expanded.contains(&entry.path);
+                        let path = entry.path;
+                        let is_dir = entry.is_dir;
                         self.rows.push(ExplorerRow {
                             path: path.clone(),
-                            name,
+                            name: entry.name,
                             depth,
                             is_dir,
                             expanded: is_expanded,
@@ -99,6 +123,7 @@ fn collect_explorer_rows(
     }
 
     let mut collector = Collector {
+        fs,
         expanded,
         probe_dir,
         ancestors: HashSet::new(),
@@ -114,181 +139,170 @@ fn collect_explorer_rows(
     }
 }
 
-impl App {
-    pub(super) fn open_file_explorer(&mut self) {
-        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        if !self.explorer.root.is_dir() {
-            self.explorer.root = cwd;
-            self.explorer.expanded.clear();
+impl FileExplorer {
+    pub(super) fn open(&mut self, fs: &dyn WorkspaceFs) {
+        if self.root.as_os_str().is_empty() || !fs.is_dir(&self.root) {
+            self.root = fs.current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            self.expanded.clear();
         }
-        self.explorer.open = true;
-        self.explorer.leader.clear();
-        self.explorer.error = None;
-        self.rebuild_explorer_rows();
+        self.open = true;
+        self.leader.clear();
+        self.error = None;
+        self.rebuild_rows(fs);
     }
 
-    pub(super) fn close_file_explorer(&mut self) {
-        self.explorer.open = false;
-        self.explorer.leader.clear();
+    pub(super) fn close(&mut self) {
+        self.open = false;
+        self.leader.clear();
     }
 
-    pub(super) fn rebuild_explorer_rows(&mut self) {
-        self.rebuild_explorer_rows_probing(None);
+    pub(super) fn reset(&mut self) {
+        self.close();
+        self.rows.clear();
     }
 
-    fn rebuild_explorer_rows_probing(&mut self, probe_dir: Option<&Path>) -> Option<bool> {
-        let selected_path = self
-            .explorer
-            .rows
-            .get(self.explorer.selected)
-            .map(|row| row.path.clone());
-        let scan = collect_explorer_rows(&self.explorer.root, &self.explorer.expanded, probe_dir);
-        self.explorer.rows = scan.rows;
-        self.explorer.error = scan.error;
+    pub(super) fn set_error(&mut self, msg: String) {
+        self.error = Some(msg);
+    }
+
+    pub(super) fn clear_error(&mut self) {
+        self.error = None;
+    }
+
+    pub(super) fn rebuild_rows(&mut self, fs: &dyn WorkspaceFs) {
+        self.rebuild_rows_probing(fs, None);
+    }
+
+    fn rebuild_rows_probing(
+        &mut self,
+        fs: &dyn WorkspaceFs,
+        probe_dir: Option<&Path>,
+    ) -> Option<bool> {
+        let selected_path = self.rows.get(self.selected).map(|row| row.path.clone());
+        let scan = collect_explorer_rows(fs, &self.root, &self.expanded, probe_dir);
+        self.rows = scan.rows;
+        self.error = scan.error;
         if let Some(path) = selected_path
-            && let Some(idx) = self.explorer.rows.iter().position(|r| r.path == path)
+            && let Some(idx) = self.rows.iter().position(|r| r.path == path)
         {
-            self.explorer.selected = idx;
+            self.selected = idx;
         }
-        if self.explorer.rows.is_empty() {
-            self.explorer.selected = 0;
+        if self.rows.is_empty() {
+            self.selected = 0;
         } else {
-            self.explorer.selected = self.explorer.selected.min(self.explorer.rows.len() - 1);
+            self.selected = self.selected.min(self.rows.len() - 1);
         }
         scan.probe_ok
     }
 
-    fn move_explorer_selection(&mut self, direction: ExplorerMove) {
-        self.explorer.error = None;
-        let len = self.explorer.rows.len();
+    fn move_selection(&mut self, direction: ExplorerMove) {
+        self.error = None;
+        let len = self.rows.len();
         if len == 0 {
             return;
         }
-        self.explorer.selected = match direction {
-            ExplorerMove::Next => (self.explorer.selected + 1) % len,
-            ExplorerMove::Prev => (self.explorer.selected + len - 1) % len,
+        self.selected = match direction {
+            ExplorerMove::Next => (self.selected + 1) % len,
+            ExplorerMove::Prev => (self.selected + len - 1) % len,
         };
     }
 
-    fn activate_explorer_selection(&mut self) {
-        self.explorer.error = None;
-        let selected = self.explorer.selected;
-        let Some(row) = self.explorer.rows.get(selected) else {
-            return;
+    fn activate_selection(&mut self, fs: &dyn WorkspaceFs) -> ExplorerAction {
+        self.error = None;
+        let Some(row) = self.rows.get(self.selected) else {
+            return ExplorerAction::None;
         };
         if row.is_dir {
-            if self.explorer.expanded.remove(&row.path) {
-                self.rebuild_explorer_rows();
-                return;
+            if self.expanded.remove(&row.path) {
+                self.rebuild_rows(fs);
+                return ExplorerAction::None;
             }
             let path = row.path.clone();
-            self.explorer.expanded.insert(path.clone());
-            match self.rebuild_explorer_rows_probing(Some(&path)) {
+            self.expanded.insert(path.clone());
+            match self.rebuild_rows_probing(fs, Some(&path)) {
                 Some(true) => {}
                 Some(false) => {
-                    self.explorer.expanded.remove(&path);
+                    self.expanded.remove(&path);
                 }
                 None => {
-                    if let Err(err) = fs::read_dir(&path) {
-                        self.explorer.expanded.remove(&path);
-                        self.explorer.error = Some(format!("Read dir failed: {err}"));
+                    if let Err(err) = fs.read_dir(&path) {
+                        self.expanded.remove(&path);
+                        self.error = Some(format!("Read dir failed: {err}"));
                     }
                 }
             }
-            return;
+            return ExplorerAction::None;
         }
-        // Temporarily take `path` out so `open_file_in_tab` can borrow `&mut self` without cloning;
-        // `open_file_in_tab` does not modify `self.explorer.rows`.
-        let path = std::mem::take(&mut self.explorer.rows[selected].path);
-        let result = match path.to_str() {
-            Some(path_str) => self.open_file_in_tab(path_str, OpenMode::ExistingOnly),
-            None => {
-                self.explorer.rows[selected].path = path;
-                let msg = "Open failed: path contains invalid UTF-8".to_string();
-                self.explorer.error = Some(msg.clone());
-                if !self.documents.is_empty() {
-                    self.active_file_mut().lsp_status_message = Some((msg, MessageType::Error));
-                }
-                return;
-            }
-        };
-        self.explorer.rows[selected].path = path;
-        match result {
-            Ok(()) => {
-                self.explorer.error = None;
-                self.close_file_explorer();
-            }
-            Err(err) => {
-                let msg = format!("Open failed: {err}");
-                self.explorer.error = Some(msg.clone());
-                if !self.documents.is_empty() {
-                    self.active_file_mut().lsp_status_message = Some((msg, MessageType::Error));
-                }
-            }
-        }
+        ExplorerAction::OpenFile(row.path.clone())
     }
 
-    fn collapse_explorer_selection(&mut self) {
-        self.explorer.error = None;
-        let Some(row) = self.explorer.rows.get(self.explorer.selected) else {
+    fn collapse_selection(&mut self, fs: &dyn WorkspaceFs) {
+        self.error = None;
+        let Some(row) = self.rows.get(self.selected) else {
             return;
         };
         if row.is_dir && row.expanded {
-            self.explorer.expanded.remove(&row.path);
-            self.rebuild_explorer_rows();
+            self.expanded.remove(&row.path);
+            self.rebuild_rows(fs);
             return;
         }
         let depth = row.depth;
         if depth > 0
-            && let Some(parent_idx) = self.explorer.rows[..self.explorer.selected]
+            && let Some(parent_idx) = self.rows[..self.selected]
                 .iter()
                 .rposition(|r| r.is_dir && r.depth < depth)
         {
-            self.explorer.selected = parent_idx;
+            self.selected = parent_idx;
         }
     }
 
-    pub(super) fn handle_explorer_key(&mut self, key: KeyEvent) {
-        if let Some(toggle) = self.explorer.leader.step(&key) {
+    pub(super) fn handle_key(&mut self, key: KeyEvent, fs: &dyn WorkspaceFs) -> ExplorerAction {
+        if let Some(toggle) = self.leader.step(&key) {
             if toggle {
-                self.close_file_explorer();
+                self.close();
+                return ExplorerAction::Close;
             }
-            return;
+            return ExplorerAction::None;
         }
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => {
-                self.close_file_explorer();
+                self.close();
+                ExplorerAction::Close
             }
             KeyCode::Char('j') | KeyCode::Down => {
-                self.move_explorer_selection(ExplorerMove::Next);
+                self.move_selection(ExplorerMove::Next);
+                ExplorerAction::None
             }
             KeyCode::Char('k') | KeyCode::Up => {
-                self.move_explorer_selection(ExplorerMove::Prev);
+                self.move_selection(ExplorerMove::Prev);
+                ExplorerAction::None
             }
             KeyCode::Char('g') | KeyCode::Home => {
-                self.explorer.error = None;
-                self.explorer.selected = 0;
+                self.error = None;
+                self.selected = 0;
+                ExplorerAction::None
             }
             KeyCode::Char('G') | KeyCode::End => {
-                self.explorer.error = None;
-                if !self.explorer.rows.is_empty() {
-                    self.explorer.selected = self.explorer.rows.len() - 1;
+                self.error = None;
+                if !self.rows.is_empty() {
+                    self.selected = self.rows.len() - 1;
                 }
+                ExplorerAction::None
             }
-            KeyCode::Enter | KeyCode::Char('l') | KeyCode::Right => {
-                self.activate_explorer_selection();
-            }
+            KeyCode::Enter | KeyCode::Char('l') | KeyCode::Right => self.activate_selection(fs),
             KeyCode::Char('h') | KeyCode::Left => {
-                self.collapse_explorer_selection();
+                self.collapse_selection(fs);
+                ExplorerAction::None
             }
             KeyCode::Char('r') => {
-                self.rebuild_explorer_rows();
+                self.rebuild_rows(fs);
+                ExplorerAction::None
             }
-            _ => {}
+            _ => ExplorerAction::None,
         }
     }
 
-    pub(super) fn draw_file_explorer(&self, frame: &mut Frame, area: Rect) {
+    pub(super) fn draw(&self, frame: &mut Frame, area: Rect) {
         frame.render_widget(Block::default().style(Style::default().bg(theme::BG)), area);
         if area.width < 6 || area.height < 4 {
             return;
@@ -305,12 +319,11 @@ impl App {
         }
 
         let root_name = self
-            .explorer
             .root
             .file_name()
             .filter(|n| !n.is_empty())
             .map(|n| n.to_string_lossy())
-            .unwrap_or_else(|| self.explorer.root.to_string_lossy());
+            .unwrap_or_else(|| self.root.to_string_lossy());
 
         let block = Block::default()
             .borders(Borders::ALL)
@@ -351,14 +364,14 @@ impl App {
         }
         let inner_height = inner.height as usize;
         let inner_width = inner.width as usize;
-        let has_error = self.explorer.error.is_some();
+        let has_error = self.error.is_some();
         let list_height = if has_error {
             inner_height.saturating_sub(1)
         } else {
             inner_height
         };
-        let selected = self.explorer.selected;
-        let start = if list_height == 0 || self.explorer.rows.is_empty() {
+        let selected = self.selected;
+        let start = if list_height == 0 || self.rows.is_empty() {
             0
         } else if selected >= list_height {
             selected + 1 - list_height
@@ -368,7 +381,7 @@ impl App {
 
         if list_height > 0 {
             let mut lines: Vec<Line> = Vec::with_capacity(list_height);
-            if self.explorer.rows.is_empty() {
+            if self.rows.is_empty() {
                 lines.push(Line::from(Span::styled(
                     "  No files here",
                     Style::default()
@@ -377,14 +390,7 @@ impl App {
                         .add_modifier(Modifier::ITALIC),
                 )));
             } else {
-                for (idx, row) in self
-                    .explorer
-                    .rows
-                    .iter()
-                    .enumerate()
-                    .skip(start)
-                    .take(list_height)
-                {
+                for (idx, row) in self.rows.iter().enumerate().skip(start).take(list_height) {
                     let is_selected = idx == selected;
                     let row_bg = if is_selected {
                         theme::SELECTION_BG
@@ -452,7 +458,7 @@ impl App {
             frame.render_widget(list, list_area);
         }
 
-        if let Some(ref err) = self.explorer.error {
+        if let Some(ref err) = self.error {
             let max_w = inner.width as usize;
             let prefix = " ✖ ";
             let (shown_prefix, _) = prefix.unicode_truncate(max_w);
@@ -480,25 +486,50 @@ impl App {
     }
 }
 
+impl App {
+    pub(super) fn open_file_explorer(&mut self) {
+        self.explorer.open(&*self.fs);
+    }
+
+    pub(super) fn handle_explorer_key(&mut self, key: KeyEvent) {
+        match self.explorer.handle_key(key, &*self.fs) {
+            ExplorerAction::None => {}
+            ExplorerAction::Close => {
+                self.explorer.close();
+            }
+            ExplorerAction::OpenFile(path) => {
+                let result = match path.to_str() {
+                    Some(path_str) => self
+                        .open_file_in_tab(path_str, OpenMode::ExistingOnly)
+                        .map_err(|err| format!("Open failed: {err}")),
+                    None => Err("Open failed: path contains invalid UTF-8".to_string()),
+                };
+                match result {
+                    Ok(()) => {
+                        self.explorer.clear_error();
+                        self.explorer.close();
+                    }
+                    Err(msg) => {
+                        self.explorer.set_error(msg.clone());
+                        if !self.documents.is_empty() {
+                            self.active_file_mut().lsp_status_message =
+                                Some((msg, MessageType::Error));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fs::{MemoryFs, TempDir};
     use crossterm::event::KeyModifiers;
     use ratatui::{Terminal, backend::TestBackend};
+    use std::fs;
     use std::sync::mpsc;
-
-    fn make_temp_dir(label: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "tuixt-explorer-{label}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
@@ -510,39 +541,74 @@ mod tests {
             .collect()
     }
 
-    #[cfg(unix)]
+    #[test]
+    fn standalone_explorer_uses_memory_fs_for_navigation_and_actions() {
+        let mem = MemoryFs::with_cwd("/project");
+        mem.add_file("/project/sub/child.txt", "child\n");
+        mem.add_file("/project/a.txt", "a\n");
+        mem.add_file("/project/b.txt", "b\n");
+
+        let mut explorer = FileExplorer::default();
+        assert!(explorer.root.as_os_str().is_empty());
+        explorer.open(&mem);
+        assert!(explorer.open);
+        assert_eq!(explorer.root, PathBuf::from("/project"));
+
+        // Directories sort before files.
+        assert_eq!(explorer.rows[0].name, "sub");
+        assert!(explorer.rows[0].is_dir);
+        assert_eq!(explorer.rows[1].name, "a.txt");
+        assert_eq!(explorer.rows[2].name, "b.txt");
+
+        // Expand `sub`, select `child.txt`, verify OpenFile action.
+        assert_eq!(
+            explorer.handle_key(key(KeyCode::Enter), &mem),
+            ExplorerAction::None
+        );
+        assert!(explorer.rows[0].expanded);
+        assert_eq!(explorer.rows[1].name, "child.txt");
+        assert_eq!(explorer.rows[1].depth, 1);
+
+        explorer.handle_key(key(KeyCode::Char('j')), &mem);
+        let action = explorer.handle_key(key(KeyCode::Enter), &mem);
+        assert_eq!(
+            action,
+            ExplorerAction::OpenFile(PathBuf::from("/project/sub/child.txt"))
+        );
+
+        // Leader toggle `<Space>e` closes explorer.
+        assert_eq!(
+            explorer.handle_key(key(KeyCode::Char(' ')), &mem),
+            ExplorerAction::None
+        );
+        assert!(explorer.open);
+        assert_eq!(
+            explorer.handle_key(key(KeyCode::Char('e')), &mem),
+            ExplorerAction::Close
+        );
+        assert!(!explorer.open);
+    }
+
     #[test]
     fn symlink_to_directory_is_detected_as_dir_and_expands() {
-        use std::os::unix::fs::symlink;
+        let mem = MemoryFs::with_cwd("/ws");
+        mem.add_file("/ws/real_sub/nested.txt", "hello\n");
+        mem.add_symlink("/ws/link_sub", "/ws/real_sub");
+        mem.add_symlink("/ws/broken_link", "/ws/does_not_exist");
 
-        let dir = make_temp_dir("symlink-dir");
-        let real_sub = dir.join("real_sub");
-        fs::create_dir_all(&real_sub).unwrap();
-        fs::write(real_sub.join("nested.txt"), "hello\n").unwrap();
+        let mut explorer = FileExplorer::default();
+        explorer.open(&mem);
 
-        let link_sub = dir.join("link_sub");
-        symlink(&real_sub, &link_sub).unwrap();
-
-        let broken_link = dir.join("broken_link");
-        symlink(dir.join("does_not_exist"), &broken_link).unwrap();
-
-        let (_tx, rx) = mpsc::channel();
-        let mut app = App::new_init(80, 24, rx);
-        app.explorer.root = dir.clone();
-        app.open_file_explorer();
-
-        let link_idx = app
-            .explorer
+        let link_idx = explorer
             .rows
             .iter()
             .position(|r| r.name == "link_sub")
             .expect("link_sub row should exist");
         assert!(
-            app.explorer.rows[link_idx].is_dir,
+            explorer.rows[link_idx].is_dir,
             "directory symlink should be detected as is_dir == true"
         );
-        let broken_row = app
-            .explorer
+        let broken_row = explorer
             .rows
             .iter()
             .find(|r| r.name == "broken_link")
@@ -553,114 +619,97 @@ mod tests {
         );
 
         // Expand the symlinked directory and verify its child appears at depth 1.
-        app.explorer.selected = link_idx;
-        app.handle_explorer_key(key(KeyCode::Enter));
-        assert!(app.explorer.error.is_none());
-        let link_row = app
-            .explorer
-            .rows
-            .iter()
-            .find(|r| r.name == "link_sub")
-            .unwrap();
+        explorer.selected = link_idx;
+        explorer.handle_key(key(KeyCode::Enter), &mem);
+        assert!(explorer.error.is_none());
+        let link_row = explorer.rows.iter().find(|r| r.name == "link_sub").unwrap();
         assert!(link_row.expanded);
         assert!(
-            app.explorer.rows.iter().any(|r| r.name == "nested.txt"
+            explorer.rows.iter().any(|r| r.name == "nested.txt"
                 && r.depth == 1
-                && r.path == link_sub.join("nested.txt")),
+                && r.path == Path::new("/ws/link_sub/nested.txt")),
             "expanding directory symlink should show its children"
         );
 
         // Also expand the real sibling directory at the same time (DAG, not a cycle).
-        let real_idx = app
-            .explorer
+        let real_idx = explorer
             .rows
             .iter()
             .position(|r| r.name == "real_sub")
             .unwrap();
-        app.explorer.selected = real_idx;
-        app.handle_explorer_key(key(KeyCode::Enter));
-        assert!(app.explorer.error.is_none());
+        explorer.selected = real_idx;
+        explorer.handle_key(key(KeyCode::Enter), &mem);
+        assert!(explorer.error.is_none());
         assert!(
-            app.explorer.rows.iter().any(|r| r.name == "nested.txt"
+            explorer.rows.iter().any(|r| r.name == "nested.txt"
                 && r.depth == 1
-                && r.path == real_sub.join("nested.txt")),
+                && r.path == Path::new("/ws/real_sub/nested.txt")),
             "real sibling directory should also expand cleanly"
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
-    #[cfg(unix)]
     #[test]
     fn symlink_cycle_terminates_safely_without_infinite_recursion() {
-        use std::os::unix::fs::symlink;
+        let mem = MemoryFs::with_cwd("/ws");
+        mem.add_file("/ws/sub/leaf.txt", "leaf\n");
+        mem.add_symlink("/ws/loop_root", "/ws");
+        mem.add_symlink("/ws/sub/back_to_root", "/ws");
+        mem.add_symlink("/ws/sub/back_to_sub", "/ws/sub");
 
-        let dir = make_temp_dir("symlink-cycle");
-        let sub = dir.join("sub");
-        fs::create_dir_all(&sub).unwrap();
-        fs::write(sub.join("leaf.txt"), "leaf\n").unwrap();
-
-        let loop_root = dir.join("loop_root");
-        symlink(&dir, &loop_root).unwrap();
-
+        let root = PathBuf::from("/ws");
+        let loop_root = root.join("loop_root");
+        let sub = root.join("sub");
         let back_to_root = sub.join("back_to_root");
-        symlink(&dir, &back_to_root).unwrap();
-
         let back_to_sub = sub.join("back_to_sub");
-        symlink(&sub, &back_to_sub).unwrap();
 
         let mut expanded = HashSet::new();
         expanded.insert(loop_root.clone());
         expanded.insert(sub.clone());
         expanded.insert(back_to_root.clone());
         expanded.insert(back_to_sub.clone());
-        // Even if nested cycle paths are present in `expanded`, canonical ancestor tracking stops recursion.
         expanded.insert(loop_root.join("loop_root"));
         expanded.insert(back_to_sub.join("back_to_sub"));
 
-        let scan = collect_explorer_rows(&dir, &expanded, None);
-        let (rows, err) = (scan.rows, scan.error);
-        assert!(err.is_none());
-        assert!(rows.iter().any(|r| r.path == loop_root && r.is_dir));
-        assert!(rows.iter().any(|r| r.path == sub && r.is_dir));
-        assert!(rows.iter().any(|r| r.path == back_to_root && r.is_dir));
-        assert!(rows.iter().any(|r| r.path == back_to_sub && r.is_dir));
+        let scan = collect_explorer_rows(&mem, &root, &expanded, None);
+        assert!(scan.error.is_none());
+        assert!(scan.rows.iter().any(|r| r.path == loop_root && r.is_dir));
+        assert!(scan.rows.iter().any(|r| r.path == sub && r.is_dir));
+        assert!(scan.rows.iter().any(|r| r.path == back_to_root && r.is_dir));
+        assert!(scan.rows.iter().any(|r| r.path == back_to_sub && r.is_dir));
         assert!(
-            rows.iter()
+            scan.rows
+                .iter()
                 .any(|r| r.path == sub.join("leaf.txt") && r.depth == 1)
         );
         assert!(
-            !rows.iter().any(|r| r.depth >= 2),
+            !scan.rows.iter().any(|r| r.depth >= 2),
             "symlink cycles pointing to ancestor directories must not recurse: {:?}",
-            rows.iter().map(|r| (&r.path, r.depth)).collect::<Vec<_>>()
+            scan.rows
+                .iter()
+                .map(|r| (&r.path, r.depth))
+                .collect::<Vec<_>>()
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn navigation_collapse_and_refresh_clear_explorer_error() {
-        let dir = make_temp_dir("clear-error");
-        let sub = dir.join("sub");
-        fs::create_dir_all(&sub).unwrap();
-        fs::write(sub.join("child.txt"), "child\n").unwrap();
-        fs::write(dir.join("a.txt"), "a\n").unwrap();
-        fs::write(dir.join("b.txt"), "b\n").unwrap();
+        let mem = MemoryFs::with_cwd("/ws");
+        mem.add_file("/ws/sub/child.txt", "child\n");
+        mem.add_file("/ws/a.txt", "a\n");
+        mem.add_file("/ws/b.txt", "b\n");
 
-        let (_tx, rx) = mpsc::channel();
-        let mut app = App::new_init(80, 24, rx);
-        app.explorer.root = dir.clone();
-        app.open_file_explorer();
+        let mut explorer = FileExplorer::default();
+        explorer.open(&mem);
 
         // j clears error
-        app.explorer.error = Some("stale error".to_string());
-        app.handle_explorer_key(key(KeyCode::Char('j')));
-        assert!(app.explorer.error.is_none());
+        explorer.set_error("stale error".to_string());
+        explorer.handle_key(key(KeyCode::Char('j')), &mem);
+        assert!(explorer.error.is_none());
 
         // k clears error
-        app.explorer.error = Some("stale error".to_string());
-        app.handle_explorer_key(key(KeyCode::Char('k')));
-        assert!(app.explorer.error.is_none());
+        explorer.set_error("stale error".to_string());
+        explorer.handle_key(key(KeyCode::Char('k')), &mem);
+        assert!(explorer.error.is_none());
 
         // Down / Up / g / G clear error
         for code in [
@@ -669,63 +718,57 @@ mod tests {
             KeyCode::Char('G'),
             KeyCode::Char('g'),
         ] {
-            app.explorer.error = Some("stale error".to_string());
-            app.handle_explorer_key(key(code));
-            assert!(app.explorer.error.is_none(), "{code:?} should clear error");
+            explorer.set_error("stale error".to_string());
+            explorer.handle_key(key(code), &mem);
+            assert!(explorer.error.is_none(), "{code:?} should clear error");
         }
 
         // Expand `sub`, then collapse with `h` clears error
-        let sub_idx = app
-            .explorer
-            .rows
-            .iter()
-            .position(|r| r.name == "sub")
-            .unwrap();
-        app.explorer.selected = sub_idx;
-        app.explorer.error = Some("stale error".to_string());
-        app.handle_explorer_key(key(KeyCode::Enter));
-        assert!(app.explorer.error.is_none());
-        assert!(app.explorer.rows[sub_idx].expanded);
+        let sub_idx = explorer.rows.iter().position(|r| r.name == "sub").unwrap();
+        explorer.selected = sub_idx;
+        explorer.set_error("stale error".to_string());
+        explorer.handle_key(key(KeyCode::Enter), &mem);
+        assert!(explorer.error.is_none());
+        assert!(explorer.rows[sub_idx].expanded);
 
-        app.explorer.error = Some("stale error".to_string());
-        app.handle_explorer_key(key(KeyCode::Char('h')));
-        assert!(app.explorer.error.is_none());
-        assert!(!app.explorer.rows[sub_idx].expanded);
+        explorer.set_error("stale error".to_string());
+        explorer.handle_key(key(KeyCode::Char('h')), &mem);
+        assert!(explorer.error.is_none());
+        assert!(!explorer.rows[sub_idx].expanded);
 
         // `h` on non-expanded row also clears error
-        app.explorer.error = Some("stale error".to_string());
-        app.handle_explorer_key(key(KeyCode::Char('h')));
-        assert!(app.explorer.error.is_none());
+        explorer.set_error("stale error".to_string());
+        explorer.handle_key(key(KeyCode::Char('h')), &mem);
+        assert!(explorer.error.is_none());
 
         // `r` refresh clears error
-        app.explorer.error = Some("stale error".to_string());
-        app.handle_explorer_key(key(KeyCode::Char('r')));
-        assert!(app.explorer.error.is_none());
-
-        let _ = fs::remove_dir_all(&dir);
+        explorer.set_error("stale error".to_string());
+        explorer.handle_key(key(KeyCode::Char('r')), &mem);
+        assert!(explorer.error.is_none());
     }
 
     #[test]
     fn draw_file_explorer_with_error_reserves_bottom_row_and_truncates_error() {
-        let (_tx, rx) = mpsc::channel();
-        let mut app = App::new_init(80, 24, rx);
-        app.explorer.open = true;
-        app.explorer.root = PathBuf::from("/tmp/explorer-draw-test");
-        app.explorer.rows = (0..5)
-            .map(|i| ExplorerRow {
-                path: PathBuf::from(format!("/tmp/explorer-draw-test/file{i}.txt")),
-                name: format!("file{i}.txt"),
-                depth: 0,
-                is_dir: false,
-                expanded: false,
-            })
-            .collect();
-        // Select the very last entry so scrolling must account for the reserved error row.
-        app.explorer.selected = 4;
-        app.explorer.error = Some(
-            "Open failed:\npermission denied on a very long filename that must truncate"
-                .to_string(),
-        );
+        let mut explorer = FileExplorer {
+            open: true,
+            root: PathBuf::from("/tmp/explorer-draw-test"),
+            rows: (0..5)
+                .map(|i| ExplorerRow {
+                    path: PathBuf::from(format!("/tmp/explorer-draw-test/file{i}.txt")),
+                    name: format!("file{i}.txt"),
+                    depth: 0,
+                    is_dir: false,
+                    expanded: false,
+                })
+                .collect(),
+            // Select the very last entry so scrolling must account for the reserved error row.
+            selected: 4,
+            error: Some(
+                "Open failed:\npermission denied on a very long filename that must truncate"
+                    .to_string(),
+            ),
+            ..FileExplorer::default()
+        };
 
         // area = 26x9 -> card = 24x7 at (1,1) -> inner = 22x5 at (2,2)
         // With error present: list_height = 4 (rows y=2..6), error bar at y=6.
@@ -733,7 +776,7 @@ mod tests {
         terminal
             .draw(|frame| {
                 let area = frame.area();
-                app.draw_file_explorer(frame, area);
+                explorer.draw(frame, area);
             })
             .unwrap();
 
@@ -773,49 +816,37 @@ mod tests {
         assert_eq!(buf[(24, 6)].symbol(), "│");
 
         // Edge case: tiny width (inner.width == 2 < 3) and inner.height == 1 with error must not panic.
+        explorer.open = true;
         let mut tiny_terminal = Terminal::new(TestBackend::new(6, 5)).unwrap();
         tiny_terminal
             .draw(|frame| {
                 let area = frame.area();
-                app.draw_file_explorer(frame, area);
+                explorer.draw(frame, area);
             })
             .unwrap();
         let tiny_buf = tiny_terminal.backend().buffer();
         assert_eq!(tiny_buf[(4, 2)].symbol(), "│");
     }
 
-    #[cfg(unix)]
     #[test]
     fn unreadable_directory_surfaces_read_dir_error() {
-        use std::os::unix::fs::PermissionsExt;
+        let mem = MemoryFs::with_cwd("/ws");
+        mem.add_dir("/ws/locked");
+        mem.mark_unreadable("/ws/locked");
 
-        // SAFETY: `libc::geteuid` has no preconditions and cannot fail.
-        if unsafe { libc::geteuid() } == 0 {
-            return;
-        }
+        let mut explorer = FileExplorer::default();
+        explorer.open(&mem);
+        assert!(explorer.error.is_none());
 
-        let dir = make_temp_dir("unreadable");
-        let locked = dir.join("locked");
-        fs::create_dir_all(&locked).unwrap();
-        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
-
-        let (_tx, rx) = mpsc::channel();
-        let mut app = App::new_init(80, 24, rx);
-        app.explorer.root = dir.clone();
-        app.open_file_explorer();
-        assert!(app.explorer.error.is_none());
-
-        let locked_idx = app
-            .explorer
+        let locked_idx = explorer
             .rows
             .iter()
             .position(|r| r.name == "locked")
             .expect("locked dir should be listed");
-        app.explorer.selected = locked_idx;
-        app.handle_explorer_key(key(KeyCode::Enter));
+        explorer.selected = locked_idx;
+        explorer.handle_key(key(KeyCode::Enter), &mem);
 
-        let err = app
-            .explorer
+        let err = explorer
             .error
             .as_deref()
             .expect("expanding unreadable dir should set explorer.error");
@@ -824,23 +855,20 @@ mod tests {
             "unexpected error message: {err:?}"
         );
         assert!(
-            !app.explorer.expanded.contains(&locked),
+            !explorer.expanded.contains(&PathBuf::from("/ws/locked")),
             "unreadable directory should not stay marked expanded"
         );
-
-        let _ = fs::set_permissions(&locked, fs::Permissions::from_mode(0o755));
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn nonexistent_directory_surfaces_read_dir_error() {
-        let dir = make_temp_dir("nonexistent");
+        let dir = TempDir::new("explorer-nonexistent");
         let sub = dir.join("vanished");
         fs::create_dir_all(&sub).unwrap();
 
         let (_tx, rx) = mpsc::channel();
         let mut app = App::new_init(80, 24, rx);
-        app.explorer.root = dir.clone();
+        app.explorer.root = dir.path().to_path_buf();
         app.open_file_explorer();
         assert!(app.explorer.error.is_none());
 
@@ -869,7 +897,7 @@ mod tests {
 
         // Also verify rebuilding when root itself does not exist surfaces an error.
         app.explorer.root = dir.join("missing_root");
-        app.rebuild_explorer_rows();
+        app.explorer.rebuild_rows(&*app.fs);
         assert!(
             app.explorer
                 .error
@@ -878,8 +906,6 @@ mod tests {
             "expected Read dir failed error for missing root, got {:?}",
             app.explorer.error
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
@@ -888,18 +914,17 @@ mod tests {
         use std::ffi::OsStr;
         use std::os::unix::ffi::OsStrExt;
 
-        let dir = make_temp_dir("non-utf8");
+        let dir = TempDir::new("explorer-non-utf8");
         let bad_name = OsStr::from_bytes(b"bad_\xff.txt");
         let bad_path = dir.join(bad_name);
         if fs::write(&bad_path, "bytes\n").is_err() {
             // Filesystem rejects non-UTF-8 filenames; skip gracefully.
-            let _ = fs::remove_dir_all(&dir);
             return;
         }
 
         let (_tx, rx) = mpsc::channel();
         let mut app = App::new_init(80, 24, rx);
-        app.explorer.root = dir.clone();
+        app.explorer.root = dir.path().to_path_buf();
         app.open_file_explorer();
 
         let idx = app
@@ -915,7 +940,5 @@ mod tests {
             app.explorer.error.as_deref(),
             Some("Open failed: path contains invalid UTF-8")
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 }

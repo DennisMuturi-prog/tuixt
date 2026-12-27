@@ -1,4 +1,4 @@
-use std::{fs, path::Path};
+use std::{borrow::Cow, path::Path};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
@@ -10,22 +10,48 @@ use ratatui::{
 };
 use unicode_width::UnicodeWidthStr;
 
-use crate::text::{fast_str_width, fast_unicode_truncate, fast_unicode_truncate_start};
+use crate::{
+    fs::WorkspaceFs,
+    text::{fast_str_width, fast_unicode_truncate, fast_unicode_truncate_start},
+};
 
-use super::{tabs::OpenMode, *};
+use super::{App, LeaderToggle, sanitize_single_line_paste, spaces, tabs::OpenMode, theme};
 
 #[derive(Clone, Copy)]
-enum InitAction {
+enum InitMenuCommand {
     NewFile,
     OpenFile,
     Quit,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum InitAction {
+    None,
+    OpenExplorer,
+    OpenFile { path: String, mode: OpenMode },
+    Quit,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum InitInputMode {
+    NewFile,
+    OpenFile,
+}
+
+#[derive(Default)]
+pub(super) struct InitScreenState {
+    selected: usize,
+    pub(super) input_mode: Option<InitInputMode>,
+    input: String,
+    error: Option<String>,
+    leader: LeaderToggle,
 }
 
 struct InitCommand {
     name: &'static str,
     desc: &'static str,
     key_chip: &'static str,
-    action: InitAction,
+    action: InitMenuCommand,
 }
 
 const INIT_COMMANDS: [InitCommand; 3] = [
@@ -33,19 +59,19 @@ const INIT_COMMANDS: [InitCommand; 3] = [
         name: "New file",
         desc: "Create a new file and open it in a tab",
         key_chip: " n ",
-        action: InitAction::NewFile,
+        action: InitMenuCommand::NewFile,
     },
     InitCommand {
         name: "Open file",
         desc: "Open an existing file in a tab",
         key_chip: " o ",
-        action: InitAction::OpenFile,
+        action: InitMenuCommand::OpenFile,
     },
     InitCommand {
         name: "Quit",
         desc: "Exit tuixt",
         key_chip: " q ",
-        action: InitAction::Quit,
+        action: InitMenuCommand::Quit,
     },
 ];
 
@@ -61,133 +87,154 @@ fn divider(width: usize) -> Cow<'static, str> {
     }
 }
 
-impl App {
-    fn start_init_input(&mut self, mode: InitInputMode) {
-        self.init_screen.input_mode = Some(mode);
-        self.init_screen.input.clear();
-        self.init_screen.error = None;
+impl InitScreenState {
+    pub(super) fn reset(&mut self) {
+        *self = Self::default();
     }
 
-    fn submit_init_input(&mut self, mode: InitInputMode, value: &str) {
-        let value = value.trim();
+    pub(super) fn set_error(&mut self, msg: String) {
+        self.error = Some(msg);
+    }
+
+    #[cfg(test)]
+    pub(super) fn input(&self) -> &str {
+        &self.input
+    }
+
+    #[cfg(test)]
+    pub(super) fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    pub(super) fn handle_paste(&mut self, pasted: &str) -> bool {
+        let sanitized = sanitize_single_line_paste(pasted);
+        if sanitized.is_empty() {
+            return false;
+        }
+        self.input.push_str(&sanitized);
+        self.error = None;
+        true
+    }
+
+    fn start_input(&mut self, mode: InitInputMode) {
+        self.input_mode = Some(mode);
+        self.input.clear();
+        self.error = None;
+    }
+
+    fn submit_input(&mut self, mode: InitInputMode, fs: &dyn WorkspaceFs) -> InitAction {
+        let value = self.input.trim();
         if value.is_empty() {
-            self.init_screen.error = Some("Please enter a file path".to_string());
-            return;
+            self.error = Some("Please enter a file path".to_string());
+            return InitAction::None;
         }
         match mode {
             InitInputMode::NewFile => {
                 let path = Path::new(value);
-                if fs::symlink_metadata(path).is_ok() {
-                    self.init_screen.error =
-                        Some("Path already exists — use Open file instead".to_string());
-                    return;
+                if fs.symlink_exists(path) {
+                    self.error = Some("Path already exists — use Open file instead".to_string());
+                    return InitAction::None;
                 }
                 if let Some(parent) = path.parent()
                     && !parent.as_os_str().is_empty()
-                    && !parent.is_dir()
+                    && !fs.is_dir(parent)
                 {
-                    self.init_screen.error = Some("Parent directory does not exist".to_string());
-                    return;
+                    self.error = Some("Parent directory does not exist".to_string());
+                    return InitAction::None;
                 }
-                match self.open_file_in_tab(value, OpenMode::CreateIfMissing) {
-                    Ok(()) => {
-                        self.init_screen = InitScreenState::default();
-                    }
-                    Err(err) => {
-                        self.init_screen.error = Some(format!("Could not create file: {err}"));
-                    }
+                InitAction::OpenFile {
+                    path: value.to_string(),
+                    mode: OpenMode::CreateIfMissing,
                 }
             }
-            InitInputMode::OpenFile => match self.open_file_in_tab(value, OpenMode::ExistingOnly) {
-                Ok(()) => {
-                    self.init_screen = InitScreenState::default();
-                }
-                Err(err) => {
-                    self.init_screen.error = Some(format!("Could not open file: {err}"));
-                }
+            InitInputMode::OpenFile => InitAction::OpenFile {
+                path: value.to_string(),
+                mode: OpenMode::ExistingOnly,
             },
         }
     }
 
-    pub(super) fn handle_init_screen_key(&mut self, key: KeyEvent) {
-        if let Some(mode) = self.init_screen.input_mode {
+    pub(super) fn handle_key(&mut self, key: KeyEvent, fs: &dyn WorkspaceFs) -> InitAction {
+        if let Some(mode) = self.input_mode {
             match key.code {
                 KeyCode::Esc => {
-                    self.init_screen.input_mode = None;
-                    self.init_screen.input.clear();
-                    self.init_screen.error = None;
+                    self.input_mode = None;
+                    self.input.clear();
+                    self.error = None;
                 }
                 KeyCode::Enter => {
-                    let value = std::mem::take(&mut self.init_screen.input);
-                    self.submit_init_input(mode, &value);
-                    if self.init_screen.error.is_some() {
-                        self.init_screen.input = value;
-                    }
+                    return self.submit_input(mode, fs);
                 }
                 KeyCode::Backspace => {
-                    self.init_screen.input.pop();
-                    self.init_screen.error = None;
+                    self.input.pop();
+                    self.error = None;
                 }
                 KeyCode::Char('u') if key.modifiers == KeyModifiers::CONTROL => {
-                    self.init_screen.input.clear();
-                    self.init_screen.error = None;
+                    self.input.clear();
+                    self.error = None;
                 }
                 KeyCode::Char(c)
                     if !key.modifiers.contains(KeyModifiers::CONTROL)
                         && !key.modifiers.contains(KeyModifiers::ALT) =>
                 {
-                    self.init_screen.input.push(c);
-                    self.init_screen.error = None;
+                    self.input.push(c);
+                    self.error = None;
                 }
                 _ => {}
             }
-            return;
+            return InitAction::None;
         }
 
-        if let Some(toggle) = self.init_screen.leader.step(&key) {
-            if toggle {
-                self.open_file_explorer();
-            }
-            return;
+        if let Some(toggle) = self.leader.step(&key) {
+            return if toggle {
+                InitAction::OpenExplorer
+            } else {
+                InitAction::None
+            };
         }
 
         match key.code {
-            KeyCode::Char('c') if key.modifiers == KeyModifiers::CONTROL => {
-                self.exit = true;
-            }
-            KeyCode::Char('q') | KeyCode::Esc => {
-                self.exit = true;
-            }
+            KeyCode::Char('c') if key.modifiers == KeyModifiers::CONTROL => InitAction::Quit,
+            KeyCode::Char('q') | KeyCode::Esc => InitAction::Quit,
             KeyCode::Down | KeyCode::Char('j') => {
-                self.init_screen.selected = (self.init_screen.selected + 1) % INIT_COMMANDS.len();
+                self.selected = (self.selected + 1) % INIT_COMMANDS.len();
+                InitAction::None
             }
             KeyCode::Up | KeyCode::Char('k') => {
-                self.init_screen.selected =
-                    (self.init_screen.selected + INIT_COMMANDS.len() - 1) % INIT_COMMANDS.len();
+                self.selected = (self.selected + INIT_COMMANDS.len() - 1) % INIT_COMMANDS.len();
+                InitAction::None
             }
             KeyCode::Char('n') => {
-                self.start_init_input(InitInputMode::NewFile);
+                self.start_input(InitInputMode::NewFile);
+                InitAction::None
             }
             KeyCode::Char('o') => {
-                self.start_init_input(InitInputMode::OpenFile);
+                self.start_input(InitInputMode::OpenFile);
+                InitAction::None
             }
-            KeyCode::Enter => match INIT_COMMANDS[self.init_screen.selected].action {
-                InitAction::NewFile => self.start_init_input(InitInputMode::NewFile),
-                InitAction::OpenFile => self.start_init_input(InitInputMode::OpenFile),
-                InitAction::Quit => self.exit = true,
+            KeyCode::Enter => match INIT_COMMANDS[self.selected].action {
+                InitMenuCommand::NewFile => {
+                    self.start_input(InitInputMode::NewFile);
+                    InitAction::None
+                }
+                InitMenuCommand::OpenFile => {
+                    self.start_input(InitInputMode::OpenFile);
+                    InitAction::None
+                }
+                InitMenuCommand::Quit => InitAction::Quit,
             },
-            _ => {}
+            _ => InitAction::None,
         }
     }
 
-    pub(super) fn draw_init_screen(&self, frame: &mut Frame, area: Rect) {
+    pub(super) fn draw(&self, frame: &mut Frame, area: Rect) {
         frame.render_widget(
             Block::default().style(Style::default().bg(theme::BG_DEEP)),
             area,
         );
 
-        if let Some(mode) = self.init_screen.input_mode {
-            self.draw_init_input(frame, area, mode);
+        if let Some(mode) = self.input_mode {
+            self.draw_input(frame, area, mode);
             return;
         }
 
@@ -205,7 +252,7 @@ impl App {
         let bg = theme::OVERLAY;
 
         // Soft drop shadow for depth.
-        Self::popup_shadow(frame, panel_rect);
+        App::popup_shadow(frame, panel_rect);
 
         let block = Block::default()
             .borders(Borders::ALL)
@@ -273,7 +320,7 @@ impl App {
 
         // Command palette rows
         for (idx, cmd) in INIT_COMMANDS.iter().enumerate() {
-            let is_selected = idx == self.init_screen.selected;
+            let is_selected = idx == self.selected;
             let row_bg = if is_selected { theme::SELECTION_BG } else { bg };
             let key_w = cmd.key_chip.width();
             let lead = if is_selected { " ▌ " } else { "   " };
@@ -338,7 +385,7 @@ impl App {
                 Style::default().fg(theme::BORDER_SOFT).bg(bg),
             ),
         ]));
-        lines.push(Self::init_hint_line(
+        lines.push(Self::hint_line(
             &[
                 ("j/k", "move"),
                 ("Enter", "select"),
@@ -355,7 +402,7 @@ impl App {
         frame.render_widget(paragraph, inner);
     }
 
-    fn draw_init_input(&self, frame: &mut Frame, area: Rect, mode: InitInputMode) {
+    fn draw_input(&self, frame: &mut Frame, area: Rect, mode: InitInputMode) {
         let panel_width = 64u16
             .min(area.width.saturating_sub(4))
             .max(10)
@@ -369,7 +416,7 @@ impl App {
         let panel_rect = Rect::new(x, y, panel_width, panel_height);
         let bg = theme::OVERLAY;
 
-        Self::popup_shadow(frame, panel_rect);
+        App::popup_shadow(frame, panel_rect);
         let block = Block::default()
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
@@ -402,7 +449,7 @@ impl App {
                 .bg(field_bg)
                 .add_modifier(Modifier::BOLD),
         )];
-        let (visible_w, field_pad) = if self.init_screen.input.is_empty() {
+        let (visible_w, field_pad) = if self.input.is_empty() {
             let (shown_placeholder, placeholder_w) = fast_unicode_truncate(placeholder, avail_w);
             field_spans.push(Span::styled(
                 shown_placeholder,
@@ -413,10 +460,10 @@ impl App {
             ));
             (0, inner_w.saturating_sub(prompt_w + placeholder_w))
         } else {
-            let total_w = fast_str_width(&self.init_screen.input);
+            let total_w = fast_str_width(&self.input);
             let visible_w = if total_w <= max_input_w {
                 field_spans.push(Span::styled(
-                    self.init_screen.input.as_str(),
+                    self.input.as_str(),
                     Style::default()
                         .fg(theme::TEXT_BRIGHT)
                         .bg(field_bg)
@@ -424,8 +471,7 @@ impl App {
                 ));
                 total_w
             } else if max_input_w >= 2 {
-                let (suffix, suffix_w) =
-                    fast_unicode_truncate_start(&self.init_screen.input, max_input_w - 1);
+                let (suffix, suffix_w) = fast_unicode_truncate_start(&self.input, max_input_w - 1);
                 field_spans.push(Span::styled(
                     "…",
                     Style::default()
@@ -442,8 +488,7 @@ impl App {
                 ));
                 1 + suffix_w
             } else {
-                let (suffix, suffix_w) =
-                    fast_unicode_truncate_start(&self.init_screen.input, max_input_w);
+                let (suffix, suffix_w) = fast_unicode_truncate_start(&self.input, max_input_w);
                 field_spans.push(Span::styled(
                     suffix,
                     Style::default()
@@ -497,7 +542,7 @@ impl App {
             Line::from(field_spans),
             Line::from(""),
         ];
-        if let Some(ref err) = self.init_screen.error {
+        if let Some(ref err) = self.error {
             lines.push(Line::from(vec![
                 text("  ✖ ", theme::RED),
                 Span::styled(err.as_str(), Style::default().fg(theme::RED).bg(bg)),
@@ -506,7 +551,7 @@ impl App {
             lines.push(Line::from(""));
         }
         lines.push(Line::from(""));
-        lines.push(Self::init_hint_line(
+        lines.push(Self::hint_line(
             &[("Enter", "confirm"), ("Esc", "cancel"), ("Ctrl+U", "clear")],
             bg,
         ));
@@ -530,7 +575,7 @@ impl App {
         }
     }
 
-    fn init_hint_line(hints: &[(&'static str, &'static str)], bg: Color) -> Line<'static> {
+    fn hint_line(hints: &[(&'static str, &'static str)], bg: Color) -> Line<'static> {
         let badge_style = Style::default()
             .fg(theme::ACCENT_BRIGHT)
             .bg(theme::BADGE_BG)
@@ -551,25 +596,36 @@ impl App {
     }
 }
 
+impl App {
+    pub(super) fn handle_init_screen_key(&mut self, key: KeyEvent) {
+        match self.init_screen.handle_key(key, &*self.fs) {
+            InitAction::None => {}
+            InitAction::OpenExplorer => self.open_file_explorer(),
+            InitAction::OpenFile { path, mode } => {
+                let err_prefix = match mode {
+                    OpenMode::CreateIfMissing => "Could not create file",
+                    OpenMode::ExistingOnly => "Could not open file",
+                };
+                match self.open_file_in_tab(&path, mode) {
+                    Ok(()) => self.init_screen.reset(),
+                    Err(err) => self.init_screen.set_error(format!("{err_prefix}: {err}")),
+                }
+            }
+            InitAction::Quit => self.exit = true,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use std::sync::mpsc;
-
     use ratatui::{Terminal, backend::TestBackend};
+
+    use crate::fs::MemoryFs;
 
     use super::*;
 
-    fn unique_temp_dir(label: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "tuixt-init-screen-{label}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        dir
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
     }
 
     fn row_text(buf: &ratatui::buffer::Buffer, y: u16, x_start: u16, width: u16) -> String {
@@ -585,61 +641,104 @@ mod tests {
     }
 
     #[test]
-    fn new_file_rejects_missing_parent_directory() {
-        let dir = unique_temp_dir("missing-parent");
-        let missing_parent_path = dir.join("nonexistent_dir").join("new_file.rs");
-        let regular_file = dir.join("not_a_dir.txt");
-        fs::write(&regular_file, "hello").unwrap();
-        let file_as_parent_path = regular_file.join("child.rs");
+    fn standalone_init_screen_navigation_and_actions() {
+        let mem = MemoryFs::with_cwd("/ws");
+        mem.add_dir("/ws/src");
+        let mut init = InitScreenState::default();
 
-        let (_tx, rx) = mpsc::channel();
-        let mut app = App::new_init(80, 24, rx);
-
-        app.submit_init_input(
-            InitInputMode::NewFile,
-            &missing_parent_path.to_string_lossy(),
-        );
-        assert_eq!(app.screen, Screen::Init);
-        assert!(app.documents.is_empty());
+        // `<Space>e` requests explorer.
         assert_eq!(
-            app.init_screen.error.as_deref(),
-            Some("Parent directory does not exist")
+            init.handle_key(key(KeyCode::Char(' ')), &mem),
+            InitAction::None
         );
-
-        app.init_screen.error = None;
-        app.submit_init_input(
-            InitInputMode::NewFile,
-            &file_as_parent_path.to_string_lossy(),
-        );
-        assert_eq!(app.screen, Screen::Init);
-        assert!(app.documents.is_empty());
         assert_eq!(
-            app.init_screen.error.as_deref(),
-            Some("Parent directory does not exist")
+            init.handle_key(key(KeyCode::Char('e')), &mem),
+            InitAction::OpenExplorer
         );
 
-        let _ = fs::remove_dir_all(&dir);
+        // `q` quits.
+        assert_eq!(
+            init.handle_key(key(KeyCode::Char('q')), &mem),
+            InitAction::Quit
+        );
+
+        // `n` enters NewFile input mode, submits valid path with CreateIfMissing.
+        assert_eq!(
+            init.handle_key(key(KeyCode::Char('n')), &mem),
+            InitAction::None
+        );
+        assert_eq!(init.input_mode, Some(InitInputMode::NewFile));
+        assert!(init.handle_paste("src/new.rs\r\n"));
+        assert_eq!(
+            init.handle_key(key(KeyCode::Enter), &mem),
+            InitAction::OpenFile {
+                path: "src/new.rs".to_string(),
+                mode: OpenMode::CreateIfMissing,
+            }
+        );
+
+        // `Esc` cancels input mode and clears input/error.
+        init.set_error("err".to_string());
+        init.handle_key(key(KeyCode::Esc), &mem);
+        assert_eq!(init.input_mode, None);
+        assert!(init.input.is_empty());
+        assert!(init.error.is_none());
+
+        // `o` enters OpenFile mode and returns ExistingOnly action.
+        init.handle_key(key(KeyCode::Char('o')), &mem);
+        assert_eq!(init.input_mode, Some(InitInputMode::OpenFile));
+        init.handle_paste("src/existing.rs");
+        assert_eq!(
+            init.handle_key(key(KeyCode::Enter), &mem),
+            InitAction::OpenFile {
+                path: "src/existing.rs".to_string(),
+                mode: OpenMode::ExistingOnly,
+            }
+        );
     }
 
-    #[cfg(unix)]
+    #[test]
+    fn new_file_rejects_missing_parent_directory() {
+        let mem = MemoryFs::with_cwd("/ws");
+        mem.add_file("/ws/not_a_dir.txt", "hello");
+
+        let mut init = InitScreenState {
+            input_mode: Some(InitInputMode::NewFile),
+            input: "/ws/nonexistent_dir/new_file.rs".to_string(),
+            ..InitScreenState::default()
+        };
+        assert_eq!(init.handle_key(key(KeyCode::Enter), &mem), InitAction::None);
+        assert_eq!(
+            init.error.as_deref(),
+            Some("Parent directory does not exist")
+        );
+        // Input is preserved on validation error without needing mem::take.
+        assert_eq!(init.input, "/ws/nonexistent_dir/new_file.rs");
+
+        init.error = None;
+        init.input = "/ws/not_a_dir.txt/child.rs".to_string();
+        assert_eq!(init.handle_key(key(KeyCode::Enter), &mem), InitAction::None);
+        assert_eq!(
+            init.error.as_deref(),
+            Some("Parent directory does not exist")
+        );
+    }
+
     #[test]
     fn new_file_rejects_dangling_symlink() {
-        let dir = unique_temp_dir("dangling-symlink");
-        let missing_target = dir.join("missing_target.rs");
-        let dangling_link = dir.join("dangling.rs");
-        std::os::unix::fs::symlink(&missing_target, &dangling_link).unwrap();
+        let mem = MemoryFs::with_cwd("/ws");
+        mem.add_symlink("/ws/dangling.rs", "/ws/missing_target.rs");
 
-        assert!(!dangling_link.exists());
-        assert!(fs::symlink_metadata(&dangling_link).is_ok());
+        assert!(!mem.exists("/ws/dangling.rs"));
+        assert!(mem.symlink_exists(Path::new("/ws/dangling.rs")));
 
-        let (_tx, rx) = mpsc::channel();
-        let mut app = App::new_init(80, 24, rx);
-        app.submit_init_input(InitInputMode::NewFile, &dangling_link.to_string_lossy());
-
-        assert_eq!(app.screen, Screen::Init);
-        assert!(app.documents.is_empty());
-        let err = app
-            .init_screen
+        let mut init = InitScreenState {
+            input_mode: Some(InitInputMode::NewFile),
+            input: "/ws/dangling.rs".to_string(),
+            ..InitScreenState::default()
+        };
+        assert_eq!(init.handle_key(key(KeyCode::Enter), &mem), InitAction::None);
+        let err = init
             .error
             .as_deref()
             .expect("dangling symlink should produce an error");
@@ -647,8 +746,6 @@ mod tests {
             err.contains("already exists"),
             "unexpected error message: {err}"
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -656,15 +753,16 @@ mod tests {
         let long_path = "/very/long/directory/hierarchy/with/many/nested/segments/leading/to/final_target_file.rs";
         assert!(long_path.len() > 80);
 
-        let (_tx, rx) = mpsc::channel();
-        let mut app = App::new_init(80, 24, rx);
-        app.init_screen.input_mode = Some(InitInputMode::NewFile);
-        app.init_screen.input = long_path.to_string();
+        let mut init = InitScreenState {
+            input_mode: Some(InitInputMode::NewFile),
+            input: long_path.to_string(),
+            ..InitScreenState::default()
+        };
 
         // Standard 80x24 terminal: panel is 64x13 centered at (8, 5), inner is (11, 6, 58, 11).
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
         terminal
-            .draw(|frame| app.draw_init_screen(frame, frame.area()))
+            .draw(|frame| init.draw(frame, frame.area()))
             .unwrap();
 
         let panel_rect = Rect::new(8, 5, 64, 13);
@@ -696,9 +794,9 @@ mod tests {
         );
 
         // Wide UTF-8 long path also scrolls cleanly without panicking or overflowing bounds.
-        app.init_screen.input = format!("{}最終ターゲット.rs", "日本語フォルダ/".repeat(6));
+        init.input = format!("{}最終ターゲット.rs", "日本語フォルダ/".repeat(6));
         terminal
-            .draw(|frame| app.draw_init_screen(frame, frame.area()))
+            .draw(|frame| init.draw(frame, frame.area()))
             .unwrap();
         let unicode_row = row_text(terminal.backend().buffer(), input_y, inner.x, inner.width);
         assert!(
@@ -710,12 +808,10 @@ mod tests {
         assert!(unicode_cursor.x >= inner.x && unicode_cursor.x < inner.x + inner.width);
 
         // Narrow and tiny terminals must not panic and must keep cursor within bounds.
-        app.init_screen.input = long_path.to_string();
+        init.input = long_path.to_string();
         for (width, height) in [(20u16, 12u16), (12, 10), (10, 10), (6, 6), (4, 4)] {
             let mut narrow = Terminal::new(TestBackend::new(width, height)).unwrap();
-            narrow
-                .draw(|frame| app.draw_init_screen(frame, frame.area()))
-                .unwrap();
+            narrow.draw(|frame| init.draw(frame, frame.area())).unwrap();
 
             let p_w = 64u16.min(width.saturating_sub(4)).max(10).min(width);
             let p_h = 13u16.min(height.saturating_sub(2)).max(8).min(height);
