@@ -14,7 +14,7 @@ pub use keymap::{NormalAction, NormalKeyParser, SearchInput, SearchInputOutcome}
 pub use layout::{LineLayout, RenderLine, RenderLineKind};
 pub use motion::Motion;
 pub use viewport::{
-    HardLineInfo, LineType, TextEditorLine, TopVisibleLine, Viewport, WrapPendingLine,
+    CursorMode, HardLineInfo, LineType, TextEditorLine, TopVisibleLine, Viewport, WrapPendingLine,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -233,39 +233,50 @@ impl BufferView {
             return None;
         }
         let anchor = self.visual_anchor?;
-        let len = text.len();
-        let start = snap_offset_to_char_boundary(text, min(anchor, self.cursor.index).min(len));
-        let end = snap_offset_to_char_boundary(text, anchor.max(self.cursor.index).min(len));
-        if end >= len {
-            return (start < len).then_some(start..len);
-        }
-        let (end_line, _) = text.line_and_offset_at(end);
-        let line_content_end =
-            snap_offset_to_char_boundary(text, text.line_content_end(end_line).min(len));
-        let limit = if end < line_content_end {
-            line_content_end
-        } else {
-            snap_offset_to_char_boundary(text, text.line_end(end_line).min(len))
-        };
-        let mut suffix = String::new();
-        let mut window = 64usize;
-        let end_inclusive = loop {
-            let copy_end =
-                snap_offset_to_char_boundary(text, end.saturating_add(window).min(limit));
-            if copy_end <= end {
-                break end;
-            }
-            suffix.clear();
-            text.copy_range(end, copy_end, &mut suffix);
-            let mut graphemes = suffix.graphemes(true);
-            let first_len = graphemes.next().map(str::len).unwrap_or(0);
-            if copy_end >= limit || graphemes.next().is_some() {
-                break end.saturating_add(first_len).min(limit);
-            }
-            window = window.saturating_mul(2);
-        };
-        (start < end_inclusive).then_some(start..end_inclusive)
+        visual_selection_range(text, anchor, self.cursor.index)
     }
+}
+
+/// Computes the inclusive byte range for a visual selection between `anchor`
+/// and `cursor_index`, snapping interior UTF-8 offsets to char boundaries and
+/// extending the end through the full grapheme under the trailing cursor.
+#[must_use]
+pub(crate) fn visual_selection_range(
+    text: &dyn TextSource,
+    anchor: usize,
+    cursor_index: usize,
+) -> Option<Range<usize>> {
+    let len = text.len();
+    let start = snap_offset_to_char_boundary(text, min(anchor, cursor_index).min(len));
+    let end = snap_offset_to_char_boundary(text, anchor.max(cursor_index).min(len));
+    if end >= len {
+        return (start < len).then_some(start..len);
+    }
+    let (end_line, _) = text.line_and_offset_at(end);
+    let line_content_end =
+        snap_offset_to_char_boundary(text, text.line_content_end(end_line).min(len));
+    let limit = if end < line_content_end {
+        line_content_end
+    } else {
+        snap_offset_to_char_boundary(text, text.line_end(end_line).min(len))
+    };
+    let mut suffix = String::new();
+    let mut window = 64usize;
+    let end_inclusive = loop {
+        let copy_end = snap_offset_to_char_boundary(text, end.saturating_add(window).min(limit));
+        if copy_end <= end {
+            break end;
+        }
+        suffix.clear();
+        text.copy_range(end, copy_end, &mut suffix);
+        let mut graphemes = suffix.graphemes(true);
+        let first_len = graphemes.next().map(str::len).unwrap_or(0);
+        if copy_end >= limit || graphemes.next().is_some() {
+            break end.saturating_add(first_len).min(limit);
+        }
+        window = window.saturating_mul(2);
+    };
+    (start < end_inclusive).then_some(start..end_inclusive)
 }
 
 fn snap_offset_to_char_boundary(text: &dyn TextSource, offset: usize) -> usize {

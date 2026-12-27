@@ -10,6 +10,7 @@ use super::*;
 use crate::piece_tree::PieceTree;
 use crate::syntax::SyntaxWindow;
 use crate::text::SearchDirection;
+use crate::view::CursorMode;
 
 fn generate_rust_source(num_functions: usize) -> String {
     let mut s = String::with_capacity(num_functions * 220);
@@ -78,7 +79,7 @@ fn run_perf_benchmarks() {
             for _ in 0..iters {
                 app.handle_key_event(key(KeyCode::Char('b')));
             }
-            black_box(app.active_view().cursor.index);
+            black_box(app.active_viewport().cursor_index());
         });
     }
 
@@ -98,7 +99,7 @@ fn run_perf_benchmarks() {
                 );
                 app.apply_editor_motion(Motion::LineStart, 1);
             }
-            black_box(app.active_view().cursor.index);
+            black_box(app.active_viewport().cursor_index());
         });
     }
 
@@ -113,7 +114,7 @@ fn run_perf_benchmarks() {
             for _ in 0..iters {
                 app.handle_key_event(key(KeyCode::Char('{')));
             }
-            black_box(app.active_view().cursor.index);
+            black_box(app.active_viewport().cursor_index());
         });
     }
 
@@ -126,7 +127,7 @@ fn run_perf_benchmarks() {
                 app.run_editor_search("function_1500", SearchDirection::Forward);
                 app.run_editor_search("function_10", SearchDirection::Backward);
             }
-            black_box(app.active_view().cursor.index);
+            black_box(app.active_viewport().cursor_index());
         });
     }
 
@@ -171,7 +172,7 @@ fn run_perf_benchmarks() {
             for _ in 0..iters {
                 app.apply_editor_motion(Motion::PageDown, 1);
             }
-            black_box(app.active_view().cursor.index);
+            black_box(app.active_viewport().cursor_index());
         });
     }
 
@@ -202,7 +203,7 @@ fn run_perf_benchmarks() {
             for _ in 0..iters {
                 app.apply_editor_motion(Motion::Left, 1);
             }
-            black_box(app.active_view().cursor.index);
+            black_box(app.active_viewport().cursor_index());
         });
     }
 
@@ -231,9 +232,11 @@ fn run_perf_benchmarks() {
         let t0 = Instant::now();
         app.active_document_mut().compute_line_starts_with_wrap();
         for _ in 0..50 {
-            app.move_down();
+            let doc = app.active_document_mut();
+            doc.viewport
+                .move_down(doc.buffer.tree(), CursorMode::Normal);
         }
-        black_box(app.active_view().cursor.index);
+        black_box(app.active_viewport().cursor_index());
         let elapsed = t0.elapsed();
         println!(
             "long_wrapped_line (100KB+50j):   {:>10.3} ms",
@@ -305,11 +308,7 @@ fn run_perf_benchmarks() {
 
         let mut app2 = make_rust_app(&source, 120, 45, true);
         let inside_pos = source.find("let mut total").unwrap() + 10;
-        let (inside_line, _) = app2
-            .active_buffer()
-            .tree()
-            .get_line_and_offset_at(inside_pos);
-        app2.jump_to_byte_offset(inside_line, inside_pos);
+        app2.jump_to_byte_offset(inside_pos);
         app2.active_document_mut().mode = Mode::Insert;
         let t0 = Instant::now();
         for i in 0..20 {

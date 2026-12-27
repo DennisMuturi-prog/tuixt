@@ -316,7 +316,35 @@ pub(super) fn formatted_doc_text_cached_in(
     text
 }
 
+#[inline]
+fn decimal_digits(mut n: usize) -> usize {
+    let mut digits = 1usize;
+    while n >= 10 {
+        n /= 10;
+        digits += 1;
+    }
+    digits
+}
+
 impl App {
+    /// Gutter width for a document with `line_count` lines.
+    ///
+    /// The number column grows with the widest line number, with one leading
+    /// padding column followed by the separator column. Small files keep the
+    /// classic five-column gutter so the layout stays stable across most docs.
+    pub(super) fn gutter_width_for_line_count(line_count: usize) -> u16 {
+        let digits = decimal_digits(line_count.max(1)).clamp(3, 10);
+        (digits + 2) as u16
+    }
+
+    pub(super) fn editor_gutter_width(&self) -> u16 {
+        if self.documents.is_empty() {
+            return Self::gutter_width_for_line_count(1);
+        }
+        let line_count = self.active_buffer().tree().get_line_feed_count() + 1;
+        Self::gutter_width_for_line_count(line_count)
+    }
+
     pub(super) fn draw_synchronized(&mut self, terminal: &mut DefaultTerminal) -> io::Result<()> {
         let desired_cursor_style = self.desired_cursor_style();
         let sync_cursor = self.last_cursor_style != Some(desired_cursor_style);
@@ -427,8 +455,8 @@ impl App {
     fn completion_anchor(&self, text_area: Rect) -> CompletionAnchor {
         CompletionAnchor {
             text_area,
-            cursor_col: self.active_viewport().column_number,
-            cursor_row: self.active_viewport().row_number,
+            cursor_col: self.active_viewport().column_number(),
+            cursor_row: self.active_viewport().row_number(),
         }
     }
 
@@ -558,8 +586,8 @@ impl App {
             && layout.text.width > 0
             && layout.text.height > 0
         {
-            let col_u16 = u16::try_from(self.active_viewport().column_number).unwrap_or(u16::MAX);
-            let row_u16 = u16::try_from(self.active_viewport().row_number).unwrap_or(u16::MAX);
+            let col_u16 = u16::try_from(self.active_viewport().column_number()).unwrap_or(u16::MAX);
+            let row_u16 = u16::try_from(self.active_viewport().row_number()).unwrap_or(u16::MAX);
             let cursor_x = layout
                 .text
                 .x
@@ -576,7 +604,7 @@ impl App {
         }
 
         let current_line = self.active_document().current_hard_line() + 1;
-        let current_col = self.active_viewport().line_column + 1;
+        let current_col = self.active_viewport().line_column() + 1;
         self.draw_footer(frame, layout.footer, current_line, current_col);
 
         if self.completion_popup_visible() {
@@ -691,12 +719,11 @@ impl App {
         layers: &crate::render::DecorationLayers,
     ) {
         let viewport = self.active_viewport();
-        let view = self.active_view();
-        let window_text = &viewport.window_text;
-        let active_row = viewport.row_number;
+        let window_text = viewport.window_text();
+        let active_row = viewport.row_number();
         let show_active = !self.explorer.open;
         let number_width = (gutter_rect.width as usize).saturating_sub(1);
-        let mut line_number_display = viewport.top_visible_line.hard_line_info.hard_line_no + 1;
+        let mut line_number_display = viewport.top_visible_line().hard_line_info.hard_line_no + 1;
         let has_diagnostics = !self.active_file().diagnostics.is_empty();
 
         let base_text_style = Style::default().fg(theme::TEXT).bg(theme::BG);
@@ -711,11 +738,12 @@ impl App {
         let mut sweep_scratch = SweepScratch::default();
         let mut num_buf = [b' '; 20];
 
-        let top_idx = viewport.top_visible_line.pos_into_render_lines;
-        let max_rows = (text_rect.height as usize).min(view.height);
-        let render_slice = if top_idx < viewport.render_lines.len() {
-            let end = (top_idx + max_rows).min(viewport.render_lines.len());
-            &viewport.render_lines[top_idx..end]
+        let top_idx = viewport.top_visible_line().pos_into_render_lines;
+        let max_rows = (text_rect.height as usize).min(viewport.height());
+        let render_lines = viewport.render_lines();
+        let render_slice = if top_idx < render_lines.len() {
+            let end = (top_idx + max_rows).min(render_lines.len());
+            &render_lines[top_idx..end]
         } else {
             &[]
         };
@@ -840,9 +868,9 @@ impl App {
             let Some((content, rel_start, pad_cols)) = crate::render::slice_viewport_row(
                 window_text,
                 *line,
-                view.wrap,
-                viewport.start_of_line,
-                view.width,
+                viewport.wrap(),
+                viewport.start_of_line(),
+                viewport.width(),
             ) else {
                 fill_row_rest(buf, text_rect.x, y, text_max_x, tail_style);
                 continue;
@@ -860,7 +888,7 @@ impl App {
                 if layers.is_empty() {
                     x = write_str_to_row(buf, x, y, text_max_x, content, base_text_style);
                 } else {
-                    let global_start = viewport.buffer_start_index.saturating_add(rel_start);
+                    let global_start = viewport.buffer_start_index().saturating_add(rel_start);
                     let global_end = global_start.saturating_add(content.len());
                     layers.collect_local_spans(
                         global_start..global_end,
@@ -1740,7 +1768,7 @@ impl App {
         frame.render_widget(widget, popup_rect);
     }
     pub(super) fn diagnostic_at_cursor_or_line(&self) -> Option<&Diagnostic> {
-        let cursor_pos = self.byte_offset_to_lsp_position(self.active_view().cursor.index);
+        let cursor_pos = self.byte_offset_to_lsp_position(self.active_viewport().cursor_index());
         self.active_file().diagnostics.at_position(cursor_pos)
     }
     pub(super) fn sanitize_single_line(text: &str) -> String {
@@ -1914,8 +1942,7 @@ impl App {
     fn editor_decoration_layers(&self) -> crate::render::DecorationLayers {
         let mut layers = crate::render::DecorationLayers::new();
         let visible_start = self.active_document().visible_start_byte();
-        let visible_end =
-            self.active_viewport().buffer_start_index + self.active_viewport().window_text.len();
+        let visible_end = self.active_viewport().visible_end_byte();
         if !self.explorer.open {
             let line_range = self.current_line_byte_range();
             let start = max(line_range.start, visible_start);
@@ -2290,8 +2317,7 @@ mod tests {
     fn cursor_and_completion_popup_clamp_safely_on_shrink_lag() {
         let mut app = ui_test_app("fn main() {\n    println!();\n}\n", 80, 24);
         app.active_document_mut().mode = Mode::Insert;
-        app.active_viewport_mut().row_number = 50;
-        app.active_viewport_mut().column_number = 200;
+        app.active_viewport_mut().set_row_column_for_test(50, 200);
         app.active_file_mut()
             .completion
             .open_for_test(vec![CompletionItem {
@@ -2306,8 +2332,7 @@ mod tests {
         assert!(pos.x < 20 && pos.y < 12, "cursor out of bounds: {pos:?}");
 
         // Direct completion draw with huge viewport row/col must clamp inside area
-        app.active_viewport_mut().row_number = 999;
-        app.active_viewport_mut().column_number = 999;
+        app.active_viewport_mut().set_row_column_for_test(999, 999);
         small
             .draw(|frame| {
                 let area = frame.area();
@@ -2331,9 +2356,9 @@ mod tests {
     fn render_editor_gutter_and_text_preserves_alignment_across_split_wide_char() {
         for (content, expected_row) in [("漢abc\n", " abc"), ("😀xy\n", " xy ")] {
             let mut app = ui_test_app(content, 20, 6);
-            app.active_view_mut().wrap = false;
+            app.active_viewport_mut().set_wrap(false);
             app.active_document_mut().compute_line_starts_with_no_wrap();
-            app.active_viewport_mut().start_of_line = 1;
+            app.active_viewport_mut().set_start_of_line_for_test(1);
 
             let gutter_rect = Rect::new(0, 0, 3, 2);
             let text_rect = Rect::new(3, 0, 4, 2);

@@ -450,26 +450,25 @@ mod tests {
     /// `sweep_local_spans` primitives as `App::render_editor_gutter_and_text`.
     fn render_viewport_rows(
         viewport: &Viewport,
-        view: &BufferView,
         decorations: &DecorationLayers,
     ) -> Vec<Line<'static>> {
-        let window_text = &viewport.window_text;
+        let window_text = viewport.window_text();
         let mut local_spans = Vec::new();
         let mut boundaries = Vec::new();
         let mut sweep_scratch = SweepScratch::default();
         let mut lines = Vec::new();
         for &line in viewport
-            .render_lines
+            .render_lines()
             .iter()
-            .skip(viewport.top_visible_line.pos_into_render_lines)
-            .take(view.height)
+            .skip(viewport.top_visible_line().pos_into_render_lines)
+            .take(viewport.height())
         {
             let Some((trimmed, rel_start, pad_cols)) = slice_viewport_row(
                 window_text,
                 line,
-                view.wrap,
-                viewport.start_of_line,
-                view.width,
+                viewport.wrap(),
+                viewport.start_of_line(),
+                viewport.width(),
             ) else {
                 lines.push(Line::from(""));
                 continue;
@@ -479,7 +478,7 @@ mod tests {
                 spans.push(Span::raw(" ".repeat(pad_cols)));
             }
             if !trimmed.is_empty() {
-                let global_start = viewport.buffer_start_index.saturating_add(rel_start);
+                let global_start = viewport.buffer_start_index().saturating_add(rel_start);
                 let global_end = global_start.saturating_add(trimmed.len());
                 decorations.collect_local_spans(
                     global_start..global_end,
@@ -602,15 +601,13 @@ mod tests {
             DecorationLayers, diagnostic_spans, syntax_spans, visual_selection_spans,
         };
         let text = ReadOnlyText::new("fn main() {}\nlet x = 1;\n");
-        let mut viewport = Viewport::default();
-        text.copy_lines(0, 10, &mut viewport.window_text);
-        viewport.compute_line_starts_with_no_wrap(&text);
-        let view = BufferView::new(40, 5, false);
+        let mut viewport = Viewport::new(40, 5, false);
+        viewport.refresh_window(&text);
         let mut layers = DecorationLayers::new();
         layers.push(syntax_spans(&[(Style::default().fg(Color::Red), 0..2)]));
         layers.push(diagnostic_spans(&[(Color::Yellow, 0..2)]));
         layers.push(visual_selection_spans(0..1));
-        let lines = render_viewport_rows(&viewport, &view, &layers);
+        let lines = render_viewport_rows(&viewport, &layers);
         assert_eq!(lines.len(), 3);
         let first_style = lines[0]
             .spans
@@ -635,13 +632,10 @@ mod tests {
     #[test]
     fn slice_viewport_row_supports_horizontal_scroll_without_duplicating_editor_layout() {
         let text = ReadOnlyText::new("abcdefghij\nxy");
-        let mut viewport = Viewport::default();
-        text.copy_lines(0, 10, &mut viewport.window_text);
-        viewport.compute_line_starts_with_no_wrap(&text);
-        viewport.start_of_line = 4;
-        let mut view = BufferView::new(4, 4, false);
-        view.wrap = false;
-        let lines = render_viewport_rows(&viewport, &view, &DecorationLayers::new());
+        let mut viewport = Viewport::new(4, 4, false);
+        viewport.refresh_window(&text);
+        viewport.set_start_of_line_for_test(4);
+        let lines = render_viewport_rows(&viewport, &DecorationLayers::new());
         let first: String = lines[0].spans.iter().map(|s| s.content.clone()).collect();
         assert_eq!(first, "efgh");
     }
@@ -857,26 +851,27 @@ mod tests {
     #[test]
     fn slice_viewport_row_pads_split_wide_char_on_horizontal_scroll() {
         let text = ReadOnlyText::new("漢abc");
-        let mut viewport = Viewport::default();
-        text.copy_lines(0, 10, &mut viewport.window_text);
-        viewport.compute_line_starts_with_no_wrap(&text);
-        viewport.start_of_line = 1;
+        let mut viewport = Viewport::new(4, 2, false);
+        viewport.refresh_window(&text);
+        viewport.set_start_of_line_for_test(1);
 
-        let mut view = BufferView::new(4, 2, false);
-        view.wrap = false;
-        let lines = render_viewport_rows(&viewport, &view, &DecorationLayers::new());
+        let lines = render_viewport_rows(&viewport, &DecorationLayers::new());
         let rendered: String = lines[0].spans.iter().map(|s| s.content.as_ref()).collect();
         assert_eq!(rendered, " abc");
 
         // Narrower width truncates after accounting for the leading pad column
-        view.width = 3;
-        let lines = render_viewport_rows(&viewport, &view, &DecorationLayers::new());
+        let mut viewport3 = Viewport::new(3, 2, false);
+        viewport3.refresh_window(&text);
+        viewport3.set_start_of_line_for_test(1);
+        let lines = render_viewport_rows(&viewport3, &DecorationLayers::new());
         let rendered: String = lines[0].spans.iter().map(|s| s.content.as_ref()).collect();
         assert_eq!(rendered, " ab");
 
         // Width == 1 shows only the pad column
-        view.width = 1;
-        let lines = render_viewport_rows(&viewport, &view, &DecorationLayers::new());
+        let mut viewport1 = Viewport::new(1, 2, false);
+        viewport1.refresh_window(&text);
+        viewport1.set_start_of_line_for_test(1);
+        let lines = render_viewport_rows(&viewport1, &DecorationLayers::new());
         let rendered: String = lines[0].spans.iter().map(|s| s.content.as_ref()).collect();
         assert_eq!(rendered, " ");
     }

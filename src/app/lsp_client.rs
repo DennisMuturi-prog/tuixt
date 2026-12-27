@@ -312,7 +312,7 @@ impl App {
         } else {
             CompletionTriggerSource::Manual
         };
-        let position = self.byte_offset_to_lsp_position(self.active_view().cursor.index);
+        let position = self.byte_offset_to_lsp_position(self.active_viewport().cursor_index());
         let context = Some(CompletionContext {
             trigger_kind,
             trigger_character,
@@ -442,19 +442,20 @@ impl App {
         let Some(ref mut syntax) = doc.file.syntax else {
             return false;
         };
-        let cursor_index = doc.view.cursor.index;
+        let cursor_index = doc.viewport.cursor_index();
         syntax.is_in_comment_or_string(doc.buffer.text(), cursor_index)
     }
     pub(super) fn identifier_prefix_at_cursor(&self) -> String {
-        let cursor = self.active_view().cursor.index;
+        let cursor = self.active_viewport().cursor_index();
         if cursor == 0 {
             return String::new();
         }
         let vp = self.active_viewport();
-        let buf_start = vp.buffer_start_index;
-        if cursor > buf_start && cursor <= buf_start + vp.window_text.len() {
-            let rel = vp.window_text.floor_char_boundary(cursor - buf_start);
-            return completion::trailing_identifier(&vp.window_text[..rel]).to_string();
+        let buf_start = vp.buffer_start_index();
+        if cursor > buf_start && cursor <= vp.visible_end_byte() {
+            let window_text = vp.window_text();
+            let rel = window_text.floor_char_boundary(cursor - buf_start);
+            return completion::trailing_identifier(&window_text[..rel]).to_string();
         }
         let tree = self.active_buffer().tree();
         let (_, line_start) = tree.get_line_and_offset_at(cursor);
@@ -586,7 +587,7 @@ impl App {
                 self.byte_offset_to_lsp_position(byte_range.end),
             )
         } else {
-            let pos = self.byte_offset_to_lsp_position(self.active_view().cursor.index);
+            let pos = self.byte_offset_to_lsp_position(self.active_viewport().cursor_index());
             LspRange::new(pos, pos)
         };
 
@@ -638,7 +639,7 @@ impl App {
         ) else {
             return;
         };
-        let position = self.byte_offset_to_lsp_position(self.active_view().cursor.index);
+        let position = self.byte_offset_to_lsp_position(self.active_viewport().cursor_index());
         let params = DefinitionParams {
             work_done_progress_params: WorkDoneProgressParams::default(),
             partial_result_params: PartialResultParams::default(),
@@ -666,7 +667,7 @@ impl App {
         ) else {
             return;
         };
-        let position = self.byte_offset_to_lsp_position(self.active_view().cursor.index);
+        let position = self.byte_offset_to_lsp_position(self.active_viewport().cursor_index());
         let params = HoverParams {
             work_done_progress_params: WorkDoneProgressParams::default(),
             text_document_position_params: TextDocumentPositionParams {
@@ -1064,12 +1065,12 @@ impl App {
             return ApplyEditsOutcome::NoOp;
         }
 
-        let orig_cursor = self.active_view().cursor.index;
+        let orig_cursor = self.active_viewport().cursor_index();
         let orig_line = self.active_document().current_hard_line();
-        let orig_col = self.active_viewport().line_column;
+        let orig_col = self.active_viewport().line_column();
         let orig_top_line = self
             .active_viewport()
-            .top_visible_line
+            .top_visible_line()
             .hard_line_info
             .hard_line_no;
 
@@ -1177,13 +1178,13 @@ impl App {
             }
         };
 
-        let clamped_top = orig_top_line.min(new_total_lines.saturating_sub(1));
-        let new_top_line = clamped_top_line(clamped_top, self.active_view().height, target_line, 0);
         let doc = self.active_document_mut();
-        doc.view.cursor.index = new_cursor;
-        doc.reanchor_viewport_to_line(new_top_line);
-        self.compute_position_from_index_due_to_insertion();
-        self.compute_new_horizontal_start_line();
+        doc.viewport.reanchor_preserving_top(
+            doc.buffer.tree(),
+            orig_top_line,
+            target_line,
+            new_cursor,
+        );
 
         self.reparse_syntax_tree(batch_byte_edit);
         self.lsp_did_change_full();
@@ -1273,7 +1274,7 @@ impl App {
         active
     }
     pub(super) fn jump_to_diagnostic(&mut self, direction: DiagnosticDirection) {
-        let cursor_pos = self.byte_offset_to_lsp_position(self.active_view().cursor.index);
+        let cursor_pos = self.byte_offset_to_lsp_position(self.active_viewport().cursor_index());
         let Some(target) = self
             .active_file()
             .diagnostics
@@ -1285,50 +1286,12 @@ impl App {
     }
     pub(super) fn jump_to_lsp_position(&mut self, position: LspPosition) {
         let target_offset = self.lsp_position_to_byte_offset(position);
-        self.jump_to_byte_offset(
-            usize::try_from(position.line).unwrap_or(usize::MAX),
-            target_offset,
-        );
+        self.jump_to_byte_offset(target_offset);
     }
-    pub(super) fn jump_to_byte_offset(&mut self, target_line: usize, target_offset: usize) {
-        let total_lines = self.active_buffer().tree().get_line_feed_count() + 1;
-        let target_offset = target_offset.min(self.active_buffer().tree().get_tree_len());
-        let target_line = if target_line >= total_lines {
-            self.active_buffer()
-                .tree()
-                .get_line_and_offset_at(target_offset)
-                .0
-                .min(total_lines.saturating_sub(1))
-        } else {
-            target_line
-        };
-        let buf_end =
-            self.active_viewport().buffer_start_index + self.active_viewport().window_text.len();
-        if target_offset < self.active_viewport().buffer_start_index || target_offset >= buf_end {
-            let new_top_line = target_line.saturating_sub(self.active_view().height / 2);
-            let doc = self.active_document_mut();
-            doc.view.cursor.index = target_offset;
-            doc.reanchor_viewport_to_line(new_top_line);
-        } else {
-            let doc = self.active_document_mut();
-            if doc.view.wrap && target_offset >= doc.viewport.buffer_start_index {
-                let relative_offset = target_offset - doc.viewport.buffer_start_index;
-                doc.ensure_wrap_covers_offset(relative_offset);
-            }
-            doc.view.cursor.index = target_offset;
-        }
-        if target_offset
-            < self
-                .active_viewport()
-                .top_visible_line
-                .hard_line_info
-                .start_idx_in_global_buf
-        {
-            self.compute_position_from_index_due_to_deletion();
-        } else {
-            self.compute_position_from_index_due_to_insertion();
-        }
-        self.compute_new_horizontal_start_line();
+    pub(super) fn jump_to_byte_offset(&mut self, target_offset: usize) {
+        let doc = self.active_document_mut();
+        doc.viewport
+            .jump_to_byte_offset(doc.buffer.tree(), target_offset);
     }
     pub(super) fn handle_lsp_definition(&mut self, locations: Vec<Location>) {
         let Some(location) = locations.first() else {
@@ -1555,16 +1518,20 @@ mod tests {
         let (_tx, rx) = mpsc::channel();
         let mut app = App::with_viewport(source, 80, 24, false, "main.c".to_string(), rx);
 
-        app.active_view_mut().cursor.index = source.find("stdio").unwrap() + 1;
+        app.active_viewport_mut()
+            .set_cursor_index(source.find("stdio").unwrap() + 1);
         assert!(app.is_cursor_in_comment_or_string());
 
-        app.active_view_mut().cursor.index = source.find("line comment").unwrap() + 2;
+        app.active_viewport_mut()
+            .set_cursor_index(source.find("line comment").unwrap() + 2);
         assert!(app.is_cursor_in_comment_or_string());
 
-        app.active_view_mut().cursor.index = source.find("block comment").unwrap() + 2;
+        app.active_viewport_mut()
+            .set_cursor_index(source.find("block comment").unwrap() + 2);
         assert!(app.is_cursor_in_comment_or_string());
 
-        app.active_view_mut().cursor.index = source.find("int x").unwrap() + 2;
+        app.active_viewport_mut()
+            .set_cursor_index(source.find("int x").unwrap() + 2);
         assert!(!app.is_cursor_in_comment_or_string());
     }
 
@@ -1577,19 +1544,19 @@ mod tests {
         app.active_document_mut().compute_line_starts_with_wrap();
         // Initial wrap is capped by height, so render_lines does not yet cover deep inside line 0.
         let deep_in_line0 = long_line.len() - 5;
-        assert!(deep_in_line0 < app.active_viewport().window_text.len());
-        app.jump_to_byte_offset(0, deep_in_line0);
-        assert_eq!(app.active_view().cursor.index, deep_in_line0);
-        assert!(app.active_viewport().row_number < app.active_view().height);
+        assert!(deep_in_line0 < app.active_viewport().window_text().len());
+        app.jump_to_byte_offset(deep_in_line0);
+        assert_eq!(app.active_viewport().cursor_index(), deep_in_line0);
+        assert!(app.active_viewport().row_number() < app.active_viewport().height());
 
         // Jump to line 1 after the long wrapped line.
         let line1_offset = content.find("target_line").unwrap();
-        app.jump_to_byte_offset(1, line1_offset + 3);
-        assert_eq!(app.active_view().cursor.index, line1_offset + 3);
-        assert!(app.active_viewport().row_number < app.active_view().height);
+        app.jump_to_byte_offset(line1_offset + 3);
+        assert_eq!(app.active_viewport().cursor_index(), line1_offset + 3);
+        assert!(app.active_viewport().row_number() < app.active_viewport().height());
 
         // apply_text_edits back at top while cursor ends deep inside the long wrapped line.
-        app.jump_to_byte_offset(0, deep_in_line0);
+        app.jump_to_byte_offset(deep_in_line0);
         assert!(app.apply_text_edits(
             &[TextEdit::new(
                 LspRange::new(LspPosition::new(0, 0), LspPosition::new(0, 4)),
@@ -1597,8 +1564,8 @@ mod tests {
             )],
             CursorPlacement::TrackByteOffset,
         ));
-        assert_eq!(app.active_view().cursor.index, deep_in_line0);
-        assert!(app.active_viewport().row_number < app.active_view().height);
+        assert_eq!(app.active_viewport().cursor_index(), deep_in_line0);
+        assert!(app.active_viewport().row_number() < app.active_viewport().height());
     }
 
     #[test]
@@ -1610,16 +1577,16 @@ mod tests {
 
         app.jump_to_lsp_position(LspPosition::new(500, 10));
         let total_lines = app.active_buffer().tree().get_line_feed_count() + 1;
-        assert_eq!(app.active_view().cursor.index, content.len());
+        assert_eq!(app.active_viewport().cursor_index(), content.len());
         assert!(
             app.active_viewport()
-                .top_visible_line
+                .top_visible_line()
                 .hard_line_info
                 .hard_line_no
                 < total_lines
         );
-        assert!(!app.active_viewport().window_text.is_empty());
-        assert!(!app.active_viewport().render_lines.is_empty());
+        assert!(!app.active_viewport().window_text().is_empty());
+        assert!(!app.active_viewport().render_lines().is_empty());
     }
 
     #[test]
@@ -1628,7 +1595,7 @@ mod tests {
         let mut app =
             App::with_viewport("hello world\n", 80, 24, false, "order.rs".to_string(), rx);
         app.active_document_mut().compute_line_starts_with_no_wrap();
-        app.active_view_mut().cursor.index = 5;
+        app.active_viewport_mut().set_cursor_index(5);
 
         let pos = LspPosition::new(0, 5);
         assert!(app.apply_text_edits(
@@ -1643,7 +1610,7 @@ mod tests {
         let mut text = String::new();
         app.active_buffer().tree().get_text(&mut text);
         assert_eq!(text, "helloABC world\n");
-        assert_eq!(app.active_view().cursor.index, 8);
+        assert_eq!(app.active_viewport().cursor_index(), 8);
     }
 
     #[test]

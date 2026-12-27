@@ -4,6 +4,7 @@ use gen_lsp_types::{CodeActionProvider, CompletionItemKind, DocumentFormattingPr
 use ratatui::style::Color;
 
 use super::*;
+use crate::view::CursorMode;
 
 fn test_app() -> App {
     let (_tx, rx) = mpsc::channel();
@@ -108,7 +109,7 @@ fn lsp_document_lifecycle_and_completion_insertion() {
     }
 
     // Move cursor to end of "pri" (line 1, col 7 -> byte offset 19)
-    app.active_view_mut().cursor.index = 19;
+    app.active_viewport_mut().set_cursor_index(19);
     app.active_document_mut().mode = Mode::Insert;
     app.request_completions(CompletionTriggerKind::Invoked, None);
     assert!(app.active_file().completion.is_pending());
@@ -173,10 +174,10 @@ fn completion_state_machine_filters_locally_and_handles_incomplete() {
     let _ = lsp_rx.try_recv().unwrap(); // didOpen
 
     app.active_document_mut().mode = Mode::Insert;
-    app.active_view_mut().cursor.index = 16; // after 4 spaces on line 1
+    app.active_viewport_mut().set_cursor_index(16); // after 4 spaces on line 1
 
     // 1. Typing 'p' while Closed -> fires Invoked completion and enters Pending
-    app.insert(app.active_view().cursor.index, "p");
+    app.insert(app.active_viewport().cursor_index(), "p");
     app.update_completion_after_char('p', "p");
     let _ = lsp_rx.try_recv().unwrap(); // didChange
     match lsp_rx.try_recv().unwrap() {
@@ -205,7 +206,7 @@ fn completion_state_machine_filters_locally_and_handles_incomplete() {
     ]);
 
     // 3. Typing 'r' while Open with is_incomplete: false -> filters locally, NO new request
-    app.insert(app.active_view().cursor.index, "r");
+    app.insert(app.active_viewport().cursor_index(), "r");
     app.update_completion_after_char('r', "r");
     match lsp_rx.try_recv().unwrap() {
         ToLspMessage::Notification(n) => assert_eq!(n.method, "textDocument/didChange"),
@@ -224,7 +225,7 @@ fn completion_state_machine_filters_locally_and_handles_incomplete() {
     app.active_file_mut()
         .completion
         .set_incomplete_for_test(true);
-    app.insert(app.active_view().cursor.index, "i");
+    app.insert(app.active_viewport().cursor_index(), "i");
     app.update_completion_after_char('i', "i");
     let _ = lsp_rx.try_recv().unwrap(); // didChange
     match lsp_rx.try_recv().unwrap() {
@@ -246,8 +247,12 @@ fn make_test_app(content: &str) -> App {
 #[test]
 fn auto_indent_and_smart_enter_between_braces() {
     let mut app = make_test_app("    let x = 1;");
-    app.active_view_mut().cursor.index = 14; // end of "    let x = 1;"
-    app.compute_position_from_index_due_to_insertion();
+    app.active_viewport_mut().set_cursor_index(14); // end of "    let x = 1;"
+    {
+        let doc = app.active_document_mut();
+        doc.viewport
+            .compute_position_from_index_due_to_insertion(doc.buffer.tree());
+    }
     app.handle_insert_enter();
 
     let mut text = String::new();
@@ -257,12 +262,20 @@ fn auto_indent_and_smart_enter_between_braces() {
         app.active_buffer().tree().get_tree_len(),
     );
     assert_eq!(text, "    let x = 1;\n    ");
-    assert_eq!(app.active_view().cursor.index, "    let x = 1;\n    ".len());
+    assert_eq!(
+        app.active_viewport().cursor_index(),
+        "    let x = 1;\n    ".len()
+    );
 
     // Smart Enter between { and }
     let mut app2 = make_test_app("    fn foo() {}");
-    app2.active_view_mut().cursor.index = "    fn foo() {".len();
-    app2.compute_position_from_index_due_to_insertion();
+    app2.active_viewport_mut()
+        .set_cursor_index("    fn foo() {".len());
+    {
+        let doc = app2.active_document_mut();
+        doc.viewport
+            .compute_position_from_index_due_to_insertion(doc.buffer.tree());
+    }
     app2.handle_insert_enter();
 
     let mut text2 = String::new();
@@ -273,7 +286,7 @@ fn auto_indent_and_smart_enter_between_braces() {
     );
     assert_eq!(text2, "    fn foo() {\n        \n    }");
     assert_eq!(
-        app2.active_view().cursor.index,
+        app2.active_viewport().cursor_index(),
         "    fn foo() {\n        ".len()
     );
 }
@@ -291,7 +304,7 @@ fn autopairs_overtype_and_pair_backspace() {
         app.active_buffer().tree().get_tree_len(),
     );
     assert_eq!(text, "()");
-    assert_eq!(app.active_view().cursor.index, 1);
+    assert_eq!(app.active_viewport().cursor_index(), 1);
 
     // Overtyping ')' moves cursor past ')' without duplicating it
     app.handle_insert_char(')');
@@ -302,11 +315,11 @@ fn autopairs_overtype_and_pair_backspace() {
         app.active_buffer().tree().get_tree_len(),
     );
     assert_eq!(text, "()");
-    assert_eq!(app.active_view().cursor.index, 2);
+    assert_eq!(app.active_viewport().cursor_index(), 2);
 
     // Pair-aware backspace deletes both '[' and ']'
     app.handle_insert_char('[');
-    assert_eq!(app.active_view().cursor.index, 3);
+    assert_eq!(app.active_viewport().cursor_index(), 3);
     app.handle_insert_backspace();
     text.clear();
     app.active_buffer().tree().get_sub_text(
@@ -315,7 +328,7 @@ fn autopairs_overtype_and_pair_backspace() {
         app.active_buffer().tree().get_tree_len(),
     );
     assert_eq!(text, "()");
-    assert_eq!(app.active_view().cursor.index, 2);
+    assert_eq!(app.active_viewport().cursor_index(), 2);
 }
 
 #[test]
@@ -331,7 +344,7 @@ fn tab_backtab_soft_backspace_and_open_lines() {
         app.active_buffer().tree().get_tree_len(),
     );
     assert_eq!(text, "    let x = 1;");
-    assert_eq!(app.active_view().cursor.index, 4);
+    assert_eq!(app.active_viewport().cursor_index(), 4);
 
     // Soft-tab backspace deletes 4 spaces at once
     app.handle_insert_backspace();
@@ -342,7 +355,7 @@ fn tab_backtab_soft_backspace_and_open_lines() {
         app.active_buffer().tree().get_tree_len(),
     );
     assert_eq!(text, "let x = 1;");
-    assert_eq!(app.active_view().cursor.index, 0);
+    assert_eq!(app.active_viewport().cursor_index(), 0);
 
     // Tab then BackTab dedents line while keeping cursor on same text
     app.handle_insert_tab();
@@ -355,7 +368,7 @@ fn tab_backtab_soft_backspace_and_open_lines() {
         app.active_buffer().tree().get_tree_len(),
     );
     assert_eq!(text, "alet x = 1;");
-    assert_eq!(app.active_view().cursor.index, 1);
+    assert_eq!(app.active_viewport().cursor_index(), 1);
 
     // Normal-mode 'o' opens indented line below
     let mut app2 = make_test_app("fn main() {");
@@ -374,8 +387,8 @@ fn tab_backtab_soft_backspace_and_open_lines() {
     let mem = crate::fs::MemoryFs::new();
     mem.add_dir("/src");
     app3.set_fs(mem);
-    app3.active_view_mut().visual_anchor = Some(0);
-    app3.active_view_mut().cursor.index = 4; // inclusive visual range covers "hello"
+    app3.active_viewport_mut().set_visual_anchor(Some(0));
+    app3.active_viewport_mut().set_cursor_index(4);
     app3.active_document_mut().mode = Mode::Visual;
     app3.surround_visual_selection('(', ')');
     let mut text3 = String::new();
@@ -449,7 +462,8 @@ fn lsp_diagnostics_filtering_counts_and_current_line() {
     );
 
     // Move cursor onto line 1 -> current diagnostic message & footer summary reflect it
-    app.active_view_mut().cursor.index = "fn main() {\n    let x = ".len();
+    app.active_viewport_mut()
+        .set_cursor_index("fn main() {\n    let x = ".len());
     assert_eq!(
         app.diagnostic_at_cursor_or_line()
             .map(diagnostics::message_text),
@@ -483,17 +497,17 @@ fn lsp_diagnostics_navigation_and_rendering() {
     app.jump_to_diagnostic(DiagnosticDirection::Next);
     let err1_off = app.lsp_position_to_byte_offset(LspPosition::new(1, 12));
     let warn2_off = app.lsp_position_to_byte_offset(LspPosition::new(2, 12));
-    assert_eq!(app.active_view().cursor.index, err1_off);
+    assert_eq!(app.active_viewport().cursor_index(), err1_off);
 
     app.jump_to_diagnostic(DiagnosticDirection::Next);
-    assert_eq!(app.active_view().cursor.index, warn2_off);
+    assert_eq!(app.active_viewport().cursor_index(), warn2_off);
 
     app.jump_to_diagnostic(DiagnosticDirection::Next);
-    assert_eq!(app.active_view().cursor.index, err1_off);
+    assert_eq!(app.active_viewport().cursor_index(), err1_off);
 
     // Jump backward ([d) wraps to warn 2
     app.jump_to_diagnostic(DiagnosticDirection::Prev);
-    assert_eq!(app.active_view().cursor.index, warn2_off);
+    assert_eq!(app.active_viewport().cursor_index(), warn2_off);
 
     // Gutter colors line 1 red and line 2 yellow, and text underlines the diagnostic span
     let buf = app.render_to_buffer();
@@ -543,8 +557,13 @@ fn leader_key_triggers_code_actions_and_formatting_and_cancels() {
             "missing expr",
         )],
     );
-    app.active_view_mut().cursor.index = "fn main() {\n    let x = ".len();
-    app.compute_position_from_index_due_to_insertion();
+    app.active_viewport_mut()
+        .set_cursor_index("fn main() {\n    let x = ".len());
+    {
+        let doc = app.active_document_mut();
+        doc.viewport
+            .compute_position_from_index_due_to_insertion(doc.buffer.tree());
+    }
 
     // Unrelated key after <Space> cancels cleanly
     press_key(&mut app, KeyCode::Char(' '));
@@ -834,8 +853,10 @@ fn visual_mode_code_actions_sends_selection_range() {
 
     // Select "1 + 2" on line 1
     app.active_document_mut().mode = Mode::Visual;
-    app.active_view_mut().visual_anchor = Some("fn main() {\n    let x = ".len());
-    app.active_view_mut().cursor.index = "fn main() {\n    let x = 1 + ".len();
+    app.active_viewport_mut()
+        .set_visual_anchor(Some("fn main() {\n    let x = ".len()));
+    app.active_viewport_mut()
+        .set_cursor_index("fn main() {\n    let x = 1 + ".len());
     press_key(&mut app, KeyCode::Char(' '));
     press_key(&mut app, KeyCode::Char('l'));
     press_key(&mut app, KeyCode::Char('a'));
@@ -1113,7 +1134,7 @@ fn accepting_completion_applies_additional_text_edits_atomically() {
     let mut app = App::with_viewport(source, 80, 24, false, "src/main.rs".to_string(), ui_rx);
     app.active_document_mut().compute_line_starts_with_no_wrap();
     let read_start = source.find("    read").unwrap() + 4;
-    app.active_view_mut().cursor.index = read_start + 4;
+    app.active_viewport_mut().set_cursor_index(read_start + 4);
     app.active_document_mut().mode = Mode::Insert;
     app.active_file_mut()
         .completion
@@ -1200,10 +1221,11 @@ fn selecting_cached_completion_clears_stale_pending_resolve() {
 fn handle_resize_on_trailing_newline_does_not_loop_or_pad_empty_lines() {
     let (_tx, rx) = mpsc::channel();
     let mut app = App::with_viewport("hello\n", 20, 5, true, "test.txt".to_string(), rx);
-    app.active_view_mut().cursor.index = app.active_buffer().tree().get_tree_len();
+    let len = app.active_buffer().tree().get_tree_len();
+    app.active_viewport_mut().set_cursor_index(len);
     app.handle_resize(15, 30);
     // "hello\n" has exactly 1 content line + 1 trailing empty line.
-    assert_eq!(app.active_viewport().render_lines.len(), 2);
+    assert_eq!(app.active_viewport().render_lines().len(), 2);
 }
 
 #[test]
@@ -1212,12 +1234,12 @@ fn insert_left_from_after_empty_line_does_not_panic() {
     let mut app = App::with_viewport("\nabc", 20, 10, false, "test.txt".to_string(), rx);
     app.active_document_mut().compute_line_starts_with_no_wrap();
     app.active_document_mut().mode = Mode::Insert;
-    app.active_viewport_mut().row_number = 1;
-    app.active_viewport_mut().line_column = 0;
-    app.active_view_mut().cursor.index = 1;
+    app.active_viewport_mut().set_row_column_for_test(1, 0);
+    app.active_viewport_mut().set_line_column_for_test(0);
+    app.active_viewport_mut().set_cursor_index(1);
     app.handle_key_event(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
-    assert_eq!(app.active_view().cursor.index, 0);
-    assert_eq!(app.active_viewport().row_number, 0);
+    assert_eq!(app.active_viewport().cursor_index(), 0);
+    assert_eq!(app.active_viewport().row_number(), 0);
 }
 
 #[test]
@@ -1244,7 +1266,7 @@ fn zero_width_diagnostic_on_multibyte_char_snaps_to_char_boundary() {
     assert_eq!(ranges[0].1, 0..4);
     assert!(
         app.active_viewport()
-            .window_text
+            .window_text()
             .is_char_boundary(ranges[0].1.end)
     );
 }
@@ -1255,17 +1277,18 @@ fn move_down_scrolled_near_eof_does_not_panic() {
     let (_tx, rx) = mpsc::channel();
     let mut app = App::with_viewport(&content, 40, 10, false, "test.txt".to_string(), rx);
     // Simulate scrolled viewport where remaining render_lines < window_height.
-    while app.active_viewport().render_lines.len() < 25
+    while app.active_viewport().render_lines().len() < 25
         && app.active_document().has_more_hard_lines()
     {
         app.active_document_mut().request_more_lines();
     }
-    app.active_viewport_mut()
-        .top_visible_line
-        .pos_into_render_lines = app.active_viewport_mut().render_lines.len() - 5;
-    app.active_viewport_mut().row_number = 4;
-    app.move_down();
-    assert_eq!(app.active_viewport().row_number, 4);
+    let pos = app.active_viewport().render_lines().len() - 5;
+    app.active_viewport_mut().set_top_pos_for_test(pos);
+    app.active_viewport_mut().set_row_column_for_test(4, 0);
+    let doc = app.active_document_mut();
+    doc.viewport
+        .move_down(doc.buffer.tree(), CursorMode::Normal);
+    assert_eq!(app.active_viewport().row_number(), 4);
 }
 
 #[test]
@@ -1306,9 +1329,9 @@ fn single_segment_wrap_marks_line_independent() {
     // 2-column wide char with window_width = 1 produces a single wrapped segment.
     let mut app = App::with_viewport("🦀", 1, 10, true, "test.txt".to_string(), rx);
     app.active_document_mut().compute_line_starts_with_wrap();
-    assert_eq!(app.active_viewport().render_lines.len(), 1);
+    assert_eq!(app.active_viewport().render_lines().len(), 1);
     assert!(matches!(
-        app.active_viewport().render_lines[0].line_type,
+        app.active_viewport().render_lines()[0].line_type,
         LineType::Independent
     ));
 }
@@ -1326,7 +1349,8 @@ fn stale_lsp_completion_and_failure_events_are_ignored() {
     );
     app.active_document_mut().compute_line_starts_with_no_wrap();
     app.active_document_mut().mode = Mode::Insert;
-    app.active_view_mut().cursor.index = "fn main() {\n    p".len();
+    app.active_viewport_mut()
+        .set_cursor_index("fn main() {\n    p".len());
     app.active_file_mut()
         .completion
         .begin_fetch(CompletionTriggerSource::Manual);
@@ -1390,7 +1414,8 @@ fn completion_refresh_preserves_selection_and_does_not_mix_resolved_items() {
         ui_rx,
     );
     app.active_document_mut().mode = Mode::Insert;
-    app.active_view_mut().cursor.index = "fn main() {\n    ".len();
+    app.active_viewport_mut()
+        .set_cursor_index("fn main() {\n    ".len());
     let overloaded_a = CompletionItem {
         label: "new".to_string(),
         kind: Some(CompletionItemKind::Function),
@@ -1468,21 +1493,24 @@ fn horizontal_scrolling_clamps_visible_column_and_handles_short_lines() {
         rx,
     );
     app.active_document_mut().compute_line_starts_with_no_wrap();
-    app.active_viewport_mut().line_column = 20;
-    app.compute_new_horizontal_start_line();
-    assert!(app.active_viewport().column_number <= app.active_view().width.saturating_sub(1));
+    app.active_viewport_mut().set_line_column_for_test(20);
+    app.active_viewport_mut()
+        .compute_new_horizontal_start_line();
+    assert!(
+        app.active_viewport().column_number() <= app.active_viewport().width().saturating_sub(1)
+    );
     assert_eq!(
-        app.active_viewport().start_of_line + app.active_viewport().column_number,
+        app.active_viewport().start_of_line() + app.active_viewport().column_number(),
         20
     );
 
     // A stale start_of_line wider than the line must not underflow.
-    app.active_viewport_mut().line_column = 0;
-    app.active_viewport_mut().start_of_line = 100;
-    app.active_viewport_mut().column_number = 0;
-    app.compute_index_from_row_and_col();
-    assert_eq!(app.active_view().cursor.index, 0);
-    assert_eq!(app.active_viewport().line_column, 0);
+    app.active_viewport_mut().set_line_column_for_test(0);
+    app.active_viewport_mut().set_start_of_line_for_test(100);
+    app.active_viewport_mut().set_row_column_for_test(0, 0);
+    app.active_viewport_mut().compute_index_from_row_and_col();
+    assert_eq!(app.active_viewport().cursor_index(), 0);
+    assert_eq!(app.active_viewport().line_column(), 0);
 
     let (_tx2, rx2) = mpsc::channel();
     let mut wrap_app = App::with_viewport(
@@ -1496,9 +1524,11 @@ fn horizontal_scrolling_clamps_visible_column_and_handles_short_lines() {
     wrap_app
         .active_document_mut()
         .compute_line_starts_with_wrap();
-    wrap_app.active_viewport_mut().line_column = 12;
-    wrap_app.compute_new_horizontal_start_line();
-    assert_eq!(wrap_app.active_viewport().column_number, 4);
+    wrap_app.active_viewport_mut().set_line_column_for_test(12);
+    wrap_app
+        .active_viewport_mut()
+        .compute_new_horizontal_start_line();
+    assert_eq!(wrap_app.active_viewport().column_number(), 4);
 }
 
 #[test]
@@ -1527,34 +1557,37 @@ fn grapheme_movement_wide_chars_and_crlf_backspace() {
     let mut app = App::with_viewport("e\u{301}x", 20, 10, false, "test.txt".to_string(), rx);
     app.active_document_mut().compute_line_starts_with_no_wrap();
     app.active_document_mut().mode = Mode::Insert;
-    app.active_view_mut().cursor.index = 3; // after "e\u{301}", before "x"
-    app.compute_position_from_index_due_to_insertion();
-    app.move_left();
-    assert_eq!(app.active_view().cursor.index, 0);
-    assert_eq!(app.active_viewport().line_column, 0);
-    app.move_right();
-    assert_eq!(app.active_view().cursor.index, 3);
-    assert_eq!(app.active_viewport().line_column, 1);
+    app.active_viewport_mut().set_cursor_index(3); // after "e\u{301}", before "x"
+    let doc = app.active_document_mut();
+    doc.viewport
+        .compute_position_from_index_due_to_insertion(doc.buffer.tree());
+    doc.viewport.move_left(doc.buffer.tree());
+    assert_eq!(app.active_viewport().cursor_index(), 0);
+    assert_eq!(app.active_viewport().line_column(), 0);
+    let doc = app.active_document_mut();
+    doc.viewport.move_right(doc.buffer.tree());
+    assert_eq!(app.active_viewport().cursor_index(), 3);
+    assert_eq!(app.active_viewport().line_column(), 1);
 
     let (_tx2, rx2) = mpsc::channel();
     let mut wide = App::with_viewport("🦀", 20, 10, false, "test.txt".to_string(), rx2);
     wide.active_document_mut()
         .compute_line_starts_with_no_wrap();
     wide.handle_key_event(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE));
-    assert_eq!(wide.active_view().cursor.index, 0);
-    assert_eq!(wide.active_viewport().line_column, 0);
+    assert_eq!(wide.active_viewport().cursor_index(), 0);
+    assert_eq!(wide.active_viewport().line_column(), 0);
 
     let (_tx3, rx3) = mpsc::channel();
     let mut crlf = App::with_viewport("a\r\nb", 20, 10, false, "test.txt".to_string(), rx3);
     crlf.active_document_mut()
         .compute_line_starts_with_no_wrap();
     crlf.active_document_mut().mode = Mode::Insert;
-    crlf.active_view_mut().cursor.index = 3; // start of line "b"
+    crlf.active_viewport_mut().set_cursor_index(3); // start of line "b"
     crlf.handle_insert_backspace();
     let mut text = String::new();
     crlf.active_buffer().tree().get_text(&mut text);
     assert_eq!(text, "ab");
-    assert_eq!(crlf.active_view().cursor.index, 1);
+    assert_eq!(crlf.active_viewport().cursor_index(), 1);
 }
 
 #[test]
@@ -1575,15 +1608,15 @@ fn vim_paste_visual_delete_and_repeat_keys() {
     visual
         .active_document_mut()
         .compute_line_starts_with_no_wrap();
-    visual.active_view_mut().cursor.index = 1;
-    visual.active_view_mut().visual_anchor = Some(1);
+    visual.active_viewport_mut().set_cursor_index(1);
+    visual.active_viewport_mut().set_visual_anchor(Some(1));
     visual.active_document_mut().mode = Mode::Visual;
     press_key(&mut visual, KeyCode::Char('d'));
     let mut text = String::new();
     visual.active_buffer().tree().get_text(&mut text);
     assert_eq!(text, "a");
     assert_eq!(visual.active_document().yank_buffer, "b");
-    assert_eq!(visual.active_view().cursor.index, 0);
+    assert_eq!(visual.active_viewport().cursor_index(), 0);
 
     // Linewise yy/p inserts a new line after the current line.
     let (_tx3, rx3) = mpsc::channel();
@@ -1610,14 +1643,18 @@ fn vim_paste_visual_delete_and_repeat_keys() {
     let mut last = App::with_viewport("a\nb", 20, 10, false, "test.txt".to_string(), rx4);
     last.active_document_mut()
         .compute_line_starts_with_no_wrap();
-    last.active_view_mut().cursor.index = 2;
-    last.compute_position_from_index_due_to_insertion();
+    last.active_viewport_mut().set_cursor_index(2);
+    {
+        let doc = last.active_document_mut();
+        doc.viewport
+            .compute_position_from_index_due_to_insertion(doc.buffer.tree());
+    }
     press_key(&mut last, KeyCode::Char('d'));
     press_key(&mut last, KeyCode::Char('d'));
     let mut text = String::new();
     last.active_buffer().tree().get_text(&mut text);
     assert_eq!(text, "a");
-    assert_eq!(last.active_view().cursor.index, 0);
+    assert_eq!(last.active_viewport().cursor_index(), 0);
 
     // Repeat key events are processed in Insert mode.
     let (_tx5, rx5) = mpsc::channel();
@@ -1686,35 +1723,35 @@ fn wrap_refresh_caps_render_lines_and_resumes_when_scrolling() {
     let (_tx, rx) = mpsc::channel();
     let mut app = App::with_viewport(&content, 8, 4, true, "test.txt".to_string(), rx);
     app.active_document_mut().compute_line_starts_with_wrap();
-    let full_render_lines = app.active_viewport().render_lines.len();
+    let full_render_lines = app.active_viewport().render_lines().len();
     assert!(full_render_lines > 100);
 
-    app.active_view_mut().cursor.index = 0;
+    app.active_viewport_mut().set_cursor_index(0);
     app.active_document_mut().mode = Mode::Insert;
     app.insert(0, "X");
     assert!(
-        app.active_viewport().render_lines.len() <= 8,
+        app.active_viewport().render_lines().len() <= 8,
         "refresh should cap wrap work to the viewport, got {}",
-        app.active_viewport().render_lines.len()
+        app.active_viewport().render_lines().len()
     );
 
     app.active_document_mut().mode = Mode::Normal;
-    app.active_view_mut().cursor.index = 0;
-    app.active_viewport_mut().row_number = 2;
-    app.active_viewport_mut()
-        .top_visible_line
-        .pos_into_render_lines = 0;
-    app.active_viewport_mut()
-        .top_visible_line
-        .hard_line_info
-        .pos_into_render_lines = 0;
-    app.compute_index_from_row_and_col();
+    app.active_viewport_mut().set_cursor_index(0);
+    app.active_viewport_mut().set_row_column_for_test(2, 0);
+    app.active_viewport_mut().set_top_pos_for_test(0);
+    app.active_viewport_mut().set_hard_line_pos_for_test(0);
+    app.active_viewport_mut().compute_index_from_row_and_col();
     for _ in 0..40 {
-        app.move_down();
+        let doc = app.active_document_mut();
+        doc.viewport
+            .move_down(doc.buffer.tree(), CursorMode::Normal);
         assert!(
-            app.active_viewport().render_lines.len()
-                <= app.active_viewport().top_visible_line.pos_into_render_lines
-                    + app.active_view().height
+            app.active_viewport().render_lines().len()
+                <= app
+                    .active_viewport()
+                    .top_visible_line()
+                    .pos_into_render_lines
+                    + app.active_viewport().height()
                     + 4,
             "render lines should stay roughly viewport-sized while scrolling"
         );
@@ -1723,7 +1760,7 @@ fn wrap_refresh_caps_render_lines_and_resumes_when_scrolling() {
         assert!(text.starts_with('X'));
         assert_eq!(text.len(), content.len() + 1);
     }
-    assert!(app.active_view().cursor.index > 20);
+    assert!(app.active_viewport().cursor_index() > 20);
 }
 
 #[test]
@@ -1861,12 +1898,16 @@ fn insert_right_across_wrapped_lines_reaches_logical_end() {
     let mut app = App::with_viewport(content, 4, 10, true, "test.txt".to_string(), rx);
     app.active_document_mut().compute_line_starts_with_wrap();
     app.active_document_mut().mode = Mode::Insert;
-    app.active_view_mut().cursor.index = 0;
-    app.compute_position_from_index_due_to_insertion();
+    app.active_viewport_mut().set_cursor_index(0);
+    {
+        let doc = app.active_document_mut();
+        doc.viewport
+            .compute_position_from_index_due_to_insertion(doc.buffer.tree());
+    }
     for _ in 0..content.len() + 4 {
         press_key(&mut app, KeyCode::Right);
     }
-    assert_eq!(app.active_view().cursor.index, content.len());
+    assert_eq!(app.active_viewport().cursor_index(), content.len());
 }
 
 #[test]
@@ -2098,8 +2139,13 @@ fn goto_definition_and_hover_requests_and_handlers() {
     let _ = lsp_rx.try_recv().unwrap(); // didOpen
 
     // Put the cursor on `foo` in `foo();`.
-    app.active_view_mut().cursor.index = content.find("foo();").unwrap();
-    app.compute_position_from_index_due_to_insertion();
+    app.active_viewport_mut()
+        .set_cursor_index(content.find("foo();").unwrap());
+    {
+        let doc = app.active_document_mut();
+        doc.viewport
+            .compute_position_from_index_due_to_insertion(doc.buffer.tree());
+    }
 
     // gd sends textDocument/definition at the cursor.
     press_key(&mut app, KeyCode::Char('g'));
@@ -2130,7 +2176,7 @@ fn goto_definition_and_hover_requests_and_handlers() {
         doc_uri,
         LspRange::new(LspPosition::new(0, 3), LspPosition::new(0, 6)),
     )]);
-    assert_eq!(app.active_view().cursor.index, 3);
+    assert_eq!(app.active_viewport().cursor_index(), 3);
     assert!(app.active_file().lsp_status_message.is_none());
 
     // An empty result reports that no definition was found.
@@ -2274,7 +2320,10 @@ fn goto_definition_opens_other_file_in_tab_and_jumps() {
     app.active_buffer().tree().get_text(&mut text);
     assert_eq!(text, "fn other() {}\nfn target() {\n    let x = 1;\n}\n");
     // Line 1, character 3 is the `target` identifier in b.rs.
-    assert_eq!(app.active_view().cursor.index, text.find("target").unwrap());
+    assert_eq!(
+        app.active_viewport().cursor_index(),
+        text.find("target").unwrap()
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -2371,7 +2420,7 @@ fn gutter_expands_for_large_line_numbers_without_truncating() {
     app.active_document_mut().compute_line_starts_with_no_wrap();
 
     assert_eq!(app.editor_gutter_width(), 7);
-    assert_eq!(app.active_view().width, 80);
+    assert_eq!(app.active_viewport().width(), 80);
 
     press_key(&mut app, KeyCode::Char('G'));
     let buf = app.render_to_buffer();
@@ -2428,10 +2477,9 @@ fn opening_large_file_keeps_layout_highlighting_and_line_jumps_consistent() {
 
     // Recomputing line starts must be idempotent; the gutter resize performed
     // while opening must not leave a duplicated wrapped layout behind.
-    let render_lines = app.active_viewport().render_lines.len();
-    app.active_document_mut()
-        .refresh_content_for_current_visible_window();
-    assert_eq!(app.active_viewport().render_lines.len(), render_lines);
+    let render_lines = app.active_viewport().render_lines().len();
+    app.active_document_mut().refresh_window();
+    assert_eq!(app.active_viewport().render_lines().len(), render_lines);
 
     for _ in 0..1000 {
         press_key(&mut app, KeyCode::Char('j'));
@@ -2439,7 +2487,7 @@ fn opening_large_file_keeps_layout_highlighting_and_line_jumps_consistent() {
 
     let top_line = app
         .active_viewport()
-        .top_visible_line
+        .top_visible_line()
         .hard_line_info
         .hard_line_no;
     let mut expected_line = String::new();
@@ -2463,10 +2511,10 @@ fn opening_large_file_keeps_layout_highlighting_and_line_jumps_consistent() {
 
     press_key(&mut app, KeyCode::Char('g'));
     press_key(&mut app, KeyCode::Char('g'));
-    assert_eq!(app.active_view().cursor.index, 0);
+    assert_eq!(app.active_viewport().cursor_index(), 0);
     assert_eq!(
         app.active_viewport()
-            .top_visible_line
+            .top_visible_line()
             .hard_line_info
             .hard_line_no,
         0
@@ -2494,15 +2542,19 @@ fn init_screen_space_e_accepts_shifted_or_repeated_key_events() {
 #[test]
 fn normal_mode_o_opens_line_below_and_enters_insert() {
     let mut app = make_test_app("fn main() {");
-    app.active_view_mut().cursor.index = 0;
-    app.compute_position_from_index_due_to_insertion();
+    app.active_viewport_mut().set_cursor_index(0);
+    {
+        let doc = app.active_document_mut();
+        doc.viewport
+            .compute_position_from_index_due_to_insertion(doc.buffer.tree());
+    }
 
     press_key(&mut app, KeyCode::Char('o'));
 
     let mut text = String::new();
     app.active_buffer().tree().get_text(&mut text);
     assert_eq!(text, "fn main() {\n    ");
-    assert_eq!(app.active_view().cursor.index, text.len());
+    assert_eq!(app.active_viewport().cursor_index(), text.len());
     assert!(matches!(app.active_document().mode, Mode::Insert));
 
     press_key(&mut app, KeyCode::Char('x'));
@@ -2514,8 +2566,12 @@ fn normal_mode_o_opens_line_below_and_enters_insert() {
 #[test]
 fn normal_mode_o_preserves_crlf_line_endings() {
     let mut app = make_test_app("one\r\ntwo");
-    app.active_view_mut().cursor.index = 0;
-    app.compute_position_from_index_due_to_insertion();
+    app.active_viewport_mut().set_cursor_index(0);
+    {
+        let doc = app.active_document_mut();
+        doc.viewport
+            .compute_position_from_index_due_to_insertion(doc.buffer.tree());
+    }
 
     press_key(&mut app, KeyCode::Char('o'));
     press_key(&mut app, KeyCode::Char('x'));
@@ -2529,24 +2585,28 @@ fn normal_mode_o_preserves_crlf_line_endings() {
 #[test]
 fn visual_mode_o_swaps_selection_ends() {
     let mut app = make_test_app("hello");
-    app.active_view_mut().cursor.index = 0;
-    app.compute_position_from_index_due_to_insertion();
+    app.active_viewport_mut().set_cursor_index(0);
+    {
+        let doc = app.active_document_mut();
+        doc.viewport
+            .compute_position_from_index_due_to_insertion(doc.buffer.tree());
+    }
     press_key(&mut app, KeyCode::Char('v'));
     press_key(&mut app, KeyCode::Char('l'));
     press_key(&mut app, KeyCode::Char('l'));
-    assert_eq!(app.active_view().cursor.index, 2);
-    assert_eq!(app.active_view().visual_anchor, Some(0));
+    assert_eq!(app.active_viewport().cursor_index(), 2);
+    assert_eq!(app.active_viewport().visual_anchor(), Some(0));
 
     press_key(&mut app, KeyCode::Char('o'));
-    assert_eq!(app.active_view().cursor.index, 0);
-    assert_eq!(app.active_view().visual_anchor, Some(2));
+    assert_eq!(app.active_viewport().cursor_index(), 0);
+    assert_eq!(app.active_viewport().visual_anchor(), Some(2));
     assert_eq!(app.visual_selection_range(), Some(0..3));
     assert!(matches!(app.active_document().mode, Mode::Visual));
 
     // Moving right from the new active end shrinks the selection from the
     // left, just like in Neovim.
     press_key(&mut app, KeyCode::Char('l'));
-    assert_eq!(app.active_view().cursor.index, 1);
-    assert_eq!(app.active_view().visual_anchor, Some(2));
+    assert_eq!(app.active_viewport().cursor_index(), 1);
+    assert_eq!(app.active_viewport().visual_anchor(), Some(2));
     assert_eq!(app.visual_selection_range(), Some(1..3));
 }

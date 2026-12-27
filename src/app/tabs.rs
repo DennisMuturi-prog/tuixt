@@ -134,6 +134,16 @@ impl App {
         }
     }
 
+    pub(super) fn handle_resize(&mut self, width: u16, height: u16) {
+        if height < MIN_TERMINAL_SIZE || width < MIN_TERMINAL_SIZE {
+            return;
+        }
+        let gutter_width = self.editor_gutter_width();
+        let height = (height - EDITOR_CHROME_ROWS) as usize;
+        let width = width.saturating_sub(gutter_width).max(1) as usize;
+        self.active_document_mut().resize_viewport(width, height);
+    }
+
     pub(super) fn sync_active_document_size(&mut self) {
         if self.documents.is_empty()
             || self.terminal_width < MIN_TERMINAL_SIZE
@@ -143,7 +153,9 @@ impl App {
         }
         let expected_w = self.content_window_width();
         let expected_h = self.content_window_height();
-        if self.active_view().width != expected_w || self.active_view().height != expected_h {
+        if self.active_viewport().width() != expected_w
+            || self.active_viewport().height() != expected_h
+        {
             let w = self.editor_area_width();
             let h = self.terminal_height;
             self.handle_resize(w, h);
@@ -217,7 +229,7 @@ impl App {
         let wrap = self
             .documents
             .get(self.active_document)
-            .map(|doc| doc.view.wrap)
+            .map(|doc| doc.viewport.wrap())
             .unwrap_or(true);
         let buffer = Buffer::editable(path.to_string(), &content);
         let line_count = buffer.tree().get_line_feed_count() + 1;
@@ -685,26 +697,32 @@ mod tests {
             rx,
         );
         app.active_document_mut().compute_line_starts_with_no_wrap();
-        assert!(!app.active_view().wrap);
+        assert!(!app.active_viewport().wrap());
         assert_eq!(app.editor_gutter_width(), 5);
 
         // <1000 lines -> >=1000 lines with wrap == false (gutter grows 5 -> 6).
         app.open_file_in_tab(&large.to_string_lossy(), OpenMode::ExistingOnly)
             .unwrap();
-        assert!(!app.active_view().wrap);
+        assert!(!app.active_viewport().wrap());
         assert_eq!(app.editor_gutter_width(), 6);
-        assert_eq!(app.active_view().width, (app.terminal_width - 6) as usize);
-        assert!(!app.active_viewport().render_lines.is_empty());
+        assert_eq!(
+            app.active_viewport().width(),
+            (app.terminal_width - 6) as usize
+        );
+        assert!(!app.active_viewport().render_lines().is_empty());
         let large_buf = app.render_to_buffer();
         assert!(large_buf.area.width > 0 && large_buf.area.height > 0);
 
         // >=1000 lines -> <1000 lines with wrap == false (gutter shrinks 6 -> 5).
         app.open_file_in_tab(&small2.to_string_lossy(), OpenMode::ExistingOnly)
             .unwrap();
-        assert!(!app.active_view().wrap);
+        assert!(!app.active_viewport().wrap());
         assert_eq!(app.editor_gutter_width(), 5);
-        assert_eq!(app.active_view().width, (app.terminal_width - 5) as usize);
-        assert!(!app.active_viewport().render_lines.is_empty());
+        assert_eq!(
+            app.active_viewport().width(),
+            (app.terminal_width - 5) as usize
+        );
+        assert!(!app.active_viewport().render_lines().is_empty());
         let small_buf = app.render_to_buffer();
         assert!(small_buf.area.width > 0 && small_buf.area.height > 0);
 
@@ -722,42 +740,41 @@ mod tests {
             "sizing.txt".to_string(),
             rx,
         );
-        app.active_document_mut()
-            .refresh_content_for_current_visible_window();
+        app.active_document_mut().refresh_window();
         assert_eq!(app.terminal_width, 100);
         assert_eq!(app.terminal_height, 24);
         assert_eq!(app.editor_gutter_width(), 5);
-        assert_eq!(app.active_view().width, 95);
+        assert_eq!(app.active_viewport().width(), 95);
 
         // Opening the explorer shrinks the editor width by explorer_width (33 at width 100).
         app.explorer.open = true;
         assert_eq!(app.editor_explorer_width(), 33);
         app.sync_active_document_size();
-        assert_eq!(app.active_view().width, 100 - 33 - 5);
-        assert_eq!(app.active_view().width, app.content_window_width());
+        assert_eq!(app.active_viewport().width(), 100 - 33 - 5);
+        assert_eq!(app.active_viewport().width(), app.content_window_width());
         // Calling sync again must converge immediately without changing state.
-        let render_len_open = app.active_viewport().render_lines.len();
+        let render_len_open = app.active_viewport().render_lines().len();
         app.sync_active_document_size();
-        assert_eq!(app.active_view().width, 100 - 33 - 5);
-        assert_eq!(app.active_viewport().render_lines.len(), render_len_open);
+        assert_eq!(app.active_viewport().width(), 100 - 33 - 5);
+        assert_eq!(app.active_viewport().render_lines().len(), render_len_open);
 
         // Explorer threshold: at terminal_width == 26 explorer is 14 cols; at 25 it collapses to 0.
         app.terminal_width = 26;
         assert_eq!(app.editor_explorer_width(), 14);
         app.sync_active_document_size();
-        assert_eq!(app.active_view().width, 26 - 14 - 5);
+        assert_eq!(app.active_viewport().width(), 26 - 14 - 5);
 
         app.terminal_width = 25;
         assert_eq!(app.editor_explorer_width(), 0);
         app.sync_active_document_size();
-        assert_eq!(app.active_view().width, 25 - 5);
+        assert_eq!(app.active_viewport().width(), 25 - 5);
 
         // Closing the explorer restores full terminal width minus gutter.
         app.terminal_width = 100;
         app.explorer.open = false;
         assert_eq!(app.editor_explorer_width(), 0);
         app.sync_active_document_size();
-        assert_eq!(app.active_view().width, 95);
+        assert_eq!(app.active_viewport().width(), 95);
 
         // Narrow terminal where terminal_width <= gutter_width clamps expected width to 1
         // (matching handle_resize's .max(1)) and converges cleanly without repeated resizes.
@@ -765,18 +782,18 @@ mod tests {
         assert_eq!(app.content_window_width_for_gutter(11), 1);
         assert_eq!(app.content_window_width_for_gutter(12), 1);
         app.sync_active_document_size();
-        assert_eq!(app.active_view().width, 11 - 5);
-        assert_eq!(app.active_view().width, app.content_window_width());
-        let expected_after_first = app.active_view().width;
+        assert_eq!(app.active_viewport().width(), 11 - 5);
+        assert_eq!(app.active_viewport().width(), app.content_window_width());
+        let expected_after_first = app.active_viewport().width();
         app.sync_active_document_size();
-        assert_eq!(app.active_view().width, expected_after_first);
+        assert_eq!(app.active_viewport().width(), expected_after_first);
 
         // Below minimum drawable width (terminal_width <= gutter_width == 5):
         // content_window_width stays >= 1 and sync_active_document_size is a safe no-op.
         app.terminal_width = 5;
         assert_eq!(app.content_window_width(), 1);
         app.sync_active_document_size();
-        assert_eq!(app.active_view().width, expected_after_first);
+        assert_eq!(app.active_viewport().width(), expected_after_first);
     }
 
     #[test]
@@ -800,16 +817,16 @@ mod tests {
         app.open_file_in_tab(&path.to_string_lossy(), OpenMode::ExistingOnly)
             .unwrap();
 
-        assert!(app.active_view().wrap);
-        let height = app.active_view().height;
+        assert!(app.active_viewport().wrap());
+        let height = app.active_viewport().height();
         assert_eq!(height, 19);
-        let render_len = app.active_viewport().render_lines.len();
+        let render_len = app.active_viewport().render_lines().len();
         assert!(
             render_len >= height && render_len <= height + 2,
             "expected lazy wrapped render_lines near height + 1 ({}), got {render_len}",
             height + 1
         );
-        assert!(app.active_viewport().has_pending_wrap_content(true));
+        assert!(app.active_viewport().has_pending_wrap_content());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -1,6 +1,5 @@
 use std::{
     borrow::Cow,
-    cmp::{max, min},
     collections::{HashMap, VecDeque},
     error::Error,
     fmt, io,
@@ -68,8 +67,8 @@ use crate::{
     syntax::SyntaxEdit,
     theme,
     view::{
-        BufferView, HardLineInfo, LineType, Motion, NormalAction, NormalKeyParser, SearchInput,
-        SearchInputOutcome, TopVisibleLine, Viewport,
+        LineType, Motion, NormalAction, NormalKeyParser, SearchInput, SearchInputOutcome,
+        TopVisibleLine, Viewport,
     },
 };
 
@@ -178,14 +177,6 @@ impl App {
 
     fn active_buffer_mut(&mut self) -> &mut Buffer {
         &mut self.active_document_mut().buffer
-    }
-
-    fn active_view(&self) -> &BufferView {
-        &self.active_document().view
-    }
-
-    fn active_view_mut(&mut self) -> &mut BufferView {
-        &mut self.active_document_mut().view
     }
 
     fn active_viewport(&self) -> &Viewport {
@@ -523,8 +514,7 @@ impl App {
 
     pub fn run(&mut self, terminal: &mut DefaultTerminal) -> Result<(), Box<dyn Error>> {
         if self.screen == Screen::Editor && !self.documents.is_empty() {
-            self.active_document_mut()
-                .refresh_content_for_current_visible_window();
+            self.active_document_mut().refresh_window();
         }
         let mut scheduler = EventScheduler::new(Instant::now());
 
@@ -612,7 +602,7 @@ impl App {
                         return Ok(EventRedrawKind::None);
                     }
                     self.close_completion();
-                    self.insert(self.active_view().cursor.index, &normalized);
+                    self.insert(self.active_viewport().cursor_index(), &normalized);
                 }
                 FocusTarget::HelpPopup => {
                     let changed = self
@@ -994,20 +984,6 @@ fn sanitize_single_line_paste(pasted: &str) -> String {
     pasted.chars().filter(|c| !c.is_control()).collect()
 }
 
-fn clamped_top_line(
-    top_line_old: usize,
-    window_height: usize,
-    cursor_line_new: usize,
-    scroll_off: usize,
-) -> usize {
-    let min_top = cursor_line_new
-        .saturating_add(1)
-        .saturating_add(scroll_off)
-        .saturating_sub(window_height);
-    let max_top = cursor_line_new.saturating_sub(scroll_off);
-    top_line_old.min(max_top).max(min_top)
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PendingOperator {
     Delete,
@@ -1050,7 +1026,6 @@ fn file_path_to_uri(file_path: &str) -> Option<Uri> {
     path_to_uri(Path::new(file_path))
 }
 
-mod buffer_view;
 mod code_actions;
 mod completion;
 mod diagnostics;
@@ -1078,8 +1053,7 @@ mod event_routing_tests {
     fn test_editor_app(content: &str, path: &str) -> App {
         let (_tx, rx) = mpsc::channel();
         let mut app = App::with_viewport(content, 80, 24, true, path.to_string(), rx);
-        app.active_document_mut()
-            .refresh_content_for_current_visible_window();
+        app.active_document_mut().refresh_window();
         app
     }
 
@@ -1447,10 +1421,13 @@ mod event_routing_tests {
         assert_eq!(app.terminal_width, 80);
         assert_eq!(app.terminal_height, 24);
         assert_eq!(
-            app.active_view().height,
+            app.active_viewport().height(),
             usize::from(24 - EDITOR_CHROME_ROWS)
         );
-        assert_eq!(app.active_view().width, usize::from(80 - expected_gutter));
+        assert_eq!(
+            app.active_viewport().width(),
+            usize::from(80 - expected_gutter)
+        );
     }
 
     #[test]
@@ -1458,8 +1435,8 @@ mod event_routing_tests {
         let content = "line\n".repeat(1200);
         let (_tx, rx) = mpsc::channel();
         let app = App::with_viewport(&content, 40, 20, false, "big.rs".to_string(), rx);
-        assert_eq!(app.active_view().width, 40);
-        assert_eq!(app.active_view().height, 20);
+        assert_eq!(app.active_viewport().width(), 40);
+        assert_eq!(app.active_viewport().height(), 20);
         assert!(app.editor_gutter_width() > EDITOR_CHROME_ROWS);
     }
 
@@ -1469,8 +1446,8 @@ mod event_routing_tests {
         let app = App::new("hi\n", 1, 2, false, "tiny.rs".to_string(), rx);
         assert_eq!(app.terminal_width, 1);
         assert_eq!(app.terminal_height, 2);
-        assert_eq!(app.active_view().width, 1);
-        assert_eq!(app.active_view().height, 1);
+        assert_eq!(app.active_viewport().width(), 1);
+        assert_eq!(app.active_viewport().height(), 1);
     }
 
     #[test]
@@ -1514,9 +1491,9 @@ mod event_routing_tests {
         let explorer_w = app.editor_explorer_width();
         assert_eq!(explorer_w, 33);
         let expected_w = (100 - explorer_w - app.editor_gutter_width()) as usize;
-        assert_eq!(app.active_view().width, expected_w);
+        assert_eq!(app.active_viewport().width(), expected_w);
         assert_eq!(
-            app.active_view().height,
+            app.active_viewport().height(),
             usize::from(30 - EDITOR_CHROME_ROWS)
         );
     }

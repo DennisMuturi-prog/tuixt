@@ -1,11 +1,8 @@
 use std::{io, ops::Range, path::Path};
 
 use super::*;
-use crate::{
-    syntax::{SyntaxEdit, SyntaxWindow},
-    text::SearchDirection,
-    view::TextEditorLine,
-};
+use crate::syntax::{SyntaxEdit, SyntaxWindow};
+use crate::text::SearchDirection;
 
 /// Maximum visible rows in completion and code-action popups.
 pub(super) const POPUP_MAX_VISIBLE: usize = 10;
@@ -68,6 +65,142 @@ fn split_line_ending(line: &str) -> (&str, &str) {
 }
 
 impl App {
+    pub(super) fn current_line_byte_range(&self) -> Range<usize> {
+        let line_no = self.active_document().current_hard_line();
+        let line_start = self
+            .active_buffer()
+            .tree()
+            .get_start_offset_of_a_line(line_no);
+        let total_lines = self.active_buffer().tree().get_line_feed_count() + 1;
+        let line_end = if line_no + 1 < total_lines {
+            self.active_buffer()
+                .tree()
+                .get_start_offset_of_a_line(line_no + 1)
+        } else {
+            self.active_buffer().tree().get_tree_len()
+        };
+        line_start..line_end
+    }
+
+    pub(super) fn yank_current_line(&mut self) {
+        let range = self.current_line_byte_range();
+        let mut yanked = String::new();
+        if !range.is_empty() {
+            self.active_buffer()
+                .tree()
+                .get_sub_text(&mut yanked, range.start, range.len());
+        }
+        if !yanked.ends_with('\n') {
+            yanked.push('\n');
+        }
+        self.active_document_mut().yank_buffer = yanked;
+        self.active_document_mut().yank_is_linewise = true;
+    }
+
+    pub(super) fn delete_current_line(&mut self) {
+        let line_no = self.active_document().current_hard_line();
+        let total_lines = self.active_buffer().tree().get_line_feed_count() + 1;
+        let line_range = self.current_line_byte_range();
+        let mut yanked = String::new();
+        if !line_range.is_empty() {
+            self.active_buffer().tree().get_sub_text(
+                &mut yanked,
+                line_range.start,
+                line_range.len(),
+            );
+        }
+        if !yanked.ends_with('\n') {
+            yanked.push('\n');
+        }
+        self.active_document_mut().yank_buffer = yanked;
+        self.active_document_mut().yank_is_linewise = true;
+
+        let mut delete_range = line_range;
+        if line_no + 1 == total_lines && line_no > 0 {
+            delete_range.start = delete_range.start.saturating_sub(1);
+            if delete_range.start > 0
+                && self
+                    .active_buffer()
+                    .tree()
+                    .get_bytes_starting_at(delete_range.start - 1)
+                    .first()
+                    == Some(&b'\r')
+            {
+                delete_range.start -= 1;
+            }
+        }
+        if !delete_range.is_empty() {
+            self.delete(delete_range.start, delete_range.len());
+            self.fix_normal_cursor_after_mutation();
+        }
+    }
+
+    pub(super) fn fix_normal_cursor_after_mutation(&mut self) {
+        let doc = self.active_document_mut();
+        doc.viewport.clamp_normal_cursor(doc.buffer.tree());
+    }
+
+    pub(super) fn paste_yank(&mut self) {
+        if self.active_document().yank_buffer.is_empty() {
+            return;
+        }
+        let yanked = std::mem::take(&mut self.active_document_mut().yank_buffer);
+        if self.active_document().yank_is_linewise {
+            let line_range = self.current_line_byte_range();
+            let line_no = self.active_document().current_hard_line();
+            let total_lines = self.active_buffer().tree().get_line_feed_count() + 1;
+            let target_cursor = if line_no + 1 < total_lines {
+                self.insert(line_range.end, &yanked);
+                line_range.end
+            } else {
+                let payload = format!("\n{}", yanked.trim_end_matches('\n'));
+                self.insert(line_range.end, &payload);
+                line_range.end.saturating_add(1)
+            };
+            self.active_document_mut().yank_buffer = yanked;
+            let target_cursor = target_cursor.min(self.active_buffer().tree().get_tree_len());
+            self.jump_to_byte_offset(target_cursor);
+        } else {
+            let cursor = self.active_viewport().cursor_index();
+            let at_line_ending = self
+                .active_buffer()
+                .tree()
+                .get_bytes_starting_at(cursor)
+                .first()
+                .is_some_and(|&b| b == b'\n' || b == b'\r');
+            let insert_offset = if at_line_ending {
+                cursor
+            } else {
+                let doc = self.active_document();
+                doc.viewport
+                    .grapheme_at_cursor_metrics(doc.buffer.tree())
+                    .map(|(len, _)| {
+                        cursor
+                            .saturating_add(len)
+                            .min(doc.buffer.tree().get_tree_len())
+                    })
+                    .unwrap_or(cursor)
+            };
+            self.insert(insert_offset, &yanked);
+            self.active_document_mut().yank_buffer = yanked;
+            self.fix_normal_cursor_after_mutation();
+        }
+    }
+
+    pub(super) fn apply_editor_motion(&mut self, motion: Motion, count: usize) {
+        let doc = self.active_document_mut();
+        let mode = doc.cursor_mode();
+        doc.viewport
+            .apply_motion(doc.buffer.tree(), motion, count, mode);
+    }
+
+    #[cfg(test)]
+    pub(super) fn jump_to_document_line(&mut self, target_line: usize) {
+        let doc = self.active_document_mut();
+        doc.viewport
+            .jump_to_document_line(doc.buffer.tree(), target_line);
+    }
+
     pub(super) fn dirty_tab_count(&self) -> usize {
         self.documents.iter().filter(|doc| doc.is_dirty()).count()
     }
@@ -161,11 +294,12 @@ impl App {
             None => {
                 let insert_str = item.insert_text.unwrap_or(item.label);
                 let prefix_len = self.identifier_prefix_at_cursor().len();
-                let start = self.active_view().cursor.index.saturating_sub(prefix_len);
+                let cursor = self.active_viewport().cursor_index();
+                let start = cursor.saturating_sub(prefix_len);
                 TextEdit::new(
                     LspRange::new(
                         self.byte_offset_to_lsp_position(start),
-                        self.byte_offset_to_lsp_position(self.active_view().cursor.index),
+                        self.byte_offset_to_lsp_position(cursor),
                     ),
                     insert_str,
                 )
@@ -222,7 +356,8 @@ impl App {
     }
 
     fn enter_visual_mode(&mut self) {
-        self.active_view_mut().visual_anchor = Some(self.active_view().cursor.index);
+        let cursor = self.active_viewport().cursor_index();
+        self.active_viewport_mut().set_visual_anchor(Some(cursor));
         self.active_document_mut().mode = Mode::Visual;
     }
 
@@ -249,13 +384,13 @@ impl App {
     }
 
     fn clear_visual_mode(&mut self) {
-        self.active_view_mut().visual_anchor = None;
+        self.active_viewport_mut().clear_visual_anchor();
         self.active_document_mut().keymap.clear();
         self.active_document_mut().mode = Mode::Normal;
     }
 
     fn exit_visual_mode(&mut self) {
-        self.active_view_mut().visual_anchor = None;
+        self.active_viewport_mut().clear_visual_anchor();
         self.active_document_mut().keymap.clear();
         self.enter_normal_mode();
     }
@@ -275,13 +410,12 @@ impl App {
     }
 
     pub(super) fn swap_visual_selection_ends(&mut self) {
-        let Some(anchor) = self.active_view().visual_anchor else {
+        let Some(anchor) = self.active_viewport().visual_anchor() else {
             return;
         };
-        let cursor = self.active_view().cursor.index;
-        self.active_view_mut().visual_anchor = Some(cursor);
-        let (line, _) = self.active_buffer().tree().get_line_and_offset_at(anchor);
-        self.jump_to_byte_offset(line, anchor);
+        let cursor = self.active_viewport().cursor_index();
+        self.active_viewport_mut().set_visual_anchor(Some(cursor));
+        self.jump_to_byte_offset(anchor);
     }
 
     fn handle_editor_search_input(&mut self, key: &event::KeyEvent) {
@@ -311,11 +445,11 @@ impl App {
     }
 
     pub(super) fn run_editor_search(&mut self, query: &str, direction: SearchDirection) {
-        let cursor = self.active_view().cursor.index;
-        let tree = self.active_buffer().tree();
+        let doc = self.active_document_mut();
+        let cursor = doc.viewport.cursor_index();
+        let tree = doc.buffer.tree();
         if let Some(target) = tree.find_wrapped(query, cursor, direction) {
-            let (line, _) = tree.get_line_and_offset_at(target);
-            self.jump_to_byte_offset(line, target);
+            doc.viewport.jump_to_byte_offset(tree, target);
         }
     }
 
@@ -609,17 +743,9 @@ impl App {
                     self.active_document_mut().mode = Mode::Insert;
                 }
                 KeyCode::Char('a') => {
-                    let line_width = self
-                        .active_viewport()
-                        .current_render_line()
-                        .map_or(0, |line| line.width);
-                    if self.active_viewport().line_column < line_width {
-                        self.move_right();
-                        self.active_view_mut().cursor.col_hint =
-                            self.active_viewport_mut().line_column;
-                        self.compute_new_horizontal_start_line();
-                    }
-                    self.active_document_mut().mode = Mode::Insert;
+                    let doc = self.active_document_mut();
+                    doc.viewport.step_append_right(doc.buffer.tree());
+                    doc.mode = Mode::Insert;
                 }
                 KeyCode::Char('d') => {
                     self.active_document_mut().pending_operator = Some(PendingOperator::Delete);
@@ -812,10 +938,9 @@ impl App {
             }
             KeyCode::Esc => {
                 self.close_completion();
-                if self.active_viewport().line_column > 0 {
-                    self.move_left();
-                    self.active_view_mut().cursor.col_hint = self.active_viewport_mut().line_column;
-                    self.compute_new_horizontal_start_line();
+                let doc = self.active_document_mut();
+                if doc.viewport.line_column() > 0 {
+                    doc.viewport.move_left_and_sync(doc.buffer.tree());
                 }
                 self.enter_normal_mode();
             }
@@ -846,359 +971,36 @@ impl App {
             }
             KeyCode::Left => {
                 self.close_completion();
-                if self.active_view().cursor.index == 0 {
-                    return;
-                }
-                let at_line_start = self.is_at_render_line_start();
-                if at_line_start
-                    && self.active_viewport().row_number == 0
-                    && self
-                        .active_viewport()
-                        .top_visible_line
-                        .pos_into_render_lines
-                        == 0
-                    && self
-                        .active_viewport()
-                        .top_visible_line
-                        .hard_line_info
-                        .hard_line_no
-                        > 0
-                {
-                    self.active_viewport_mut()
-                        .top_visible_line
-                        .hard_line_info
-                        .hard_line_no -= 1;
-                    self.active_viewport_mut().no_of_hard_lines_queried += 1;
-                    self.active_viewport_mut().buffer_start_index =
-                        self.active_buffer().tree().get_start_offset_of_a_line(
-                            self.active_viewport()
-                                .top_visible_line
-                                .hard_line_info
-                                .hard_line_no,
-                        );
-                    self.active_viewport_mut()
-                        .top_visible_line
-                        .hard_line_info
-                        .pos_into_render_lines = 0;
-                    self.active_viewport_mut()
-                        .top_visible_line
-                        .hard_line_info
-                        .start_idx_in_global_buf = self.active_viewport().buffer_start_index;
-                    self.active_document_mut()
-                        .refresh_content_for_current_visible_window();
-                    let first_info = self
-                        .active_viewport()
-                        .render_lines
-                        .first()
-                        .map(|line| (line.line_type, line.width));
-                    if let Some((line_type, width)) = first_info {
-                        if matches!(line_type, LineType::Independent) {
-                            self.active_viewport_mut().line_column = width;
-                        } else {
-                            let view_width = self.active_view().width;
-                            let tree_len = self.active_buffer().tree().get_tree_len();
-                            self.active_viewport_mut()
-                                .ensure_first_hard_line_wrapped(view_width, tree_len);
-                            if let Some(end_idx) = self
-                                .active_viewport()
-                                .render_lines
-                                .iter()
-                                .position(|line| matches!(line.line_type, LineType::End))
-                            {
-                                self.active_viewport_mut()
-                                    .top_visible_line
-                                    .pos_into_render_lines = end_idx;
-                            }
-                            let top_pos = self
-                                .active_viewport()
-                                .top_visible_line
-                                .pos_into_render_lines;
-                            let line_col = self
-                                .active_viewport()
-                                .render_lines
-                                .get(top_pos)
-                                .map_or(0, |line| line.width);
-                            self.active_viewport_mut().line_column = line_col;
-                        }
-                    }
-                    self.step_cursor_before_line_ending();
-                } else if at_line_start
-                    && self.active_viewport().row_number == 0
-                    && self
-                        .active_viewport()
-                        .top_visible_line
-                        .pos_into_render_lines
-                        > 0
-                {
-                    self.active_viewport_mut()
-                        .top_visible_line
-                        .pos_into_render_lines -= 1;
-                    let top_pos = self
-                        .active_viewport()
-                        .top_visible_line
-                        .pos_into_render_lines;
-                    let line_info = self
-                        .active_viewport()
-                        .render_lines
-                        .get(top_pos)
-                        .map(|line| (line.width, line.line_type));
-                    if let Some((width, line_type)) = line_info {
-                        self.active_viewport_mut().line_column = width;
-                        if matches!(line_type, LineType::Independent | LineType::End) {
-                            let prev_hard_line = self
-                                .active_viewport()
-                                .top_visible_line
-                                .hard_line_info
-                                .hard_line_no
-                                .saturating_sub(1);
-                            self.active_viewport_mut()
-                                .top_visible_line
-                                .hard_line_info
-                                .hard_line_no = prev_hard_line;
-                            self.active_viewport_mut().no_of_hard_lines_queried += 1;
-                            let start_idx = self
-                                .active_buffer()
-                                .tree()
-                                .get_start_offset_of_a_line(prev_hard_line);
-                            let hard_pos = if matches!(line_type, LineType::End) {
-                                self.active_document().snap_to_hard_line_start(top_pos)
-                            } else {
-                                top_pos
-                            };
-                            let info =
-                                &mut self.active_viewport_mut().top_visible_line.hard_line_info;
-                            info.start_idx_in_global_buf = start_idx;
-                            info.pos_into_render_lines = hard_pos;
-                            self.step_cursor_before_line_ending();
-                        }
-                    }
-                } else if at_line_start && self.active_viewport().row_number > 0 {
-                    self.active_viewport_mut().row_number -= 1;
-                    let line_info = self
-                        .active_viewport()
-                        .current_render_line()
-                        .map(|line| (line.width, line.line_type));
-                    if let Some((width, line_type)) = line_info {
-                        self.active_viewport_mut().line_column = width;
-                        if matches!(line_type, LineType::End | LineType::Independent) {
-                            self.step_cursor_before_line_ending();
-                        }
-                    }
-                } else {
-                    self.move_left();
-                }
-                self.active_view_mut().cursor.col_hint = self.active_viewport_mut().line_column;
-                self.compute_new_horizontal_start_line();
+                let doc = self.active_document_mut();
+                doc.viewport.step_insert_left(doc.buffer.tree());
             }
             KeyCode::Right => {
                 self.close_completion();
-                if self.active_view().cursor.index >= self.active_buffer().tree().get_tree_len() {
-                    return;
-                }
-                if self.is_at_render_line_end() {
-                    if self.active_viewport().row_number.saturating_add(1)
-                        >= self.active_view().height
-                    {
-                        if self
-                            .active_viewport()
-                            .top_visible_line
-                            .pos_into_render_lines
-                            .saturating_add(self.active_view().height)
-                            >= self.active_viewport().render_lines.len()
-                            && self.active_document().has_more_render_lines_available()
-                        {
-                            self.active_document_mut().fill_render_lines_for_viewport();
-                        }
-                        self.advance_viewport_down_for_insert_right();
-                    } else {
-                        let next_idx = self
-                            .active_viewport()
-                            .top_visible_line
-                            .pos_into_render_lines
-                            .saturating_add(self.active_viewport().row_number)
-                            .saturating_add(1);
-                        if next_idx < self.active_viewport().render_lines.len() {
-                            let prev_idx = next_idx.saturating_sub(1);
-                            self.active_viewport_mut().row_number += 1;
-                            self.active_viewport_mut().line_column = 0;
-                            if self
-                                .active_viewport()
-                                .render_lines
-                                .get(prev_idx)
-                                .is_some_and(|line| {
-                                    matches!(line.line_type, LineType::End | LineType::Independent)
-                                })
-                            {
-                                self.advance_cursor_past_line_ending();
-                            }
-                        } else {
-                            return;
-                        }
-                    }
-                } else {
-                    self.move_right();
-                }
-
-                let line_column = self.active_viewport().line_column;
-                self.active_view_mut().cursor.col_hint = line_column;
-
-                self.compute_new_horizontal_start_line();
+                let doc = self.active_document_mut();
+                doc.viewport.step_insert_right(doc.buffer.tree());
             }
-
             KeyCode::Up => {
-                self.move_up();
+                let doc = self.active_document_mut();
+                let mode = doc.cursor_mode();
+                doc.viewport.move_up(doc.buffer.tree(), mode);
             }
             KeyCode::Down => {
-                self.move_down();
+                let doc = self.active_document_mut();
+                let mode = doc.cursor_mode();
+                doc.viewport.move_down(doc.buffer.tree(), mode);
             }
             _ => {}
         }
     }
-    fn render_line_content_range(&self, line: &TextEditorLine) -> Range<usize> {
-        let vp = self.active_viewport();
-        let start = vp.buffer_start_index.saturating_add(line.start_in_buffer);
-        let mut end = start.saturating_add(line.length);
-        if matches!(line.line_type, LineType::Independent | LineType::End) {
-            let local_start = line.start_in_buffer.min(vp.window_text.len());
-            let local_end = line
-                .start_in_buffer
-                .saturating_add(line.length)
-                .min(vp.window_text.len());
-            let slice = vp
-                .window_text
-                .as_bytes()
-                .get(local_start..local_end)
-                .unwrap_or(&[]);
-            if slice.ends_with(b"\r\n") {
-                end = end.saturating_sub(2);
-            } else if slice.ends_with(b"\n") {
-                end = end.saturating_sub(1);
-            }
-        }
-        start..end.max(start)
-    }
-    fn is_at_render_line_start(&self) -> bool {
-        let Some(line) = self.active_viewport().current_render_line() else {
-            return true;
-        };
-        let line_start = self
-            .active_viewport()
-            .buffer_start_index
-            .saturating_add(line.start_in_buffer);
-        self.active_view().cursor.index <= line_start
-    }
-    fn is_at_render_line_end(&self) -> bool {
-        let Some(line) = self.active_viewport().current_render_line() else {
-            return true;
-        };
-        let content_end = self.render_line_content_range(line).end;
-        self.active_view().cursor.index >= content_end
-    }
-    fn step_cursor_before_line_ending(&mut self) {
-        let mut idx = self.active_view().cursor.index.saturating_sub(1);
-        if self.active_document().prev_byte_is_cr(idx) {
-            idx = idx.saturating_sub(1);
-        }
-        self.active_view_mut().cursor.index = idx;
-    }
-    fn advance_viewport_down_for_insert_right(&mut self) {
-        let can_scroll = self
-            .active_viewport()
-            .top_visible_line
-            .pos_into_render_lines
-            .saturating_add(self.active_view().height)
-            < self.active_viewport().render_lines.len();
-        if !can_scroll {
-            return;
-        }
-        self.active_viewport_mut().line_column = 0;
-        self.active_viewport_mut()
-            .top_visible_line
-            .pos_into_render_lines += 1;
-        let top_pos = self
-            .active_viewport()
-            .top_visible_line
-            .pos_into_render_lines;
-        let prev_idx = top_pos
-            .saturating_add(self.active_viewport().row_number)
-            .saturating_sub(1);
-        if self
-            .active_viewport()
-            .render_lines
-            .get(prev_idx)
-            .is_some_and(|line| matches!(line.line_type, LineType::End | LineType::Independent))
-        {
-            self.advance_cursor_past_line_ending();
-        }
-        if self
-            .active_viewport()
-            .render_lines
-            .get(top_pos)
-            .is_some_and(|line| matches!(line.line_type, LineType::Independent | LineType::Start))
-        {
-            let vp = self.active_viewport_mut();
-            vp.top_visible_line.hard_line_info.hard_line_no += 1;
-            vp.no_of_hard_lines_queried = vp.no_of_hard_lines_queried.saturating_sub(1);
-            let hard_line_no = vp.top_visible_line.hard_line_info.hard_line_no;
-            let start_idx = self
-                .active_buffer()
-                .tree()
-                .get_start_offset_of_a_line(hard_line_no);
-            let info = &mut self.active_viewport_mut().top_visible_line.hard_line_info;
-            info.start_idx_in_global_buf = start_idx;
-            info.pos_into_render_lines = top_pos;
-        }
-    }
-    fn advance_cursor_past_line_ending(&mut self) {
-        let tree_len = self.active_buffer().tree().get_tree_len();
-        let cursor = self.active_view().cursor.index;
-        if cursor >= tree_len {
-            return;
-        }
-        let local_index = cursor.saturating_sub(self.active_viewport().buffer_start_index);
-        let bytes = self.active_viewport().window_text.as_bytes();
-        let step = if bytes.get(local_index) == Some(&b'\r')
-            && bytes.get(local_index + 1) == Some(&b'\n')
-        {
-            2
-        } else {
-            1
-        };
-        self.active_view_mut().cursor.index = cursor.saturating_add(step).min(tree_len);
-    }
     pub(super) fn visual_selection_range(&self) -> Option<Range<usize>> {
-        if !matches!(self.active_document().mode, Mode::Visual) {
-            return None;
-        }
-        let anchor = self.active_view().visual_anchor?;
-        let tree = self.active_buffer().tree();
-        let tree_len = tree.get_tree_len();
-        let sel_start = min(anchor, self.active_view().cursor.index).min(tree_len);
-        let sel_end_cursor = max(anchor, self.active_view().cursor.index).min(tree_len);
-        if sel_end_cursor >= tree_len {
-            return Some(sel_start..sel_end_cursor);
-        }
-        let (line_no, line_start) = tree.get_line_and_offset_at(sel_end_cursor);
-        let mut line_text = String::new();
-        tree.get_line_text(line_no, &mut line_text);
-        let rel = sel_end_cursor
-            .saturating_sub(line_start)
-            .min(line_text.len());
-        let after = &line_text[line_text.floor_char_boundary(rel)..];
-        let end_grapheme_len = if after.starts_with("\r\n") {
-            2
-        } else {
-            after.graphemes(true).next().map_or(0, str::len)
-        };
-        let end = sel_end_cursor
-            .saturating_add(end_grapheme_len)
-            .min(tree_len);
-        Some(sel_start..end)
+        let doc = self.active_document();
+        doc.viewport
+            .selection_range(doc.buffer.tree(), doc.cursor_mode())
     }
     pub(super) fn snapshot(&self, edit: SyntaxEdit) -> UndoRedoState {
         UndoRedoState {
-            index: self.active_view().cursor.index,
-            top_visible_line: self.active_viewport().top_visible_line,
+            index: self.active_viewport().cursor_index(),
+            top_visible_line: self.active_viewport().top_visible_line(),
             edit,
         }
     }
@@ -1243,29 +1045,6 @@ impl App {
         }
         self.active_file_mut().redo_states.push_back(state);
     }
-    fn restore_undo_redo_viewport(&mut self, saved_top: TopVisibleLine, saved_index: usize) {
-        let (cursor_index, hard_line_no) = {
-            let tree = self.active_buffer().tree();
-            let tree_len = tree.get_tree_len();
-            let cursor_index = saved_index.min(tree_len);
-            let total_lines = tree.get_line_feed_count() + 1;
-            let mut hard_line_no = saved_top
-                .hard_line_info
-                .hard_line_no
-                .min(total_lines.saturating_sub(1));
-            let start_idx = tree.get_start_offset_of_a_line(hard_line_no);
-            if cursor_index < start_idx {
-                let (cursor_line, _) = tree.get_line_and_offset_at(cursor_index);
-                hard_line_no = cursor_line;
-            }
-            (cursor_index, hard_line_no)
-        };
-        let doc = self.active_document_mut();
-        doc.view.cursor.index = cursor_index;
-        doc.reanchor_viewport_to_line(hard_line_no);
-        self.compute_position_from_index_due_to_insertion();
-        self.compute_new_horizontal_start_line();
-    }
     pub(super) fn undo(&mut self) {
         let undone = self
             .active_buffer_mut()
@@ -1279,7 +1058,12 @@ impl App {
                 // Preserve dirty state if UI undo history ever outlived tree history.
                 self.active_document_mut().mark_dirty();
             }
-            self.restore_undo_redo_viewport(previous.top_visible_line, previous.index);
+            let doc = self.active_document_mut();
+            doc.viewport.restore_top_and_cursor(
+                doc.buffer.tree(),
+                previous.top_visible_line,
+                previous.index,
+            );
             let inverse_edit = SyntaxEdit {
                 start_byte: previous.edit.start_byte,
                 old_end_byte: previous.edit.new_end_byte,
@@ -1305,7 +1089,12 @@ impl App {
                 // Preserve dirty state if UI redo history ever outlived tree history.
                 self.active_document_mut().mark_dirty();
             }
-            self.restore_undo_redo_viewport(next.top_visible_line, next.index);
+            let doc = self.active_document_mut();
+            doc.viewport.restore_top_and_cursor(
+                doc.buffer.tree(),
+                next.top_visible_line,
+                next.index,
+            );
             self.reparse_syntax_tree(next.edit);
             self.lsp_did_change_full();
         }
@@ -1362,84 +1151,9 @@ impl App {
             .expect("editor buffer must be modifiable");
         let current_lf_count = self.active_buffer().tree().get_line_feed_count();
         let removed_lines_count = previous_lf_count - current_lf_count;
-        self.active_view_mut().cursor.index = offset;
-        if self.active_view().cursor.index >= self.active_viewport().buffer_start_index {
-            if self.active_view().cursor.index
-                >= self
-                    .active_viewport()
-                    .top_visible_line
-                    .hard_line_info
-                    .start_idx_in_global_buf
-            {
-                self.active_document_mut().refresh_to_append_content(0);
-                self.compute_position_from_index_due_to_deletion();
-            } else {
-                let (new_top_line, _) = self
-                    .active_buffer()
-                    .tree()
-                    .get_line_and_offset_at(self.active_view().cursor.index);
-                self.active_document_mut()
-                    .reanchor_viewport_to_line(new_top_line);
-                self.compute_position_from_index_due_to_insertion();
-            }
-        } else {
-            let mut no_of_hard_lines_passed = 0;
-            for render_line in self
-                .active_viewport()
-                .render_lines
-                .iter()
-                .skip(
-                    self.active_viewport()
-                        .top_visible_line
-                        .pos_into_render_lines,
-                )
-                .take(self.active_viewport().row_number)
-            {
-                match render_line.line_type {
-                    LineType::Independent => {
-                        no_of_hard_lines_passed += 1;
-                    }
-                    LineType::End => {
-                        no_of_hard_lines_passed += 1;
-                    }
-                    LineType::Empty => {
-                        no_of_hard_lines_passed += 1;
-                    }
-                    _ => {}
-                }
-            }
-            let cursor_line = self
-                .active_viewport()
-                .top_visible_line
-                .hard_line_info
-                .hard_line_no
-                .saturating_add(no_of_hard_lines_passed)
-                .saturating_sub(removed_lines_count);
-            let total_lines = self.active_buffer().tree().get_line_feed_count() + 1;
-            let mut new_top_line = clamped_top_line(
-                self.active_viewport()
-                    .top_visible_line
-                    .hard_line_info
-                    .hard_line_no,
-                self.active_view().height,
-                cursor_line,
-                0,
-            )
-            .min(total_lines.saturating_sub(1));
-            while new_top_line > 0
-                && self
-                    .active_buffer()
-                    .tree()
-                    .get_start_offset_of_a_line(new_top_line)
-                    > self.active_view().cursor.index
-            {
-                new_top_line -= 1;
-            }
-            self.active_document_mut()
-                .reanchor_viewport_to_line(new_top_line);
-            self.compute_position_from_index_due_to_insertion();
-        }
-        self.compute_new_horizontal_start_line();
+        let doc = self.active_document_mut();
+        doc.viewport
+            .sync_after_deletion(doc.buffer.tree(), offset, removed_lines_count);
         self.reparse_syntax_tree(edit);
         self.lsp_did_change_incremental(start_pos, end_pos, String::new());
     }
@@ -1492,11 +1206,12 @@ impl App {
             .expect("editor buffer must be modifiable");
         let current_lf_count = self.active_buffer().tree().get_line_feed_count();
         let new_hard_lines_added = current_lf_count - previous_lf_count;
-        self.active_view_mut().cursor.index = offset + new_content.len();
-        self.active_document_mut()
-            .refresh_to_append_content(new_hard_lines_added);
-        self.compute_position_from_index_due_to_insertion();
-        self.compute_new_horizontal_start_line();
+        let doc = self.active_document_mut();
+        doc.viewport.sync_after_insertion(
+            doc.buffer.tree(),
+            offset + new_content.len(),
+            new_hard_lines_added,
+        );
         self.reparse_syntax_tree(edit);
         if lsp_opened {
             self.lsp_did_change_incremental(start_pos, start_pos, new_content.to_string());
@@ -1523,12 +1238,17 @@ impl App {
         let clamped_offset = offset.min(self.active_buffer().tree().get_tree_len());
         self.insert(clamped_offset, new_content);
         if cursor_offset_within_insert < new_content.len() {
-            let tree_len = self.active_buffer().tree().get_tree_len();
-            self.active_view_mut().cursor.index = clamped_offset
-                .saturating_add(cursor_offset_within_insert)
-                .min(tree_len);
-            self.compute_position_from_index_due_to_deletion();
-            self.compute_new_horizontal_start_line();
+            let doc = self.active_document_mut();
+            let tree = doc.buffer.tree();
+            let tree_len = tree.get_tree_len();
+            doc.viewport.set_cursor_index(
+                clamped_offset
+                    .saturating_add(cursor_offset_within_insert)
+                    .min(tree_len),
+            );
+            doc.viewport
+                .compute_position_from_index_due_to_deletion(tree);
+            doc.viewport.compute_new_horizontal_start_line();
         }
     }
     pub(super) fn current_line_parts(&self) -> (usize, String, usize) {
@@ -1542,9 +1262,8 @@ impl App {
             .tree()
             .get_line_text(line_no, &mut line_text);
         let raw_rel = self
-            .active_view()
-            .cursor
-            .index
+            .active_viewport()
+            .cursor_index()
             .saturating_sub(line_start)
             .min(line_text.len());
         let rel = line_text.floor_char_boundary(raw_rel);
@@ -1584,7 +1303,7 @@ impl App {
             let payload = format!("\n{inner_indent}\n{base_indent}");
             let cursor_offset = 1 + inner_indent.len();
             self.insert_with_cursor_offset(
-                self.active_view().cursor.index,
+                self.active_viewport().cursor_index(),
                 &payload,
                 cursor_offset,
             );
@@ -1596,7 +1315,7 @@ impl App {
                 } else {
                     format!("\n{base_indent}")
                 };
-            self.insert(self.active_view().cursor.index, &payload);
+            self.insert(self.active_viewport().cursor_index(), &payload);
         }
     }
     pub(super) fn handle_insert_char(&mut self, value: char) {
@@ -1604,9 +1323,8 @@ impl App {
             let (before, at) = self.char_before_and_at_cursor();
             if at == Some(value) && (value != '"' || before != Some('\\')) {
                 self.close_completion();
-                self.move_right();
-                self.active_view_mut().cursor.col_hint = self.active_viewport_mut().line_column;
-                self.compute_new_horizontal_start_line();
+                let doc = self.active_document_mut();
+                doc.viewport.move_right_and_sync(doc.buffer.tree());
                 return;
             }
         }
@@ -1628,7 +1346,7 @@ impl App {
                 let pair_str =
                     std::str::from_utf8(&pair).expect("auto-pair delimiters are valid UTF-8");
                 self.insert_with_cursor_offset(
-                    self.active_view().cursor.index,
+                    self.active_viewport().cursor_index(),
                     pair_str,
                     value.len_utf8(),
                 );
@@ -1641,11 +1359,11 @@ impl App {
 
         let mut buf = [0u8; 4];
         let s = value.encode_utf8(&mut buf);
-        self.insert(self.active_view().cursor.index, s);
+        self.insert(self.active_viewport().cursor_index(), s);
         self.update_completion_after_char(value, s);
     }
     pub(super) fn handle_insert_backspace(&mut self) {
-        let cursor = self.active_view().cursor.index;
+        let cursor = self.active_viewport().cursor_index();
         if cursor == 0 {
             return;
         }
@@ -1672,7 +1390,11 @@ impl App {
         }
 
         let byte_width = if rel == 0 {
-            let Some((w, _)) = self.grapheme_before_cursor_metrics() else {
+            let doc = self.active_document();
+            let Some((w, _)) = doc
+                .viewport
+                .grapheme_before_cursor_metrics(doc.buffer.tree())
+            else {
                 return;
             };
             w
@@ -1686,9 +1408,9 @@ impl App {
         self.update_completion_after_backspace();
     }
     pub(super) fn handle_insert_tab(&mut self) {
-        let spaces = TAB_WIDTH - (self.active_viewport().line_column % TAB_WIDTH);
+        let spaces = TAB_WIDTH - (self.active_viewport().line_column() % TAB_WIDTH);
         self.insert(
-            self.active_view().cursor.index,
+            self.active_viewport().cursor_index(),
             &INDENT_UNIT_SPACES[..spaces],
         );
     }
@@ -1704,13 +1426,15 @@ impl App {
                 .count()
         };
         if delete_len > 0 {
-            let orig_index = self.active_view().cursor.index;
+            let orig_index = self.active_viewport().cursor_index();
             self.delete(line_start, delete_len);
             let target_index = orig_index.saturating_sub(delete_len).max(line_start);
-            if target_index != self.active_view().cursor.index {
-                self.active_view_mut().cursor.index = target_index;
-                self.compute_position_from_index_due_to_deletion();
-                self.compute_new_horizontal_start_line();
+            let doc = self.active_document_mut();
+            if target_index != doc.viewport.cursor_index() {
+                doc.viewport.set_cursor_index(target_index);
+                doc.viewport
+                    .compute_position_from_index_due_to_deletion(doc.buffer.tree());
+                doc.viewport.compute_new_horizontal_start_line();
             }
         }
     }
@@ -1769,6 +1493,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::view::CursorMode;
     use std::sync::mpsc;
 
     fn test_app(content: &str) -> App {
@@ -2034,23 +1759,27 @@ mod tests {
         for wrap in [false, true] {
             let (_tx, rx) = mpsc::channel();
             let mut app = App::with_viewport(&content, 20, 8, wrap, "scrolled.txt".to_string(), rx);
-            app.active_document_mut()
-                .refresh_content_for_current_visible_window();
+            app.active_document_mut().refresh_window();
 
             // Scroll well past the initial viewport so top_visible_line.pos_into_render_lines > 0.
             for _ in 0..25 {
-                app.move_down();
+                let doc = app.active_document_mut();
+                doc.viewport
+                    .move_down(doc.buffer.tree(), CursorMode::Normal);
             }
             assert!(
-                app.active_viewport().top_visible_line.pos_into_render_lines > 0,
+                app.active_viewport()
+                    .top_visible_line()
+                    .pos_into_render_lines
+                    > 0,
                 "expected scrolled viewport with non-zero pos_into_render_lines (wrap={wrap})"
             );
-            let pre_edit_cursor = app.active_view().cursor.index;
+            let pre_edit_cursor = app.active_viewport().cursor_index();
             let pre_edit_line = app.active_document().current_hard_line();
 
             // Perform an edit while scrolled down.
             app.insert(pre_edit_cursor, "EDITED_");
-            let post_edit_cursor = app.active_view().cursor.index;
+            let post_edit_cursor = app.active_viewport().cursor_index();
             assert!(buffer_text(&app).contains("EDITED_"));
 
             // Simulate saved state so we can prove undo() marks the buffer dirty.
@@ -2062,13 +1791,15 @@ mod tests {
                 app.active_buffer().is_dirty(),
                 "undo must mark buffer dirty (wrap={wrap})"
             );
-            assert_eq!(app.active_view().cursor.index, pre_edit_cursor);
+            assert_eq!(app.active_viewport().cursor_index(), pre_edit_cursor);
             assert_eq!(app.active_document().current_hard_line(), pre_edit_line);
             assert_eq!(buffer_text(&app), content);
             assert!(
-                app.active_viewport().top_visible_line.pos_into_render_lines
-                    + app.active_viewport().row_number
-                    < app.active_viewport().render_lines.len()
+                app.active_viewport()
+                    .top_visible_line()
+                    .pos_into_render_lines
+                    + app.active_viewport().row_number()
+                    < app.active_viewport().render_lines().len()
             );
 
             // Simulate saved state again so we can prove redo() marks the buffer dirty.
@@ -2080,12 +1811,14 @@ mod tests {
                 app.active_buffer().is_dirty(),
                 "redo must mark buffer dirty (wrap={wrap})"
             );
-            assert_eq!(app.active_view().cursor.index, post_edit_cursor);
+            assert_eq!(app.active_viewport().cursor_index(), post_edit_cursor);
             assert!(buffer_text(&app).contains("EDITED_"));
             assert!(
-                app.active_viewport().top_visible_line.pos_into_render_lines
-                    + app.active_viewport().row_number
-                    < app.active_viewport().render_lines.len()
+                app.active_viewport()
+                    .top_visible_line()
+                    .pos_into_render_lines
+                    + app.active_viewport().row_number()
+                    < app.active_viewport().render_lines().len()
             );
             // Rendering through the production seam must not panic after scrolled undo/redo.
             let buf = app.render_to_buffer();
@@ -2100,46 +1833,51 @@ mod tests {
             .collect();
         let (_tx, rx) = mpsc::channel();
         let mut app = App::with_viewport(&content, 12, 6, true, "del_scroll.txt".to_string(), rx);
-        app.active_document_mut()
-            .refresh_content_for_current_visible_window();
+        app.active_document_mut().refresh_window();
 
         // Scroll down while buffer_start_index remains 0, so
         // buffer_start_index < top_visible_line.hard_line_info.start_idx_in_global_buf.
         for _ in 0..20 {
-            app.move_down();
+            let doc = app.active_document_mut();
+            doc.viewport
+                .move_down(doc.buffer.tree(), CursorMode::Normal);
         }
         let top_start = app
             .active_viewport()
-            .top_visible_line
+            .top_visible_line()
             .hard_line_info
             .start_idx_in_global_buf;
-        assert!(top_start > app.active_viewport().buffer_start_index);
+        assert!(top_start > app.active_viewport().buffer_start_index());
 
         // Branch 1: buffer_start_index <= offset < top_visible_line.hard_line_info.start_idx_in_global_buf.
         let del_offset = app.active_buffer().tree().get_start_offset_of_a_line(1) + 5;
-        assert!(del_offset >= app.active_viewport().buffer_start_index);
+        assert!(del_offset >= app.active_viewport().buffer_start_index());
         assert!(del_offset < top_start);
         app.delete(del_offset, 10);
-        assert_eq!(app.active_view().cursor.index, del_offset);
+        assert_eq!(app.active_viewport().cursor_index(), del_offset);
         assert!(
-            app.active_viewport().top_visible_line.pos_into_render_lines
-                + app.active_viewport().row_number
-                < app.active_viewport().render_lines.len()
+            app.active_viewport()
+                .top_visible_line()
+                .pos_into_render_lines
+                + app.active_viewport().row_number()
+                < app.active_viewport().render_lines().len()
         );
         let buf = app.render_to_buffer();
         assert!(buf.area.width > 0 && buf.area.height > 0);
 
         // Branch 2: offset < buffer_start_index (jump far down so buffer_start_index > 0).
         app.jump_to_document_line(20);
-        assert!(app.active_viewport().buffer_start_index > 0);
+        assert!(app.active_viewport().buffer_start_index() > 0);
         let earlier_offset = app.active_buffer().tree().get_start_offset_of_a_line(2) + 8;
-        assert!(earlier_offset < app.active_viewport().buffer_start_index);
+        assert!(earlier_offset < app.active_viewport().buffer_start_index());
         app.delete(earlier_offset, 6);
-        assert_eq!(app.active_view().cursor.index, earlier_offset);
+        assert_eq!(app.active_viewport().cursor_index(), earlier_offset);
         assert!(
-            app.active_viewport().top_visible_line.pos_into_render_lines
-                + app.active_viewport().row_number
-                < app.active_viewport().render_lines.len()
+            app.active_viewport()
+                .top_visible_line()
+                .pos_into_render_lines
+                + app.active_viewport().row_number()
+                < app.active_viewport().render_lines().len()
         );
         let buf = app.render_to_buffer();
         assert!(buf.area.width > 0 && buf.area.height > 0);
@@ -2442,19 +2180,19 @@ mod tests {
         press(&mut app, KeyCode::Char('f'));
         press(&mut app, KeyCode::Char(' '));
         assert!(app.active_document().pending_operator.is_none());
-        assert_eq!(app.active_view().cursor.index, 3);
+        assert_eq!(app.active_viewport().cursor_index(), 3);
 
         // `fg` must find `'g'` (col 4), not enter PendingOperator::Goto.
         press(&mut app, KeyCode::Char('f'));
         press(&mut app, KeyCode::Char('g'));
         assert!(app.active_document().pending_operator.is_none());
-        assert_eq!(app.active_view().cursor.index, 4);
+        assert_eq!(app.active_viewport().cursor_index(), 4);
 
         // `fK` must find `'K'` (col 10), not trigger hover.
         press(&mut app, KeyCode::Char('f'));
         press(&mut app, KeyCode::Char('K'));
         assert!(app.active_document().pending_operator.is_none());
-        assert_eq!(app.active_view().cursor.index, 10);
+        assert_eq!(app.active_viewport().cursor_index(), 10);
 
         // `Ctrl+g` and `Alt+g` must NOT enter PendingOperator::Goto.
         press_mod(&mut app, KeyCode::Char('g'), KeyModifiers::CONTROL);
@@ -2493,10 +2231,10 @@ mod tests {
         // Enter Visual mode, move cursor, then press Ctrl+r followed by `o`.
         press(&mut app, KeyCode::Char('v'));
         press(&mut app, KeyCode::Char('l'));
-        assert!(app.active_view().visual_anchor.is_some());
+        assert!(app.active_viewport().visual_anchor().is_some());
         press_mod(&mut app, KeyCode::Char('r'), KeyModifiers::CONTROL);
         assert!(matches!(app.active_document().mode, Mode::Normal));
-        assert!(app.active_view().visual_anchor.is_none());
+        assert!(app.active_viewport().visual_anchor().is_none());
         // Pressing `o` after Ctrl+r must not panic on a stale/mid-UTF-8 visual_anchor.
         press(&mut app, KeyCode::Char('o'));
         assert!(matches!(app.active_document().mode, Mode::Insert));
@@ -2507,10 +2245,10 @@ mod tests {
         press(&mut app, KeyCode::Char('g'));
         press(&mut app, KeyCode::Char('v'));
         press(&mut app, KeyCode::Char('l'));
-        assert!(app.active_view().visual_anchor.is_some());
+        assert!(app.active_viewport().visual_anchor().is_some());
         press(&mut app, KeyCode::Char('c'));
         assert!(matches!(app.active_document().mode, Mode::Insert));
-        assert!(app.active_view().visual_anchor.is_none());
+        assert!(app.active_viewport().visual_anchor().is_none());
     }
 
     #[test]
@@ -2538,9 +2276,9 @@ mod tests {
         let tree_len = cr_app.active_buffer().tree().get_tree_len();
         for _ in 0..6 {
             press(&mut cr_app, KeyCode::Right);
-            assert!(cr_app.active_view().cursor.index <= tree_len);
+            assert!(cr_app.active_viewport().cursor_index() <= tree_len);
         }
-        assert_eq!(cr_app.active_view().cursor.index, tree_len);
+        assert_eq!(cr_app.active_viewport().cursor_index(), tree_len);
 
         // 4. visual_selection_range keeps multi-codepoint graphemes ("e\u{0301}") and `\r\n` intact.
         let mut combining = test_app("e\u{0301}x");
@@ -2555,7 +2293,7 @@ mod tests {
         assert_eq!(zwj.visual_selection_range(), Some(0.."👨‍👩‍👧‍👦".len()));
 
         let mut crlf = test_app("a\r\nb");
-        crlf.active_view_mut().cursor.index = 1;
+        crlf.active_viewport_mut().set_cursor_index(1);
         crlf.enter_visual_mode();
         assert_eq!(crlf.visual_selection_range(), Some(1..3));
     }
@@ -2569,7 +2307,7 @@ mod tests {
 
             for _ in 0..10 {
                 press(&mut app, KeyCode::Right);
-                let idx = app.active_view().cursor.index;
+                let idx = app.active_viewport().cursor_index();
                 assert!(idx <= text_len, "cursor out of range for {content:?}");
                 assert!(
                     content.is_char_boundary(idx),
@@ -2582,11 +2320,11 @@ mod tests {
                     "row desynced moving right in {content:?}"
                 );
             }
-            assert_eq!(app.active_view().cursor.index, text_len);
+            assert_eq!(app.active_viewport().cursor_index(), text_len);
 
             for _ in 0..10 {
                 press(&mut app, KeyCode::Left);
-                let idx = app.active_view().cursor.index;
+                let idx = app.active_viewport().cursor_index();
                 assert!(
                     content.is_char_boundary(idx),
                     "cursor split UTF-8 at {idx} for {content:?}"
@@ -2598,27 +2336,27 @@ mod tests {
                     "row desynced moving left in {content:?}"
                 );
             }
-            assert_eq!(app.active_view().cursor.index, 0);
+            assert_eq!(app.active_viewport().cursor_index(), 0);
         }
 
         // Regression: pressing Left immediately after moving past leading `\t` must not underflow.
         let mut tab_app = test_app("\tfoo");
         tab_app.active_document_mut().mode = Mode::Insert;
         press(&mut tab_app, KeyCode::Right);
-        assert_eq!(tab_app.active_view().cursor.index, 1);
-        assert_eq!(tab_app.active_viewport().row_number, 0);
+        assert_eq!(tab_app.active_viewport().cursor_index(), 1);
+        assert_eq!(tab_app.active_viewport().row_number(), 0);
         press(&mut tab_app, KeyCode::Left);
-        assert_eq!(tab_app.active_view().cursor.index, 0);
-        assert_eq!(tab_app.active_viewport().row_number, 0);
+        assert_eq!(tab_app.active_viewport().cursor_index(), 0);
+        assert_eq!(tab_app.active_viewport().row_number(), 0);
 
         // Regression: pressing Right at `\t\n` steps past `\t` before crossing `\n`.
         let mut tab_nl = test_app("\t\n");
         tab_nl.active_document_mut().mode = Mode::Insert;
         press(&mut tab_nl, KeyCode::Right);
-        assert_eq!(tab_nl.active_view().cursor.index, 1);
+        assert_eq!(tab_nl.active_viewport().cursor_index(), 1);
         assert_eq!(tab_nl.active_document().current_hard_line(), 0);
         press(&mut tab_nl, KeyCode::Right);
-        assert_eq!(tab_nl.active_view().cursor.index, 2);
+        assert_eq!(tab_nl.active_viewport().cursor_index(), 2);
         assert_eq!(tab_nl.active_document().current_hard_line(), 1);
     }
 
@@ -2649,20 +2387,20 @@ mod tests {
     fn normal_undo_and_redo_clamp_cursor_off_newline() {
         let mut app = test_app("ab\ncd");
         // Insert at end of line 0 (byte offset 2, right before '\n').
-        app.active_view_mut().cursor.index = 2;
+        app.active_viewport_mut().set_cursor_index(2);
         app.insert(2, "XYZ");
         assert_eq!(buffer_text(&app), "abXYZ\ncd");
-        assert_eq!(app.active_view().cursor.index, 5);
+        assert_eq!(app.active_viewport().cursor_index(), 5);
 
         // Undo restores cursor to byte 2 ('\n'), so Normal-mode undo must clamp it onto 'b' (byte 1).
         press(&mut app, KeyCode::Char('u'));
         assert_eq!(buffer_text(&app), "ab\ncd");
-        assert_eq!(app.active_view().cursor.index, 1);
+        assert_eq!(app.active_viewport().cursor_index(), 1);
 
         // Redo restores cursor to byte 5 ('\n'), so Normal-mode Ctrl+r must clamp it onto 'Z' (byte 4).
         press_mod(&mut app, KeyCode::Char('r'), KeyModifiers::CONTROL);
         assert_eq!(buffer_text(&app), "abXYZ\ncd");
-        assert_eq!(app.active_view().cursor.index, 4);
+        assert_eq!(app.active_viewport().cursor_index(), 4);
     }
 
     #[test]
@@ -2671,19 +2409,19 @@ mod tests {
         // `f ` finds the space instead of entering Leader.
         press(&mut app, KeyCode::Char('f'));
         press(&mut app, KeyCode::Char(' '));
-        assert_eq!(app.active_view().cursor.index, 2);
+        assert_eq!(app.active_viewport().cursor_index(), 2);
         assert!(app.active_document().pending_operator.is_none());
 
         // `fg` finds 'g' instead of entering Goto.
         press(&mut app, KeyCode::Char('f'));
         press(&mut app, KeyCode::Char('g'));
-        assert_eq!(app.active_view().cursor.index, 3);
+        assert_eq!(app.active_viewport().cursor_index(), 3);
         assert!(app.active_document().pending_operator.is_none());
 
         // `fK` finds 'K' instead of triggering hover.
         press(&mut app, KeyCode::Char('f'));
         press(&mut app, KeyCode::Char('K'));
-        assert_eq!(app.active_view().cursor.index, 4);
+        assert_eq!(app.active_viewport().cursor_index(), 4);
         assert!(app.active_document().hover_popup.is_none());
 
         // `3gg` jumps to line 3 (0-indexed line 2); `gg` returns to line 0.
@@ -2733,5 +2471,188 @@ mod tests {
         press(&mut app, KeyCode::Char('g'));
         press(&mut app, KeyCode::Char('t'));
         assert_eq!(app.active_document, 1);
+    }
+
+    fn type_chars(app: &mut App, text: &str) {
+        for ch in text.chars() {
+            press(app, KeyCode::Char(ch));
+        }
+    }
+
+    #[test]
+    fn editor_shared_search_keymap_and_visual_yank() {
+        let mut search = test_app("one two one two");
+        press(&mut search, KeyCode::Char('/'));
+        type_chars(&mut search, "one");
+        press(&mut search, KeyCode::Enter);
+        assert_eq!(search.active_viewport().cursor_index(), 8);
+        press(&mut search, KeyCode::Char('n'));
+        assert_eq!(search.active_viewport().cursor_index(), 0);
+        press(&mut search, KeyCode::Char('N'));
+        assert_eq!(search.active_viewport().cursor_index(), 8);
+
+        let mut visual = test_app("abcdef");
+        press(&mut visual, KeyCode::Char('v'));
+        assert!(matches!(visual.active_document().mode, Mode::Visual));
+        type_chars(&mut visual, "2l");
+        assert_eq!(visual.active_viewport().cursor_index(), 2);
+        press(&mut visual, KeyCode::Char('y'));
+        assert!(matches!(visual.active_document().mode, Mode::Normal));
+        assert_eq!(visual.active_document().yank_buffer, "abc");
+        assert!(!visual.active_document().yank_is_linewise);
+    }
+
+    #[test]
+    fn normal_mode_empty_line_navigation_and_insert_stays_on_empty_line() {
+        let mut app = test_app("abc\n\ndef");
+        press(&mut app, KeyCode::Char('j'));
+        assert_eq!(app.active_viewport().cursor_index(), 4);
+        assert_eq!(app.active_document().current_hard_line(), 1);
+
+        for key in ['0', '$', '^'] {
+            press(&mut app, KeyCode::Char(key));
+            assert_eq!(
+                app.active_viewport().cursor_index(),
+                4,
+                "pressing '{key}' on empty line must not advance past '\\n'"
+            );
+            assert_eq!(app.active_document().current_hard_line(), 1);
+        }
+
+        press(&mut app, KeyCode::Char('i'));
+        press(&mut app, KeyCode::Char('X'));
+        assert_eq!(buffer_text(&app), "abc\nX\ndef");
+        assert_eq!(app.active_viewport().cursor_index(), 5);
+
+        let mut crlf = test_app("abc\r\n\r\ndef");
+        press(&mut crlf, KeyCode::Char('j'));
+        assert_eq!(crlf.active_viewport().cursor_index(), 5);
+        press(&mut crlf, KeyCode::Char('$'));
+        assert_eq!(crlf.active_viewport().cursor_index(), 5);
+        press(&mut crlf, KeyCode::Char('i'));
+        press(&mut crlf, KeyCode::Char('Y'));
+        assert_eq!(buffer_text(&crlf), "abc\r\nY\r\ndef");
+    }
+
+    #[test]
+    fn enter_and_open_line_at_bottom_row_preserve_hard_line_queried_invariant() {
+        let content: String = (0..50).map(|i| format!("line-{i:02}\n")).collect();
+        let mut app = test_app(&content);
+
+        for _ in 0..23 {
+            press(&mut app, KeyCode::Char('j'));
+        }
+        assert_eq!(app.active_document().current_hard_line(), 23);
+        assert_eq!(app.active_viewport().row_number(), 23);
+
+        press(&mut app, KeyCode::Char('o'));
+        assert_eq!(app.active_document().current_hard_line(), 24);
+        assert_eq!(app.active_viewport().row_number(), 0);
+
+        let vp = app.active_viewport();
+        let remaining_render = vp
+            .render_lines()
+            .len()
+            .saturating_sub(vp.top_visible_line().pos_into_render_lines);
+        assert!(
+            remaining_render >= vp.height(),
+            "expected viewport to be filled below row 0, got only {remaining_render} rows"
+        );
+        let top_hard = vp.top_visible_line().hard_line_info.hard_line_no;
+        assert_eq!(top_hard, 24);
+        assert_eq!(top_hard + vp.no_of_hard_lines_queried(), 49);
+
+        app.set_fs(crate::fs::MemoryFs::new());
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Char('j'));
+        assert_eq!(app.active_document().current_hard_line(), 25);
+        let (_, line_text, _) = app.current_line_parts();
+        assert_eq!(line_text, "line-24\n");
+
+        let mut app2 = test_app(&content);
+        for _ in 0..23 {
+            press(&mut app2, KeyCode::Char('j'));
+        }
+        press(&mut app2, KeyCode::Char('$'));
+        press(&mut app2, KeyCode::Char('a'));
+        press(&mut app2, KeyCode::Enter);
+        assert_eq!(app2.active_document().current_hard_line(), 24);
+        press(&mut app2, KeyCode::Down);
+        assert_eq!(app2.active_document().current_hard_line(), 25);
+        let (_, line_text2, _) = app2.current_line_parts();
+        assert_eq!(line_text2, "line-24\n");
+    }
+
+    #[test]
+    fn paste_yank_handles_last_line_linewise_and_empty_line_charwise() {
+        let mut app = test_app("first\nsecond");
+        press(&mut app, KeyCode::Char('j'));
+        type_chars(&mut app, "yy");
+        press(&mut app, KeyCode::Char('p'));
+        assert_eq!(buffer_text(&app), "first\nsecond\nsecond");
+        assert_eq!(app.active_document().current_hard_line(), 2);
+        assert_eq!(app.active_viewport().cursor_index(), 13);
+
+        let many: String = (0..12).map(|i| format!("row{i:02}\n")).collect();
+        let (_tx, rx) = mpsc::channel();
+        let mut scroll_app = App::with_viewport(&many, 40, 5, false, "scroll.txt".to_string(), rx);
+        scroll_app
+            .active_document_mut()
+            .compute_line_starts_with_no_wrap();
+        type_chars(&mut scroll_app, "yy");
+        for _ in 0..4 {
+            press(&mut scroll_app, KeyCode::Char('j'));
+        }
+        assert_eq!(scroll_app.active_document().current_hard_line(), 4);
+        press(&mut scroll_app, KeyCode::Char('p'));
+        assert_eq!(scroll_app.active_document().current_hard_line(), 5);
+        let (_, pasted_line, rel) = scroll_app.current_line_parts();
+        assert_eq!(pasted_line, "row00\n");
+        assert_eq!(rel, 0);
+
+        let mut empty_app = test_app("abc\n\ndef");
+        press(&mut empty_app, KeyCode::Char('v'));
+        press(&mut empty_app, KeyCode::Char('y'));
+        assert_eq!(empty_app.active_document().yank_buffer, "a");
+        assert!(!empty_app.active_document().yank_is_linewise);
+        press(&mut empty_app, KeyCode::Char('j'));
+        assert_eq!(empty_app.active_viewport().cursor_index(), 4);
+        press(&mut empty_app, KeyCode::Char('p'));
+        assert_eq!(buffer_text(&empty_app), "abc\na\ndef");
+        assert_eq!(empty_app.active_document().current_hard_line(), 1);
+        assert_eq!(empty_app.active_viewport().cursor_index(), 4);
+
+        let mut crlf_app = test_app("abc\r\n\r\ndef");
+        press(&mut crlf_app, KeyCode::Char('v'));
+        press(&mut crlf_app, KeyCode::Char('y'));
+        press(&mut crlf_app, KeyCode::Char('j'));
+        assert_eq!(crlf_app.active_viewport().cursor_index(), 5);
+        press(&mut crlf_app, KeyCode::Char('p'));
+        assert_eq!(buffer_text(&crlf_app), "abc\r\na\r\ndef");
+        assert_eq!(crlf_app.active_document().current_hard_line(), 1);
+        assert_eq!(crlf_app.active_viewport().cursor_index(), 5);
+    }
+
+    #[test]
+    fn paste_yank_preserves_yank_buffer_without_cloning() {
+        let mut linewise = test_app("alpha\nbeta");
+        type_chars(&mut linewise, "yy");
+        press(&mut linewise, KeyCode::Char('p'));
+        assert_eq!(linewise.active_document().yank_buffer, "alpha\n");
+        assert_eq!(buffer_text(&linewise), "alpha\nalpha\nbeta");
+
+        let mut last_line = test_app("alpha\nbeta");
+        press(&mut last_line, KeyCode::Char('j'));
+        type_chars(&mut last_line, "yy");
+        press(&mut last_line, KeyCode::Char('p'));
+        assert_eq!(last_line.active_document().yank_buffer, "beta\n");
+        assert_eq!(buffer_text(&last_line), "alpha\nbeta\nbeta");
+
+        let mut charwise = test_app("abc");
+        press(&mut charwise, KeyCode::Char('v'));
+        press(&mut charwise, KeyCode::Char('y'));
+        press(&mut charwise, KeyCode::Char('p'));
+        assert_eq!(charwise.active_document().yank_buffer, "a");
+        assert_eq!(buffer_text(&charwise), "aabc");
     }
 }
