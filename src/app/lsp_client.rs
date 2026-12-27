@@ -133,16 +133,11 @@ impl App {
         if self.documents.is_empty() || self.screen != Screen::Editor {
             return;
         }
-        let Some(language_id) = language_id_for_path(&self.active_file().file_path) else {
-            return;
-        };
-        let Some(expected_command) =
-            crate::rust_ide_features_setup::language_server_command(language_id)
-        else {
+        let Some(language) = Language::from_path(&self.active_file().file_path) else {
             return;
         };
         if let Some(ref session) = self.lsp_session
-            && session.command != expected_command
+            && session.language.server_command() != language.server_command()
         {
             return;
         }
@@ -160,7 +155,7 @@ impl App {
         let params = DidOpenTextDocumentParams {
             text_document: TextDocumentItem {
                 uri: uri.clone(),
-                language_id: language_id.into(),
+                language_id: language.lsp_id().into(),
                 version: self.active_file().document_version,
                 text,
             },
@@ -802,28 +797,40 @@ impl App {
             false
         }
     }
-    pub(super) fn request_code_actions(&mut self) {
-        if !self.active_file().document_opened {
+    fn prepare_lsp_request(
+        &mut self,
+        supported: impl FnOnce(&ServerCapabilities) -> bool,
+        unsupported_msg: &str,
+    ) -> Option<Uri> {
+        if !self.active_file().document_opened || self.to_lsp_tx.is_none() {
             self.set_lsp_status("LSP not ready", MessageType::Warning);
-            return;
-        }
-        if self.to_lsp_tx.is_none() {
-            self.set_lsp_status("LSP not ready", MessageType::Warning);
-            return;
+            return None;
         }
         let Some(uri) = self.active_file().document_uri.clone() else {
             self.set_lsp_status("No document URI", MessageType::Warning);
-            return;
+            return None;
         };
         if let Some(ref caps) = self.server_capabilities
-            && matches!(
-                caps.code_action_provider,
-                None | Some(CodeActionProvider::Bool(false))
-            )
+            && !supported(caps)
         {
-            self.set_lsp_status("Code actions not supported by server", MessageType::Warning);
-            return;
+            self.set_lsp_status(unsupported_msg, MessageType::Warning);
+            return None;
         }
+        Some(uri)
+    }
+
+    pub(super) fn request_code_actions(&mut self) {
+        let Some(uri) = self.prepare_lsp_request(
+            |caps| {
+                !matches!(
+                    caps.code_action_provider,
+                    None | Some(CodeActionProvider::Bool(false))
+                )
+            },
+            "Code actions not supported by server",
+        ) else {
+            return;
+        };
 
         let range = if let Some(byte_range) = self.visual_selection_range() {
             LspRange::new(
@@ -874,27 +881,17 @@ impl App {
         self.set_lsp_status("Requesting code actions...", MessageType::Info);
     }
     pub(super) fn request_definition(&mut self) {
-        if !self.active_file().document_opened {
-            self.set_lsp_status("LSP not ready", MessageType::Warning);
-            return;
-        }
-        if self.to_lsp_tx.is_none() {
-            self.set_lsp_status("LSP not ready", MessageType::Warning);
-            return;
-        }
-        let Some(uri) = self.active_file().document_uri.clone() else {
-            self.set_lsp_status("No document URI", MessageType::Warning);
+        let Some(uri) = self.prepare_lsp_request(
+            |caps| {
+                !matches!(
+                    caps.definition_provider,
+                    None | Some(DefinitionProvider::Bool(false))
+                )
+            },
+            "Definition not supported by server",
+        ) else {
             return;
         };
-        if let Some(ref caps) = self.server_capabilities
-            && matches!(
-                caps.definition_provider,
-                None | Some(DefinitionProvider::Bool(false))
-            )
-        {
-            self.set_lsp_status("Definition not supported by server", MessageType::Warning);
-            return;
-        }
         let position = self.byte_offset_to_lsp_position(self.active_view().cursor.index);
         let params = DefinitionParams {
             work_done_progress_params: WorkDoneProgressParams::default(),
@@ -917,27 +914,12 @@ impl App {
         self.set_lsp_status("Finding definition...", MessageType::Info);
     }
     pub(super) fn request_hover(&mut self) {
-        if !self.active_file().document_opened {
-            self.set_lsp_status("LSP not ready", MessageType::Warning);
-            return;
-        }
-        if self.to_lsp_tx.is_none() {
-            self.set_lsp_status("LSP not ready", MessageType::Warning);
-            return;
-        }
-        let Some(uri) = self.active_file().document_uri.clone() else {
-            self.set_lsp_status("No document URI", MessageType::Warning);
+        let Some(uri) = self.prepare_lsp_request(
+            |caps| !matches!(caps.hover_provider, None | Some(HoverProvider::Bool(false))),
+            "Documentation not supported by server",
+        ) else {
             return;
         };
-        if let Some(ref caps) = self.server_capabilities
-            && matches!(caps.hover_provider, None | Some(HoverProvider::Bool(false)))
-        {
-            self.set_lsp_status(
-                "Documentation not supported by server",
-                MessageType::Warning,
-            );
-            return;
-        }
         let position = self.byte_offset_to_lsp_position(self.active_view().cursor.index);
         let params = HoverParams {
             work_done_progress_params: WorkDoneProgressParams::default(),
@@ -991,27 +973,17 @@ impl App {
         }
     }
     pub(super) fn request_formatting(&mut self) {
-        if !self.active_file().document_opened {
-            self.set_lsp_status("LSP not ready", MessageType::Warning);
-            return;
-        }
-        if self.to_lsp_tx.is_none() {
-            self.set_lsp_status("LSP not ready", MessageType::Warning);
-            return;
-        }
-        let Some(uri) = self.active_file().document_uri.clone() else {
-            self.set_lsp_status("No document URI", MessageType::Warning);
+        let Some(uri) = self.prepare_lsp_request(
+            |caps| {
+                !matches!(
+                    caps.document_formatting_provider,
+                    None | Some(DocumentFormattingProvider::Bool(false))
+                )
+            },
+            "Formatting not supported by server",
+        ) else {
             return;
         };
-        if let Some(ref caps) = self.server_capabilities
-            && matches!(
-                caps.document_formatting_provider,
-                None | Some(DocumentFormattingProvider::Bool(false))
-            )
-        {
-            self.set_lsp_status("Formatting not supported by server", MessageType::Warning);
-            return;
-        }
 
         let params = DocumentFormattingParams {
             text_document: TextDocumentIdentifier { uri },
@@ -2000,19 +1972,13 @@ mod tests {
             None,
             rx,
         );
-        let (ui_tx, _ui_rx) = mpsc::channel();
-        let handle = crate::rust_ide_features_setup::start_lsp_for_session(
-            1,
-            "unsupported",
-            None,
-            String::new(),
-            ui_tx,
-        );
+        let handle = LspHandle::noop(1);
         let (lsp_tx, lsp_rx) = mpsc::channel();
         app.to_lsp_tx = Some(lsp_tx);
         app.lsp_session = Some(ActiveLspSession {
             id: 1,
-            command: "rust-analyzer",
+            language: Language::Rust,
+            root_path: None,
             handle,
         });
 
@@ -2029,8 +1995,7 @@ mod tests {
             "/* block comment */\n",
             "int x = 1;\n",
         );
-        let (parser, query, styles) =
-            crate::rust_ide_features_setup::c_syntax_highlighting_setup().expect("c syntax setup");
+        let (parser, query, styles) = c_syntax_highlighting_setup().expect("c syntax setup");
         let (_tx, rx) = mpsc::channel();
         let mut app = App::new(
             source,

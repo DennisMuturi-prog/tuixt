@@ -2443,8 +2443,7 @@ mod tests {
         );
         app.to_lsp_tx = Some(lsp_tx);
         app.active_file_mut().document_opened = true;
-        app.active_file_mut().document_uri =
-            Some(crate::rust_ide_features_setup::path_to_uri(&file_path).unwrap());
+        app.active_file_mut().document_uri = Some(path_to_uri(&file_path).unwrap());
         app.compute_line_starts_with_no_wrap();
 
         // Clean buffer exiting insert mode does not set Saved status or send didSave.
@@ -2870,8 +2869,7 @@ mod tests {
     #[test]
     fn reparse_syntax_tree_fallback_forces_fresh_parse_without_stale_ast() {
         let (parser, query, styles) =
-            crate::rust_ide_features_setup::syntax_highlighting_setup_for_language("rust")
-                .expect("rust syntax setup");
+            syntax_highlighting_setup_for_language(Language::Rust).expect("rust syntax setup");
         let (_tx, rx) = mpsc::channel();
         let mut app = App::new(
             "fn alpha() {\n    let x = 1;\n}\n",

@@ -18,11 +18,11 @@ use crossterm::{
     terminal::size,
 };
 use tuixt::{
-    app::{App, EDITOR_CHROME_ROWS, MIN_TERMINAL_SIZE, UIEvent, language_id_for_path},
-    rust_ide_features_setup::{
-        find_c_project_root, find_rust_project_root, path_to_uri, start_lsp_for_session,
-        syntax_highlighting_setup_for_language,
+    app::{
+        App, EDITOR_CHROME_ROWS, MIN_TERMINAL_SIZE, UIEvent, syntax_highlighting_setup_for_language,
     },
+    language::Language,
+    lsp::{path_to_uri, start_lsp_for_session},
 };
 
 #[derive(Debug)]
@@ -158,7 +158,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
 
     let (ui_event_tx, ui_event_rx) = mpsc::channel::<UIEvent>();
-    let (parser, highlights_query, highlights_styles) = language_id_for_path(&file_path)
+    let (parser, highlights_query, highlights_styles) = Language::from_path(&file_path)
         .and_then(syntax_highlighting_setup_for_language)
         .map_or((None, None, None), |(parser, query, styles)| {
             (Some(parser), Some(query), Some(styles))
@@ -180,30 +180,16 @@ fn main() -> Result<(), Box<dyn Error>> {
         App::new_init(initial_window_width, initial_window_height, ui_event_rx)
     };
     let lsp_ui_event_tx = ui_event_tx;
-    app.set_lsp_starter(Box::new(move |language_id, file_path, session_id| {
-        let file_path = std::path::Path::new(file_path);
-        let start = if file_path.as_os_str().is_empty() {
-            std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
-        } else {
-            file_path.to_path_buf()
-        };
-        let root_path = match language_id {
-            "c" | "cpp" => find_c_project_root(&start),
-            _ => find_rust_project_root(&start),
-        };
+    app.set_lsp_starter(Box::new(move |language, root_path, session_id| {
         let project_name = root_path
-            .as_deref()
             .and_then(|p| p.file_name())
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let root_uri = root_path.as_deref().and_then(path_to_uri);
-        start_lsp_for_session(
-            session_id,
-            language_id,
-            root_uri,
-            project_name,
-            lsp_ui_event_tx.clone(),
-        )
+        let root_uri = root_path.and_then(path_to_uri);
+        let tx = lsp_ui_event_tx.clone();
+        start_lsp_for_session(session_id, language, root_uri, project_name, move |ev| {
+            let _ = tx.send(UIEvent::Lsp(ev));
+        })
     }));
     ratatui::run(|terminal| -> Result<(), Box<dyn Error>> {
         let _terminal_extras = TerminalExtrasGuard::enter()?;

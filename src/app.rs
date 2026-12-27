@@ -49,9 +49,9 @@ use ui::DocLoadingState;
 
 use crate::{
     buffer::{BufferId, BufferStore},
-    lsp_feat::{LspRequestKind, ToLspMessage},
+    language::Language,
+    lsp::{LspEvent, LspHandle, LspProgressKind, LspRequestKind, ToLspMessage, path_to_uri},
     piece_tree::PieceTree,
-    rust_ide_features_setup::path_to_uri,
     surface::{FloatingPane, PaneKeyOutcome},
     theme,
     view::{
@@ -91,12 +91,13 @@ struct Document {
     search_input: Option<SearchInput>,
 }
 
-type LspStarter = Box<dyn FnMut(&str, &str, u64) -> crate::rust_ide_features_setup::LspHandle>;
+type LspStarter = Box<dyn FnMut(Language, Option<&Path>, u64) -> LspHandle>;
 
 struct ActiveLspSession {
     id: u64,
-    command: &'static str,
-    handle: crate::rust_ide_features_setup::LspHandle,
+    language: Language,
+    root_path: Option<PathBuf>,
+    handle: LspHandle,
 }
 
 pub struct App {
@@ -676,21 +677,28 @@ impl App {
                     self.sync_active_document_size();
                 }
             }
-            UIEvent::LspInitialized {
+            UIEvent::Lsp(lsp_event) => return Ok(self.process_lsp_event(lsp_event)),
+        }
+        Ok(EventRedrawKind::Immediate)
+    }
+
+    fn process_lsp_event(&mut self, event: LspEvent) -> EventRedrawKind {
+        match event {
+            LspEvent::Initialized {
                 session_id,
                 sender,
                 server_capabilities,
                 server_info,
             } => {
                 if !self.is_active_lsp_session(session_id) {
-                    return Ok(EventRedrawKind::None);
+                    return EventRedrawKind::None;
                 }
                 self.to_lsp_tx = Some(sender);
                 self.server_capabilities = Some(*server_capabilities);
                 self.server_info = server_info;
                 self.lsp_did_open();
             }
-            UIEvent::LspSetupFailed {
+            LspEvent::SetupFailed {
                 session_id,
                 message,
             } => {
@@ -699,28 +707,28 @@ impl App {
                     self.stop_lsp();
                 }
                 self.push_server_log(ServerLog::new(message, MessageType::Error));
-                return Ok(if self.logs_footer_shows_server_logs() {
+                return if self.logs_footer_shows_server_logs() {
                     EventRedrawKind::Throttled
                 } else {
                     EventRedrawKind::None
-                });
+                };
             }
-            UIEvent::LspLogs {
+            LspEvent::Log {
                 session_id,
                 message,
                 severity,
             } => {
                 if !self.is_active_lsp_session(session_id) {
-                    return Ok(EventRedrawKind::None);
+                    return EventRedrawKind::None;
                 }
                 self.push_server_log(ServerLog::new(message, severity));
-                return Ok(if self.logs_footer_shows_server_logs() {
+                return if self.logs_footer_shows_server_logs() {
                     EventRedrawKind::Throttled
                 } else {
                     EventRedrawKind::None
-                });
+                };
             }
-            UIEvent::LspShowMessageRequest {
+            LspEvent::ShowMessageRequest {
                 session_id,
                 id,
                 message,
@@ -728,7 +736,7 @@ impl App {
                 actions,
             } => {
                 if !self.is_active_lsp_session(session_id) {
-                    return Ok(EventRedrawKind::None);
+                    return EventRedrawKind::None;
                 }
                 self.push_server_log(ServerLog::new(message.clone(), severity));
                 let actions = actions.unwrap_or_default();
@@ -754,118 +762,118 @@ impl App {
                         actions,
                         selected: 0,
                     });
-                    return Ok(EventRedrawKind::Immediate);
+                    return EventRedrawKind::Immediate;
                 }
-                return Ok(if self.logs_footer_shows_server_logs() {
+                return if self.logs_footer_shows_server_logs() {
                     EventRedrawKind::Throttled
                 } else {
                     EventRedrawKind::None
-                });
+                };
             }
-            UIEvent::LspProgress {
+            LspEvent::Progress {
                 session_id,
                 token,
                 kind,
             } => {
                 if !self.is_active_lsp_session(session_id) {
-                    return Ok(EventRedrawKind::None);
+                    return EventRedrawKind::None;
                 }
-                return Ok(if self.handle_lsp_progress(token, kind) {
+                return if self.handle_lsp_progress(token, kind) {
                     EventRedrawKind::Throttled
                 } else {
                     EventRedrawKind::None
-                });
+                };
             }
-            UIEvent::LspDiagnostics {
+            LspEvent::Diagnostics {
                 session_id,
                 uri,
                 version,
                 diagnostics,
             } => {
                 if !self.is_active_lsp_session(session_id) {
-                    return Ok(EventRedrawKind::None);
+                    return EventRedrawKind::None;
                 }
-                return Ok(if self.handle_lsp_diagnostics(uri, version, diagnostics) {
+                return if self.handle_lsp_diagnostics(uri, version, diagnostics) {
                     EventRedrawKind::Immediate
                 } else {
                     EventRedrawKind::None
-                });
+                };
             }
-            UIEvent::LspCompletions {
+            LspEvent::Completions {
                 token,
                 items,
                 is_incomplete,
             } => {
-                return Ok(self.handle_lsp_completions_event(token, items, is_incomplete));
+                return self.handle_lsp_completions_event(token, items, is_incomplete);
             }
-            UIEvent::LspCompletionItemResolved { token, item } => {
+            LspEvent::CompletionItemResolved { token, item } => {
                 if !self.accept_lsp_response(LspRequestKind::CompletionResolve, token) {
-                    return Ok(EventRedrawKind::None);
+                    return EventRedrawKind::None;
                 }
                 if self.documents.is_empty() || self.screen != Screen::Editor {
-                    return Ok(EventRedrawKind::None);
+                    return EventRedrawKind::None;
                 }
-                return Ok(if self.handle_lsp_completion_item_resolved(*item) {
+                return if self.handle_lsp_completion_item_resolved(*item) {
                     EventRedrawKind::Immediate
                 } else {
                     EventRedrawKind::None
-                });
+                };
             }
-            UIEvent::LspCodeActions { token, actions } => {
+            LspEvent::CodeActions { token, actions } => {
                 if !self.accept_lsp_response(LspRequestKind::CodeAction, token) {
-                    return Ok(EventRedrawKind::None);
+                    return EventRedrawKind::None;
                 }
                 if self.documents.is_empty() || self.screen != Screen::Editor {
-                    return Ok(EventRedrawKind::None);
+                    return EventRedrawKind::None;
                 }
                 self.handle_lsp_code_actions(actions);
             }
-            UIEvent::LspCodeActionResolved { token, action } => {
+            LspEvent::CodeActionResolved { token, action } => {
                 if !self.accept_lsp_response(LspRequestKind::CodeActionResolve, token) {
-                    return Ok(EventRedrawKind::None);
+                    return EventRedrawKind::None;
                 }
                 if self.documents.is_empty() || self.screen != Screen::Editor {
-                    return Ok(EventRedrawKind::None);
+                    return EventRedrawKind::None;
                 }
                 self.handle_lsp_code_action_resolved(*action);
             }
-            UIEvent::LspFormattingEdits { token, edits } => {
+            LspEvent::FormattingEdits { token, edits } => {
                 if !self.accept_lsp_response(LspRequestKind::Formatting, token) {
-                    return Ok(EventRedrawKind::None);
+                    return EventRedrawKind::None;
                 }
                 if self.documents.is_empty() || self.screen != Screen::Editor {
-                    return Ok(EventRedrawKind::None);
+                    return EventRedrawKind::None;
                 }
                 self.handle_lsp_formatting_edits(edits);
             }
-            UIEvent::LspDefinition { token, locations } => {
+            LspEvent::Definition { token, locations } => {
                 if !self.accept_lsp_response(LspRequestKind::Definition, token) {
-                    return Ok(EventRedrawKind::None);
+                    return EventRedrawKind::None;
                 }
                 if self.documents.is_empty()
                     || self.screen != Screen::Editor
                     || self.close_tab_confirm
                     || matches!(self.active_document().mode, Mode::Exiting)
                 {
-                    return Ok(EventRedrawKind::None);
+                    return EventRedrawKind::None;
                 }
                 self.handle_lsp_definition(locations);
             }
-            UIEvent::LspHover { token, hover } => {
+            LspEvent::Hover { token, hover } => {
                 if !self.accept_lsp_response(LspRequestKind::Hover, token) {
-                    return Ok(EventRedrawKind::None);
+                    return EventRedrawKind::None;
                 }
                 if self.documents.is_empty() || self.screen != Screen::Editor {
-                    return Ok(EventRedrawKind::None);
+                    return EventRedrawKind::None;
                 }
                 self.handle_lsp_hover(hover);
             }
-            UIEvent::LspRequestCancelled { token, kind } => {
+            LspEvent::RequestCancelled { token, kind } => {
                 if !self.accept_lsp_response(kind, token) {
-                    return Ok(EventRedrawKind::None);
+                    return EventRedrawKind::None;
                 }
                 if self.documents.is_empty() || self.screen != Screen::Editor {
-                    return Ok(EventRedrawKind::None);
+                    return EventRedrawKind::None;
                 }
                 match kind {
                     LspRequestKind::Completion => {
@@ -875,7 +883,7 @@ impl App {
                         ) {
                             self.close_completion();
                         }
-                        return Ok(EventRedrawKind::None);
+                        return EventRedrawKind::None;
                     }
                     LspRequestKind::CompletionResolve => {
                         let had_visible_loading = self
@@ -888,43 +896,43 @@ impl App {
                         {
                             state.pending_resolve_idx = None;
                         }
-                        return Ok(if had_visible_loading {
+                        return if had_visible_loading {
                             EventRedrawKind::Immediate
                         } else {
                             EventRedrawKind::None
-                        });
+                        };
                     }
                     LspRequestKind::CodeAction | LspRequestKind::CodeActionResolve => {
                         let was_open =
                             !matches!(self.active_file().code_actions, CodeActionUiState::Closed);
                         self.active_file_mut().code_actions = CodeActionUiState::Closed;
-                        return Ok(if was_open {
+                        return if was_open {
                             EventRedrawKind::Immediate
                         } else {
                             EventRedrawKind::None
-                        });
+                        };
                     }
                     LspRequestKind::Formatting => {
                         self.active_file_mut().formatting_pending_version = None;
-                        return Ok(EventRedrawKind::None);
+                        return EventRedrawKind::None;
                     }
                     LspRequestKind::Definition
                     | LspRequestKind::Hover
                     | LspRequestKind::ExecuteCommand => {
-                        return Ok(EventRedrawKind::None);
+                        return EventRedrawKind::None;
                     }
                 }
             }
-            UIEvent::LspRequestFailed {
+            LspEvent::RequestFailed {
                 token,
                 kind,
                 message,
             } => {
                 if !self.accept_lsp_response(kind, token) {
-                    return Ok(EventRedrawKind::None);
+                    return EventRedrawKind::None;
                 }
                 if self.documents.is_empty() || self.screen != Screen::Editor {
-                    return Ok(EventRedrawKind::None);
+                    return EventRedrawKind::None;
                 }
                 match kind {
                     LspRequestKind::Completion => {
@@ -941,11 +949,11 @@ impl App {
                         {
                             state.pending_resolve_idx = None;
                         }
-                        return Ok(if had_visible_loading {
+                        return if had_visible_loading {
                             EventRedrawKind::Immediate
                         } else {
                             EventRedrawKind::None
-                        });
+                        };
                     }
                     LspRequestKind::CodeAction | LspRequestKind::CodeActionResolve => {
                         self.active_file_mut().code_actions = CodeActionUiState::Closed;
@@ -953,13 +961,14 @@ impl App {
                     LspRequestKind::Formatting => {
                         self.active_file_mut().formatting_pending_version = None;
                     }
-                    LspRequestKind::Definition | LspRequestKind::Hover => {}
-                    LspRequestKind::ExecuteCommand => {}
+                    LspRequestKind::Definition
+                    | LspRequestKind::Hover
+                    | LspRequestKind::ExecuteCommand => {}
                 }
                 self.set_lsp_status(message, MessageType::Error);
             }
         }
-        Ok(EventRedrawKind::Immediate)
+        EventRedrawKind::Immediate
     }
 
     fn handle_lsp_completions_event(
@@ -1279,20 +1288,24 @@ pub fn build_capture_styles(query: &Query) -> Vec<Style> {
         .collect()
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub enum LspProgressKind {
-    Begin {
-        title: String,
-        message: Option<String>,
-        percentage: Option<u32>,
-    },
-    Report {
-        message: Option<String>,
-        percentage: Option<u32>,
-    },
-    End {
-        message: Option<String>,
-    },
+/// Temporary syntax setup bridge (replaced by `SyntaxHighlighter` in the next commit).
+pub fn syntax_highlighting_setup_for_language(
+    language: Language,
+) -> Option<(Parser, Query, Vec<Style>)> {
+    let (ts_lang, highlights_query_source) = language.tree_sitter_grammar()?;
+    let mut parser = Parser::new();
+    parser.set_language(&ts_lang).ok()?;
+    let highlights_query = Query::new(&ts_lang, highlights_query_source).ok()?;
+    let highlights_styles = build_capture_styles(&highlights_query);
+    Some((parser, highlights_query, highlights_styles))
+}
+
+pub fn rust_syntax_highlighting_setup() -> Option<(Parser, Query, Vec<Style>)> {
+    syntax_highlighting_setup_for_language(Language::Rust)
+}
+
+pub fn c_syntax_highlighting_setup() -> Option<(Parser, Query, Vec<Style>)> {
+    syntax_highlighting_setup_for_language(Language::C)
 }
 
 #[derive(Debug)]
@@ -1301,117 +1314,15 @@ pub enum UIEvent {
     InputError(io::Error),
     KeyPressEvent(KeyEvent),
     PasteEvent(String),
-    ResizeEvent {
-        width: u16,
-        height: u16,
-    },
-    LspInitialized {
-        session_id: u64,
-        sender: Sender<ToLspMessage>,
-        server_capabilities: Box<ServerCapabilities>,
-        server_info: Option<ServerInfo>,
-    },
-    LspSetupFailed {
-        session_id: u64,
-        message: String,
-    },
-    LspLogs {
-        session_id: u64,
-        message: String,
-        severity: MessageType,
-    },
-    LspShowMessageRequest {
-        session_id: u64,
-        id: RequestId,
-        message: String,
-        severity: MessageType,
-        actions: Option<Vec<MessageActionItem>>,
-    },
-    LspProgress {
-        session_id: u64,
-        token: ProgressToken,
-        kind: LspProgressKind,
-    },
-    LspDiagnostics {
-        session_id: u64,
-        uri: Uri,
-        version: Option<i32>,
-        diagnostics: Vec<Diagnostic>,
-    },
-    LspCompletions {
-        token: u64,
-        items: Vec<CompletionItem>,
-        is_incomplete: bool,
-    },
-    LspCompletionItemResolved {
-        token: u64,
-        item: Box<CompletionItem>,
-    },
-    LspCodeActions {
-        token: u64,
-        actions: Vec<CodeActionResponse>,
-    },
-    LspCodeActionResolved {
-        token: u64,
-        action: Box<CodeAction>,
-    },
-    LspFormattingEdits {
-        token: u64,
-        edits: Vec<TextEdit>,
-    },
-    LspDefinition {
-        token: u64,
-        locations: Vec<Location>,
-    },
-    LspHover {
-        token: u64,
-        hover: Option<Hover>,
-    },
-    LspRequestCancelled {
-        token: u64,
-        kind: LspRequestKind,
-    },
-    LspRequestFailed {
-        token: u64,
-        kind: LspRequestKind,
-        message: String,
-    },
-}
-
-pub fn language_id_for_path(file_path: &str) -> Option<&'static str> {
-    let extension = Path::new(file_path).extension()?.to_str()?;
-    if extension.eq_ignore_ascii_case("rs") {
-        Some("rust")
-    } else if extension.eq_ignore_ascii_case("c") || extension.eq_ignore_ascii_case("h") {
-        Some("c")
-    } else if extension.eq_ignore_ascii_case("cc")
-        || extension.eq_ignore_ascii_case("cpp")
-        || extension.eq_ignore_ascii_case("cxx")
-        || extension.eq_ignore_ascii_case("hh")
-        || extension.eq_ignore_ascii_case("hpp")
-        || extension.eq_ignore_ascii_case("hxx")
-    {
-        Some("cpp")
-    } else {
-        None
-    }
+    ResizeEvent { width: u16, height: u16 },
+    Lsp(LspEvent),
 }
 
 fn file_path_to_uri(file_path: &str) -> Option<Uri> {
     if file_path.is_empty() {
         return None;
     }
-    let path = Path::new(file_path);
-    if let Some(uri) = path_to_uri(path) {
-        return Some(uri);
-    }
-    let abs = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir().ok()?.join(path)
-    };
-    let url = Url::from_file_path(abs).ok()?;
-    Some(Uri::from(url.to_string()))
+    path_to_uri(Path::new(file_path))
 }
 
 mod buffer_view;
@@ -1451,24 +1362,17 @@ mod event_routing_tests {
     }
 
     fn attach_dummy_lsp_session(app: &mut App) -> (u64, mpsc::Receiver<ToLspMessage>) {
-        let (ui_tx, _ui_rx) = mpsc::channel();
-        app.set_lsp_starter(Box::new(move |_language_id, _file_path, session_id| {
-            crate::rust_ide_features_setup::start_lsp_for_session(
-                session_id,
-                "unsupported",
-                None,
-                String::new(),
-                ui_tx.clone(),
-            )
+        app.set_lsp_starter(Box::new(|_language, _root_path, session_id| {
+            LspHandle::noop(session_id)
         }));
         let session_id = app.lsp_session.as_ref().expect("session started").id;
         let (lsp_tx, lsp_rx) = mpsc::channel();
-        app.process_ui_event(UIEvent::LspInitialized {
+        app.process_ui_event(UIEvent::Lsp(LspEvent::Initialized {
             session_id,
             sender: lsp_tx,
             server_capabilities: Box::default(),
             server_info: None,
-        })
+        }))
         .unwrap();
         (session_id, lsp_rx)
     }
@@ -1484,10 +1388,10 @@ mod event_routing_tests {
             triggered_by_char: false,
         };
         let redraw = app
-            .process_ui_event(UIEvent::LspRequestCancelled {
+            .process_ui_event(UIEvent::Lsp(LspEvent::RequestCancelled {
                 token: comp_token,
                 kind: LspRequestKind::Completion,
-            })
+            }))
             .unwrap();
         assert_eq!(redraw, EventRedrawKind::None);
         assert!(matches!(
@@ -1525,10 +1429,10 @@ mod event_routing_tests {
             resolved_indices: HashSet::new(),
         }));
         let redraw = app
-            .process_ui_event(UIEvent::LspRequestCancelled {
+            .process_ui_event(UIEvent::Lsp(LspEvent::RequestCancelled {
                 token: resolve_token,
                 kind: LspRequestKind::CompletionResolve,
-            })
+            }))
             .unwrap();
         assert_eq!(redraw, EventRedrawKind::Immediate);
         assert!(app.active_file().completion_resolve_started_at.is_none());
@@ -1545,10 +1449,10 @@ mod event_routing_tests {
             resolving: false,
         };
         let redraw = app
-            .process_ui_event(UIEvent::LspRequestCancelled {
+            .process_ui_event(UIEvent::Lsp(LspEvent::RequestCancelled {
                 token: ca_token,
                 kind: LspRequestKind::CodeAction,
-            })
+            }))
             .unwrap();
         assert_eq!(redraw, EventRedrawKind::Immediate);
         assert!(matches!(
@@ -1560,10 +1464,10 @@ mod event_routing_tests {
         // 4. Formatting, Hover, Definition, ExecuteCommand clear pending tokens silently
         let fmt_token = app.track_lsp_request(LspRequestKind::Formatting);
         app.active_file_mut().formatting_pending_version = Some(1);
-        app.process_ui_event(UIEvent::LspRequestCancelled {
+        app.process_ui_event(UIEvent::Lsp(LspEvent::RequestCancelled {
             token: fmt_token,
             kind: LspRequestKind::Formatting,
-        })
+        }))
         .unwrap();
         assert_eq!(app.active_file().formatting_pending_version, None);
         assert!(
@@ -1577,7 +1481,7 @@ mod event_routing_tests {
             LspRequestKind::ExecuteCommand,
         ] {
             let token = app.track_lsp_request(kind);
-            app.process_ui_event(UIEvent::LspRequestCancelled { token, kind })
+            app.process_ui_event(UIEvent::Lsp(LspEvent::RequestCancelled { token, kind }))
                 .unwrap();
             assert!(!app.pending_lsp_requests.contains_key(&kind));
             assert!(app.active_file().lsp_status_message.is_none());
@@ -1591,17 +1495,15 @@ mod event_routing_tests {
         let stale_id = active_id + 99;
         let doc_uri = app.active_file().document_uri.clone().expect("doc uri");
 
-        // Stale LspLogs
-        app.process_ui_event(UIEvent::LspLogs {
+        app.process_ui_event(UIEvent::Lsp(LspEvent::Log {
             session_id: stale_id,
             message: "stale log".to_string(),
             severity: MessageType::Warning,
-        })
+        }))
         .unwrap();
         assert!(app.server_logs.is_empty());
 
-        // Stale LspProgress
-        app.process_ui_event(UIEvent::LspProgress {
+        app.process_ui_event(UIEvent::Lsp(LspEvent::Progress {
             session_id: stale_id,
             token: ProgressToken::String("stale".to_string()),
             kind: LspProgressKind::Begin {
@@ -1609,12 +1511,11 @@ mod event_routing_tests {
                 message: None,
                 percentage: None,
             },
-        })
+        }))
         .unwrap();
         assert!(app.lsp_progress.is_empty());
 
-        // Stale LspShowMessageRequest
-        app.process_ui_event(UIEvent::LspShowMessageRequest {
+        app.process_ui_event(UIEvent::Lsp(LspEvent::ShowMessageRequest {
             session_id: stale_id,
             id: 1.into(),
             message: "stale prompt".to_string(),
@@ -1623,36 +1524,34 @@ mod event_routing_tests {
                 "OK".to_string(),
                 HashMap::new(),
             )]),
-        })
+        }))
         .unwrap();
         assert!(app.show_message_request.is_none());
 
-        // Stale LspDiagnostics
         let diag = Diagnostic {
             range: LspRange::new(LspPosition::new(0, 0), LspPosition::new(0, 2)),
             severity: Some(DiagnosticSeverity::Error),
             message: gen_lsp_types::Message::String("stale error".to_string()),
             ..Default::default()
         };
-        app.process_ui_event(UIEvent::LspDiagnostics {
+        app.process_ui_event(UIEvent::Lsp(LspEvent::Diagnostics {
             session_id: stale_id,
             uri: doc_uri.clone(),
             version: None,
             diagnostics: vec![diag.clone()],
-        })
+        }))
         .unwrap();
         assert!(app.active_file().diagnostics.is_empty());
 
-        // Matching active_id events ARE accepted
-        app.process_ui_event(UIEvent::LspLogs {
+        app.process_ui_event(UIEvent::Lsp(LspEvent::Log {
             session_id: active_id,
             message: "active log".to_string(),
             severity: MessageType::Warning,
-        })
+        }))
         .unwrap();
         assert_eq!(app.server_logs.len(), 1);
 
-        app.process_ui_event(UIEvent::LspProgress {
+        app.process_ui_event(UIEvent::Lsp(LspEvent::Progress {
             session_id: active_id,
             token: ProgressToken::String("active".to_string()),
             kind: LspProgressKind::Begin {
@@ -1660,16 +1559,16 @@ mod event_routing_tests {
                 message: None,
                 percentage: Some(50),
             },
-        })
+        }))
         .unwrap();
         assert_eq!(app.lsp_progress.len(), 1);
 
-        app.process_ui_event(UIEvent::LspDiagnostics {
+        app.process_ui_event(UIEvent::Lsp(LspEvent::Diagnostics {
             session_id: active_id,
             uri: doc_uri,
             version: None,
             diagnostics: vec![diag],
-        })
+        }))
         .unwrap();
         assert_eq!(app.active_file().diagnostics.len(), 1);
     }
@@ -1678,10 +1577,9 @@ mod event_routing_tests {
     fn superseded_show_message_request_replies_null_to_previous() {
         let mut app = test_editor_app("fn main() {}\n", "msg_req.rs");
         let (session_id, lsp_rx) = attach_dummy_lsp_session(&mut app);
-        // Drain didOpen notification
         while lsp_rx.try_recv().is_ok() {}
 
-        app.process_ui_event(UIEvent::LspShowMessageRequest {
+        app.process_ui_event(UIEvent::Lsp(LspEvent::ShowMessageRequest {
             session_id,
             id: 10.into(),
             message: "first".to_string(),
@@ -1690,14 +1588,14 @@ mod event_routing_tests {
                 "Yes".to_string(),
                 HashMap::new(),
             )]),
-        })
+        }))
         .unwrap();
         assert_eq!(
             app.show_message_request.as_ref().map(|s| &s.id),
             Some(&RequestId::from(10))
         );
 
-        app.process_ui_event(UIEvent::LspShowMessageRequest {
+        app.process_ui_event(UIEvent::Lsp(LspEvent::ShowMessageRequest {
             session_id,
             id: 11.into(),
             message: "second".to_string(),
@@ -1706,7 +1604,7 @@ mod event_routing_tests {
                 "Retry".to_string(),
                 HashMap::new(),
             )]),
-        })
+        }))
         .unwrap();
         assert_eq!(
             app.show_message_request.as_ref().map(|s| &s.id),
@@ -1749,10 +1647,10 @@ mod event_routing_tests {
 
         app.close_tab_confirm = true;
         let token1 = app.track_lsp_request(LspRequestKind::Definition);
-        app.process_ui_event(UIEvent::LspDefinition {
+        app.process_ui_event(UIEvent::Lsp(LspEvent::Definition {
             token: token1,
             locations: vec![loc.clone()],
-        })
+        }))
         .unwrap();
         assert_eq!(app.documents.len(), 1);
         assert_eq!(app.active_document, 0);
@@ -1764,10 +1662,10 @@ mod event_routing_tests {
         app.close_tab_confirm = false;
         app.active_document_mut().mode = Mode::Exiting;
         let token2 = app.track_lsp_request(LspRequestKind::Definition);
-        app.process_ui_event(UIEvent::LspDefinition {
+        app.process_ui_event(UIEvent::Lsp(LspEvent::Definition {
             token: token2,
             locations: vec![loc],
-        })
+        }))
         .unwrap();
         assert_eq!(app.documents.len(), 1);
         assert_eq!(app.active_document, 0);

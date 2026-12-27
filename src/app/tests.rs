@@ -90,15 +90,15 @@ fn utf16_position_roundtrip() {
 
 #[test]
 fn language_ids_recognize_c_and_cpp_files() {
-    assert_eq!(language_id_for_path("main.c"), Some("c"));
-    assert_eq!(language_id_for_path("include/header.h"), Some("c"));
-    assert_eq!(language_id_for_path("MAIN.C"), Some("c"));
-    assert_eq!(language_id_for_path("src/main.cpp"), Some("cpp"));
-    assert_eq!(language_id_for_path("src/main.cxx"), Some("cpp"));
-    assert_eq!(language_id_for_path("src/main.hh"), Some("cpp"));
-    assert_eq!(language_id_for_path("src/main.hxx"), Some("cpp"));
-    assert_eq!(language_id_for_path("src/main.rs"), Some("rust"));
-    assert_eq!(language_id_for_path("notes.txt"), None);
+    assert_eq!(Language::from_path("main.c"), Some(Language::C));
+    assert_eq!(Language::from_path("include/header.h"), Some(Language::C));
+    assert_eq!(Language::from_path("MAIN.C"), Some(Language::C));
+    assert_eq!(Language::from_path("src/main.cpp"), Some(Language::Cpp));
+    assert_eq!(Language::from_path("src/main.cxx"), Some(Language::Cpp));
+    assert_eq!(Language::from_path("src/main.hh"), Some(Language::Cpp));
+    assert_eq!(Language::from_path("src/main.hxx"), Some(Language::Cpp));
+    assert_eq!(Language::from_path("src/main.rs"), Some(Language::Rust));
+    assert_eq!(Language::from_path("notes.txt"), None);
     assert_eq!(App::language_label("src/main.cxx"), "C++");
     assert_eq!(App::language_label("src/main.hh"), "C++");
     assert_eq!(App::language_label("src/main.hxx"), "C++");
@@ -1581,22 +1581,22 @@ fn stale_lsp_completion_and_failure_events_are_ignored() {
         label: "stale".to_string(),
         ..Default::default()
     }];
-    app.process_ui_event(UIEvent::LspCompletions {
+    app.process_ui_event(UIEvent::Lsp(LspEvent::Completions {
         token: 9,
         items: stale_items,
         is_incomplete: false,
-    })
+    }))
     .unwrap();
     assert!(matches!(
         app.active_file().completion,
         CompletionUiState::Pending { .. }
     ));
 
-    app.process_ui_event(UIEvent::LspRequestFailed {
+    app.process_ui_event(UIEvent::Lsp(LspEvent::RequestFailed {
         token: 9,
         kind: LspRequestKind::Completion,
         message: "old failure".to_string(),
-    })
+    }))
     .unwrap();
     assert!(matches!(
         app.active_file().completion,
@@ -1614,11 +1614,11 @@ fn stale_lsp_completion_and_failure_events_are_ignored() {
             ..Default::default()
         },
     ];
-    app.process_ui_event(UIEvent::LspCompletions {
+    app.process_ui_event(UIEvent::Lsp(LspEvent::Completions {
         token: 10,
         items: fresh_items,
         is_incomplete: false,
-    })
+    }))
     .unwrap();
     if let CompletionUiState::Open(ref state) = app.active_file().completion {
         assert_eq!(state.all_items.len(), 2);
@@ -1686,7 +1686,7 @@ fn completion_refresh_preserves_selection_and_does_not_mix_resolved_items() {
     }));
     app.pending_lsp_requests
         .insert(LspRequestKind::Completion, 21);
-    app.process_ui_event(UIEvent::LspCompletions {
+    app.process_ui_event(UIEvent::Lsp(LspEvent::Completions {
         token: 21,
         items: vec![
             CompletionItem {
@@ -1697,7 +1697,7 @@ fn completion_refresh_preserves_selection_and_does_not_mix_resolved_items() {
             overloaded_a,
         ],
         is_incomplete: false,
-    })
+    }))
     .unwrap();
     if let CompletionUiState::Open(ref state) = app.active_file().completion {
         assert_eq!(state.selected, 2);
@@ -1767,8 +1767,7 @@ fn horizontal_scrolling_clamps_visible_column_and_handles_short_lines() {
 #[test]
 fn syntax_reparse_uses_real_edit_points() {
     let (_tx, rx) = mpsc::channel();
-    let (parser, query, styles) = crate::rust_ide_features_setup::rust_syntax_highlighting_setup()
-        .expect("rust parser setup");
+    let (parser, query, styles) = rust_syntax_highlighting_setup().expect("rust parser setup");
     let mut app = App::new(
         "fn main() {\n}\n",
         80,
@@ -2076,8 +2075,7 @@ fn wrap_refresh_caps_render_lines_and_resumes_when_scrolling() {
 #[test]
 fn highlight_markdown_and_completion_filter_caches_reuse_and_invalidate() {
     let (_tx, rx) = mpsc::channel();
-    let (parser, query, styles) = crate::rust_ide_features_setup::rust_syntax_highlighting_setup()
-        .expect("rust parser setup");
+    let (parser, query, styles) = rust_syntax_highlighting_setup().expect("rust parser setup");
     let mut app = App::new(
         "fn main() {\n    let x = 1;\n}\n",
         80,

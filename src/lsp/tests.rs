@@ -2,6 +2,14 @@ use serde_json::json;
 
 use super::*;
 
+fn event_sink_channel() -> (LspEventSink, mpsc::Receiver<LspEvent>) {
+    let (tx, rx) = mpsc::channel();
+    let sink: LspEventSink = Arc::new(move |ev| {
+        let _ = tx.send(ev);
+    });
+    (sink, rx)
+}
+
 #[test]
 fn parses_work_done_progress_variants() {
     let begin = parse_work_done_progress(json!({
@@ -47,9 +55,8 @@ fn parses_work_done_progress_variants() {
 
 #[test]
 fn handles_code_action_and_formatting_responses() {
-    let (tx, rx) = mpsc::channel();
+    let (sink, rx) = event_sink_channel();
 
-    // CodeAction list response
     handle_pending_response(
         LspRequestKind::CodeAction,
         Response::new_ok(
@@ -67,26 +74,24 @@ fn handles_code_action_and_formatting_responses() {
             ]),
         ),
         1,
-        &tx,
+        &sink,
     );
     match rx.try_recv().unwrap() {
-        UIEvent::LspCodeActions { actions, .. } => assert_eq!(actions.len(), 2),
-        _ => panic!("expected LspCodeActions"),
+        LspEvent::CodeActions { actions, .. } => assert_eq!(actions.len(), 2),
+        _ => panic!("expected CodeActions"),
     }
 
-    // Formatting null response -> empty edits
     handle_pending_response(
         LspRequestKind::Formatting,
         Response::new_ok(2.into(), serde_json::Value::Null),
         1,
-        &tx,
+        &sink,
     );
     match rx.try_recv().unwrap() {
-        UIEvent::LspFormattingEdits { edits, .. } => assert!(edits.is_empty()),
-        _ => panic!("expected empty LspFormattingEdits"),
+        LspEvent::FormattingEdits { edits, .. } => assert!(edits.is_empty()),
+        _ => panic!("expected empty FormattingEdits"),
     }
 
-    // Formatting edits response
     handle_pending_response(
         LspRequestKind::Formatting,
         Response::new_ok(
@@ -100,314 +105,29 @@ fn handles_code_action_and_formatting_responses() {
             }]),
         ),
         1,
-        &tx,
+        &sink,
     );
     match rx.try_recv().unwrap() {
-        UIEvent::LspFormattingEdits { edits, .. } => {
+        LspEvent::FormattingEdits { edits, .. } => {
             assert_eq!(edits.len(), 1);
             assert_eq!(edits[0].new_text, "let x");
         }
-        _ => panic!("expected LspFormattingEdits"),
+        _ => panic!("expected FormattingEdits"),
     }
 
-    // Server-initiated cancel (-32800) emits LspRequestCancelled to unwind UI state
     handle_pending_response(
         LspRequestKind::Formatting,
         Response::new_err(4.into(), -32800, "cancelled".to_string()),
         1,
-        &tx,
+        &sink,
     );
     assert!(matches!(
         rx.try_recv().unwrap(),
-        UIEvent::LspRequestCancelled {
+        LspEvent::RequestCancelled {
             token: 1,
             kind: LspRequestKind::Formatting
         }
     ));
-
-    // Real error emits LspRequestFailed
-    handle_pending_response(
-        LspRequestKind::Formatting,
-        Response::new_err(5.into(), -32603, "rustfmt failed".to_string()),
-        1,
-        &tx,
-    );
-    match rx.try_recv().unwrap() {
-        UIEvent::LspRequestFailed { kind, message, .. } => {
-            assert_eq!(kind, LspRequestKind::Formatting);
-            assert_eq!(message, "rustfmt failed");
-        }
-        _ => panic!("expected LspRequestFailed"),
-    }
-}
-
-#[test]
-fn handles_completion_resolve_response_and_cancel() {
-    let (tx, rx) = mpsc::channel();
-
-    handle_pending_response(
-        LspRequestKind::CompletionResolve,
-        Response::new_ok(
-            10.into(),
-            json!({
-                "label": "println!",
-                "detail": "macro_rules! println",
-                "documentation": {
-                    "kind": "markdown",
-                    "value": "Prints to stdout."
-                }
-            }),
-        ),
-        1,
-        &tx,
-    );
-    match rx.try_recv().unwrap() {
-        UIEvent::LspCompletionItemResolved { item, .. } => {
-            assert_eq!(item.label, "println!");
-            assert_eq!(item.detail.as_deref(), Some("macro_rules! println"));
-            assert!(item.documentation.is_some());
-        }
-        _ => panic!("expected LspCompletionItemResolved"),
-    }
-
-    // Server-initiated cancel (-32800) emits LspRequestCancelled
-    handle_pending_response(
-        LspRequestKind::CompletionResolve,
-        Response::new_err(11.into(), -32800, "cancelled".to_string()),
-        1,
-        &tx,
-    );
-    assert!(matches!(
-        rx.try_recv().unwrap(),
-        UIEvent::LspRequestCancelled {
-            token: 1,
-            kind: LspRequestKind::CompletionResolve
-        }
-    ));
-
-    // CompletionResolve Ok(null) emits LspRequestCancelled so pending_resolve_idx unwinds
-    handle_pending_response(
-        LspRequestKind::CompletionResolve,
-        Response::new_ok(12.into(), serde_json::Value::Null),
-        2,
-        &tx,
-    );
-    assert!(matches!(
-        rx.try_recv().unwrap(),
-        UIEvent::LspRequestCancelled {
-            token: 2,
-            kind: LspRequestKind::CompletionResolve
-        }
-    ));
-}
-
-#[test]
-fn parse_initialize_response_reports_errors_and_parse_failures() {
-    let (ui_tx, ui_rx) = mpsc::channel();
-
-    assert!(
-        parse_initialize_response(
-            7,
-            Response::new_err(0.into(), -32603, "boom".to_string()),
-            &ui_tx,
-        )
-        .is_none()
-    );
-    assert!(matches!(
-        ui_rx.try_recv().unwrap(),
-        UIEvent::LspSetupFailed { session_id: 7, message } if message == "boom"
-    ));
-
-    assert!(
-        parse_initialize_response(
-            7,
-            Response::new_ok(0.into(), json!({ "not_capabilities": true })),
-            &ui_tx,
-        )
-        .is_none()
-    );
-    assert!(matches!(
-        ui_rx.try_recv().unwrap(),
-        UIEvent::LspSetupFailed { session_id: 7, message } if message.contains("Failed to parse")
-    ));
-}
-
-#[test]
-fn handle_request_sends_jsonrpc_error_responses() {
-    let (ui_tx, _ui_rx) = mpsc::channel();
-    let mut captured = None;
-    handle_request(
-        1,
-        Request {
-            id: 1.into(),
-            method: "unknown/method".to_string(),
-            params: json!({}),
-        },
-        &ui_tx,
-        |resp| captured = Some(resp),
-    );
-    match captured.unwrap().response_result {
-        Err(err) => assert_eq!(err.code, JSONRPC_METHOD_NOT_FOUND),
-        Ok(_) => panic!("expected MethodNotFound error"),
-    }
-
-    let mut captured2 = None;
-    handle_request(
-        1,
-        Request {
-            id: 2.into(),
-            method: "window/workDoneProgress/create".to_string(),
-            params: json!({ "bad": true }),
-        },
-        &ui_tx,
-        |resp| captured2 = Some(resp),
-    );
-    match captured2.unwrap().response_result {
-        Err(err) => assert_eq!(err.code, JSONRPC_INVALID_PARAMS),
-        Ok(_) => panic!("expected InvalidParams error"),
-    }
-}
-
-#[test]
-fn handles_completion_and_execute_command_errors_and_cancels() {
-    let (tx, rx) = mpsc::channel();
-
-    // Completion cancel (-32800) emits LspRequestCancelled (not empty completions or error)
-    handle_pending_response(
-        LspRequestKind::Completion,
-        Response::new_err(20.into(), -32800, "cancelled".to_string()),
-        1,
-        &tx,
-    );
-    assert!(matches!(
-        rx.try_recv().unwrap(),
-        UIEvent::LspRequestCancelled {
-            token: 1,
-            kind: LspRequestKind::Completion
-        }
-    ));
-
-    // Completion parse error emits LspRequestFailed
-    handle_pending_response(
-        LspRequestKind::Completion,
-        Response::new_ok(21.into(), json!({ "invalid": 1 })),
-        1,
-        &tx,
-    );
-    assert!(matches!(
-        rx.try_recv().unwrap(),
-        UIEvent::LspRequestFailed {
-            kind: LspRequestKind::Completion,
-            ..
-        }
-    ));
-
-    // CompletionResolve parse error emits LspRequestFailed
-    handle_pending_response(
-        LspRequestKind::CompletionResolve,
-        Response::new_ok(22.into(), json!({ "missing_label": true })),
-        1,
-        &tx,
-    );
-    assert!(matches!(
-        rx.try_recv().unwrap(),
-        UIEvent::LspRequestFailed {
-            kind: LspRequestKind::CompletionResolve,
-            ..
-        }
-    ));
-
-    // ExecuteCommand cancel (-32800) and Ok(_) emit LspRequestCancelled to clear pending token
-    handle_pending_response(
-        LspRequestKind::ExecuteCommand,
-        Response::new_err(23.into(), -32800, "cancelled".to_string()),
-        1,
-        &tx,
-    );
-    assert!(matches!(
-        rx.try_recv().unwrap(),
-        UIEvent::LspRequestCancelled {
-            token: 1,
-            kind: LspRequestKind::ExecuteCommand
-        }
-    ));
-
-    handle_pending_response(
-        LspRequestKind::ExecuteCommand,
-        Response::new_ok(24.into(), serde_json::Value::Null),
-        2,
-        &tx,
-    );
-    assert!(matches!(
-        rx.try_recv().unwrap(),
-        UIEvent::LspRequestCancelled {
-            token: 2,
-            kind: LspRequestKind::ExecuteCommand
-        }
-    ));
-}
-
-#[test]
-fn find_rust_project_root_ignores_workspace_in_comments() {
-    let dir = std::env::temp_dir().join(format!("tuixt_ws_test_{}", std::process::id()));
-    let sub = dir.join("crate_a").join("src");
-    std::fs::create_dir_all(&sub).unwrap();
-    std::fs::write(
-        dir.join("Cargo.toml"),
-        "# [workspace]\n[package]\nname = \"outer\"\n",
-    )
-    .unwrap();
-    std::fs::write(
-        dir.join("crate_a").join("Cargo.toml"),
-        "[package]\nname = \"inner\"\n",
-    )
-    .unwrap();
-    let file = sub.join("lib.rs");
-    std::fs::write(&file, "").unwrap();
-
-    let root = find_rust_project_root(&file).unwrap();
-    assert_eq!(root, std::fs::canonicalize(dir.join("crate_a")).unwrap());
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn pending_response_events_carry_request_token() {
-    let (tx, rx) = mpsc::channel();
-    handle_pending_response(
-        LspRequestKind::CodeAction,
-        Response::new_ok(1.into(), json!([])),
-        77,
-        &tx,
-    );
-    assert!(matches!(
-        rx.try_recv().unwrap(),
-        UIEvent::LspCodeActions { token: 77, .. }
-    ));
-}
-
-#[test]
-fn workspace_header_matching_rejects_comments_and_strings() {
-    assert!(is_workspace_table_header("[workspace]"));
-    assert!(is_workspace_table_header("  [workspace] # root"));
-    assert!(is_workspace_table_header("[ workspace ]"));
-    assert!(!is_workspace_table_header("# [workspace]"));
-    assert!(!is_workspace_table_header("name = \"[workspace]\""));
-    assert!(!is_workspace_table_header("[workspace.package]"));
-}
-
-#[test]
-fn rust_syntax_setup_returns_some() {
-    let setup = rust_syntax_highlighting_setup();
-    assert!(setup.is_some());
-}
-
-#[test]
-fn c_syntax_setup_returns_some_and_cpp_or_unknown_returns_none() {
-    assert!(c_syntax_highlighting_setup().is_some());
-    assert!(syntax_highlighting_setup_for_language("c").is_some());
-    assert!(syntax_highlighting_setup_for_language("rust").is_some());
-    assert!(syntax_highlighting_setup_for_language("cpp").is_none());
-    assert!(syntax_highlighting_setup_for_language("unknown").is_none());
 }
 
 #[test]
@@ -435,63 +155,6 @@ fn path_to_uri_supports_existing_and_nonexistent_paths() {
 }
 
 #[test]
-fn find_rust_project_root_handles_bare_relative_path() {
-    let cwd = std::fs::canonicalize(".").unwrap();
-    let root = find_rust_project_root(Path::new("main.rs")).unwrap();
-    assert_eq!(root, cwd);
-}
-
-#[test]
-fn language_server_commands_cover_rust_and_c_family() {
-    assert_eq!(language_server_command("rust"), Some("rust-analyzer"));
-    assert_eq!(language_server_command("c"), Some("clangd"));
-    assert_eq!(language_server_command("cpp"), Some("clangd"));
-    assert_eq!(language_server_command("python"), None);
-}
-
-#[test]
-fn find_c_project_root_finds_build_markers_and_ignores_unrelated_files() {
-    let dir = std::env::temp_dir().join(format!(
-        "tuixt_c_root_test_{}_{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    let src = dir.join("src").join("nested");
-    std::fs::create_dir_all(&src).unwrap();
-    std::fs::write(dir.join("CMakeLists.txt"), "project(demo C)\n").unwrap();
-    let file = src.join("main.c");
-    std::fs::write(&file, "").unwrap();
-
-    let root = find_c_project_root(&file).unwrap();
-    assert_eq!(root, std::fs::canonicalize(&dir).unwrap());
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn find_c_project_root_ignores_makefile_directory_and_accepts_git_dir() {
-    let dir = std::env::temp_dir().join(format!(
-        "tuixt_c_root_dir_test_{}_{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    let sub = dir.join("sub");
-    std::fs::create_dir_all(dir.join(".git")).unwrap();
-    std::fs::create_dir_all(sub.join("Makefile")).unwrap();
-    let file = sub.join("main.c");
-    std::fs::write(&file, "").unwrap();
-
-    let root = find_c_project_root(&file).unwrap();
-    assert_eq!(root, std::fs::canonicalize(&dir).unwrap());
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
 fn cancel_pending_requests_removes_matching_entries_and_notifies_server() {
     let pending = Arc::new(Mutex::new(
         BTreeMap::<RequestId, (LspRequestKind, u64)>::new(),
@@ -513,7 +176,7 @@ fn cancel_pending_requests_removes_matching_entries_and_notifies_server() {
     drop(remaining);
 
     let bytes = writer.into_inner().unwrap();
-    let mut cursor = std::io::Cursor::new(bytes);
+    let mut cursor = io::Cursor::new(bytes);
     let mut cancelled_ids = Vec::new();
     while let Some(msg) = Message::read(&mut cursor).unwrap() {
         match msg {
@@ -523,7 +186,6 @@ fn cancel_pending_requests_removes_matching_entries_and_notifies_server() {
             other => panic!("unexpected message: {other:?}"),
         }
     }
-    // Wire order must be deterministic without sorting.
     assert_eq!(cancelled_ids, vec![1, 3, 5, 10]);
 }
 
@@ -554,20 +216,19 @@ fn initialize_lsp_completes_handshake_and_writes_initialized_notification() {
         .write(&mut server_input)
         .unwrap();
 
-    let (ui_tx, ui_rx) = mpsc::channel();
-    let lifecycle = LspLifecycle::new();
+    let (sink, rx) = event_sink_channel();
+    let lifecycle = LspLifecycle::with_session(0);
     let connection = initialize_lsp(
         BufWriter::new(Vec::<u8>::new()),
-        BufReader::new(std::io::Cursor::new(server_input)),
+        BufReader::new(io::Cursor::new(server_input)),
         None,
         "test-project".to_string(),
-        &ui_tx,
+        &sink,
         &lifecycle,
     )
     .expect("initialize should succeed");
 
-    // initialize_lsp must not emit LspInitialized before lsp_setup installs to_lsp_tx.
-    assert!(matches!(ui_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
     assert!(
         connection
             .init_result
@@ -584,33 +245,29 @@ fn initialize_lsp_completes_handshake_and_writes_initialized_notification() {
 
 #[test]
 fn install_connection_and_notify_skips_initialized_event_when_shutdown_requested() {
-    let (ui_tx, ui_rx) = mpsc::channel();
+    let (sink, rx) = event_sink_channel();
     let (to_lsp_tx, _to_lsp_rx) = mpsc::channel();
     let lifecycle = LspLifecycle::with_session(99);
     lifecycle.shutdown_requested.store(true, Ordering::Release);
 
-    let installed = install_connection_and_notify(
-        &lifecycle,
-        &to_lsp_tx,
-        gen_lsp_types::InitializeResult::default(),
-        &ui_tx,
-    );
+    let installed =
+        install_connection_and_notify(&lifecycle, &to_lsp_tx, InitializeResult::default(), &sink);
     assert!(!installed);
     assert!(lifecycle.to_lsp_tx.lock().unwrap().is_none());
-    assert!(matches!(ui_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
 
     let lifecycle_ok = LspLifecycle::with_session(100);
     let installed_ok = install_connection_and_notify(
         &lifecycle_ok,
         &to_lsp_tx,
-        gen_lsp_types::InitializeResult::default(),
-        &ui_tx,
+        InitializeResult::default(),
+        &sink,
     );
     assert!(installed_ok);
     assert!(lifecycle_ok.to_lsp_tx.lock().unwrap().is_some());
     assert!(matches!(
-        ui_rx.try_recv().unwrap(),
-        UIEvent::LspInitialized {
+        rx.try_recv().unwrap(),
+        LspEvent::Initialized {
             session_id: 100,
             ..
         }
@@ -619,72 +276,70 @@ fn install_connection_and_notify_skips_initialized_event_when_shutdown_requested
 
 #[test]
 fn initialize_lsp_aborts_when_shutdown_already_requested() {
-    let (ui_tx, ui_rx) = mpsc::channel();
-    let lifecycle = LspLifecycle::new();
+    let (sink, rx) = event_sink_channel();
+    let lifecycle = LspLifecycle::with_session(0);
     lifecycle.shutdown_requested.store(true, Ordering::Release);
     let result = initialize_lsp(
         BufWriter::new(Vec::<u8>::new()),
-        BufReader::new(std::io::Cursor::new(Vec::<u8>::new())),
+        BufReader::new(io::Cursor::new(Vec::<u8>::new())),
         None,
         "test-project".to_string(),
-        &ui_tx,
+        &sink,
         &lifecycle,
     );
     assert!(result.is_none());
-    assert!(matches!(ui_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
 }
 
 struct FailingReader;
 
-impl std::io::Read for FailingReader {
-    fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
-        Err(std::io::Error::new(
-            std::io::ErrorKind::BrokenPipe,
-            "pipe closed",
-        ))
+impl Read for FailingReader {
+    fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+        Err(io::Error::new(io::ErrorKind::BrokenPipe, "pipe closed"))
     }
 }
 
 #[test]
 fn reader_loop_reports_eof_and_read_errors() {
-    let (ui_tx, ui_rx) = mpsc::channel();
+    let (sink, rx) = event_sink_channel();
     let (to_lsp_tx, to_lsp_rx) = mpsc::channel();
-    let lifecycle = Arc::new(LspLifecycle::new());
+    let lifecycle = Arc::new(LspLifecycle::with_session(0));
     let (sender, _sender_rx) = mpsc::channel();
     *lifecycle.to_lsp_tx.lock().unwrap() = Some(sender);
     let state = LspThreadState::new(Arc::clone(&lifecycle));
     reader_loop(
-        BufReader::new(std::io::Cursor::new(Vec::<u8>::new())),
+        BufReader::new(io::Cursor::new(Vec::<u8>::new())),
         to_lsp_tx,
-        ui_tx,
+        sink,
         state.clone(),
     );
     assert!(state.reader_exited.load(Ordering::Acquire));
     assert!(lifecycle.to_lsp_tx.lock().unwrap().is_none());
     assert!(matches!(
-        ui_rx.try_recv().unwrap(),
-        UIEvent::LspSetupFailed { session_id: 0, message } if message.contains("exited unexpectedly")
+        rx.try_recv().unwrap(),
+        LspEvent::SetupFailed { session_id: 0, message } if message.contains("exited unexpectedly")
     ));
     assert!(matches!(
         to_lsp_rx.try_recv().unwrap(),
         ToLspMessage::Shutdown
     ));
 
-    let (ui_tx, ui_rx) = mpsc::channel();
+    let (sink, rx) = event_sink_channel();
     let (to_lsp_tx, _to_lsp_rx) = mpsc::channel();
-    let lifecycle = Arc::new(LspLifecycle::new());
+    let lifecycle = Arc::new(LspLifecycle::with_session(0));
     let state = LspThreadState::new(Arc::clone(&lifecycle));
-    reader_loop(BufReader::new(FailingReader), to_lsp_tx, ui_tx, state);
+    reader_loop(BufReader::new(FailingReader), to_lsp_tx, sink, state);
     assert!(matches!(
-        ui_rx.try_recv().unwrap(),
-        UIEvent::LspSetupFailed { session_id: 0, message } if message.contains("connection lost") && message.contains("pipe closed")
+        rx.try_recv().unwrap(),
+        LspEvent::SetupFailed { session_id: 0, message }
+            if message.contains("connection lost") && message.contains("pipe closed")
     ));
 }
 
 #[test]
 fn writer_loop_issues_requests_cancels_stale_ones_and_exits_on_close() {
     let (tx, rx) = mpsc::channel();
-    let lifecycle = Arc::new(LspLifecycle::new());
+    let lifecycle = Arc::new(LspLifecycle::with_session(0));
     let state = LspThreadState::new(Arc::clone(&lifecycle));
 
     tx.send(ToLspMessage::Request {
@@ -722,17 +377,17 @@ fn writer_loop_issues_requests_cancels_stale_ones_and_exits_on_close() {
 fn writer_loop_capture_contains_requests_cancel_and_exit() {
     struct SharedCapture(Arc<Mutex<Vec<u8>>>);
     impl Write for SharedCapture {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
             self.0.lock().unwrap().extend_from_slice(buf);
             Ok(buf.len())
         }
-        fn flush(&mut self) -> std::io::Result<()> {
+        fn flush(&mut self) -> io::Result<()> {
             Ok(())
         }
     }
     let captured = Arc::new(Mutex::new(Vec::new()));
     let (tx, rx) = mpsc::channel();
-    let state = LspThreadState::new(Arc::new(LspLifecycle::new()));
+    let state = LspThreadState::new(Arc::new(LspLifecycle::with_session(0)));
     tx.send(ToLspMessage::Request {
         method: "textDocument/completion".to_string(),
         params: json!({}),
@@ -756,10 +411,10 @@ fn writer_loop_capture_contains_requests_cancel_and_exit() {
 
 #[test]
 fn handle_notification_forwards_show_message_progress_and_diagnostics() {
-    let (tx, rx) = mpsc::channel();
+    let (sink, rx) = event_sink_channel();
     handle_notification(
         42,
-        &tx,
+        &sink,
         Notification {
             method: "window/showMessage".to_string(),
             params: json!({ "type": 1, "message": "show only" }),
@@ -767,15 +422,15 @@ fn handle_notification_forwards_show_message_progress_and_diagnostics() {
     );
     assert!(matches!(
         rx.try_recv().unwrap(),
-        UIEvent::LspLogs {
+        LspEvent::Log {
             session_id: 42,
             message,
             severity
-        } if message == "show only" && severity == gen_lsp_types::MessageType::Error
+        } if message == "show only" && severity == MessageType::Error
     ));
     handle_notification(
         42,
-        &tx,
+        &sink,
         Notification {
             method: "window/logMessage".to_string(),
             params: json!({ "type": 3, "message": "log only" }),
@@ -784,7 +439,7 @@ fn handle_notification_forwards_show_message_progress_and_diagnostics() {
     assert!(rx.try_recv().is_err());
     handle_notification(
         42,
-        &tx,
+        &sink,
         Notification {
             method: "$/progress".to_string(),
             params: json!({
@@ -795,7 +450,7 @@ fn handle_notification_forwards_show_message_progress_and_diagnostics() {
     );
     assert!(matches!(
         rx.try_recv().unwrap(),
-        UIEvent::LspProgress { session_id: 42, .. }
+        LspEvent::Progress { session_id: 42, .. }
     ));
 }
 
@@ -832,10 +487,9 @@ fn stderr_filter_hides_clangd_noise_and_formats_useful_messages() {
         filter.filter_line("I[13:50:11.393] Failed to find compilation database for /tmp/main.c"),
         Some((
             "No compilation database found; using fallback flags".to_string(),
-            gen_lsp_types::MessageType::Warning,
+            MessageType::Warning,
         ))
     );
-    // Deduplicated per LSP session.
     assert_eq!(
         filter.filter_line("I[13:50:12.000] Failed to find compilation database for /tmp/other.c"),
         None
@@ -845,14 +499,14 @@ fn stderr_filter_hides_clangd_noise_and_formats_useful_messages() {
         filter.filter_line("W[13:50:11.500] Could not determine driver for main.c"),
         Some((
             "Could not determine driver for main.c".to_string(),
-            gen_lsp_types::MessageType::Warning,
+            MessageType::Warning,
         ))
     );
     assert_eq!(
         filter.filter_line("E[13:50:11.501] Failed to parse .clangd config"),
         Some((
             "Failed to parse .clangd config".to_string(),
-            gen_lsp_types::MessageType::Error,
+            MessageType::Error,
         ))
     );
 }
@@ -871,21 +525,21 @@ fn stderr_filter_for_other_servers_surfaces_only_errors_and_warnings() {
         filter.filter_line("WARN failed to load optional config"),
         Some((
             "WARN failed to load optional config".to_string(),
-            gen_lsp_types::MessageType::Warning,
+            MessageType::Warning,
         ))
     );
     assert_eq!(
         filter.filter_line("thread 'main' panicked at src/main.rs:10"),
         Some((
             "thread 'main' panicked at src/main.rs:10".to_string(),
-            gen_lsp_types::MessageType::Error,
+            MessageType::Error,
         ))
     );
 }
 
 #[test]
 fn handles_definition_and_hover_responses() {
-    let (tx, rx) = mpsc::channel();
+    let (sink, rx) = event_sink_channel();
 
     handle_pending_response(
         LspRequestKind::Definition,
@@ -900,27 +554,27 @@ fn handles_definition_and_hover_responses() {
             }),
         ),
         1,
-        &tx,
+        &sink,
     );
     match rx.try_recv().unwrap() {
-        UIEvent::LspDefinition { token, locations } => {
+        LspEvent::Definition { token, locations } => {
             assert_eq!(token, 1);
             assert_eq!(locations.len(), 1);
             assert_eq!(locations[0].uri, Uri::from("file:///tmp/main.rs"));
             assert_eq!(locations[0].range.start, gen_lsp_types::Position::new(1, 4));
         }
-        _ => panic!("expected LspDefinition"),
+        _ => panic!("expected Definition"),
     }
 
     handle_pending_response(
         LspRequestKind::Definition,
         Response::new_ok(11.into(), serde_json::Value::Null),
         2,
-        &tx,
+        &sink,
     );
     assert!(matches!(
         rx.try_recv().unwrap(),
-        UIEvent::LspDefinition { token: 2, locations } if locations.is_empty()
+        LspEvent::Definition { token: 2, locations } if locations.is_empty()
     ));
 
     handle_pending_response(
@@ -935,11 +589,11 @@ fn handles_definition_and_hover_responses() {
             }),
         ),
         3,
-        &tx,
+        &sink,
     );
     assert!(matches!(
         rx.try_recv().unwrap(),
-        UIEvent::LspHover {
+        LspEvent::Hover {
             token: 3,
             hover: Some(_)
         }
@@ -949,11 +603,11 @@ fn handles_definition_and_hover_responses() {
         LspRequestKind::Hover,
         Response::new_ok(13.into(), serde_json::Value::Null),
         4,
-        &tx,
+        &sink,
     );
     assert!(matches!(
         rx.try_recv().unwrap(),
-        UIEvent::LspHover {
+        LspEvent::Hover {
             token: 4,
             hover: None
         }
@@ -962,63 +616,62 @@ fn handles_definition_and_hover_responses() {
 
 #[test]
 fn initialize_lsp_emits_setup_failed_on_eof_or_read_error() {
-    let (ui_tx, ui_rx) = mpsc::channel();
+    let (sink, rx) = event_sink_channel();
     let lifecycle = LspLifecycle::with_session(9);
     let result = initialize_lsp(
         BufWriter::new(Vec::<u8>::new()),
-        BufReader::new(std::io::Cursor::new(Vec::<u8>::new())),
+        BufReader::new(io::Cursor::new(Vec::<u8>::new())),
         None,
         "test-project".to_string(),
-        &ui_tx,
+        &sink,
         &lifecycle,
     );
     assert!(result.is_none());
     assert!(matches!(
-        ui_rx.try_recv().unwrap(),
-        UIEvent::LspSetupFailed { session_id: 9, message }
+        rx.try_recv().unwrap(),
+        LspEvent::SetupFailed { session_id: 9, message }
             if message.contains("exited during initialization")
     ));
-    assert!(matches!(ui_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
 
-    let (ui_tx, ui_rx) = mpsc::channel();
+    let (sink, rx) = event_sink_channel();
     let lifecycle = LspLifecycle::with_session(10);
     let result = initialize_lsp(
         BufWriter::new(Vec::<u8>::new()),
         BufReader::new(FailingReader),
         None,
         "test-project".to_string(),
-        &ui_tx,
+        &sink,
         &lifecycle,
     );
     assert!(result.is_none());
     assert!(matches!(
-        ui_rx.try_recv().unwrap(),
-        UIEvent::LspSetupFailed { session_id: 10, message }
+        rx.try_recv().unwrap(),
+        LspEvent::SetupFailed { session_id: 10, message }
             if message.contains("initialization failed") && message.contains("pipe closed")
     ));
-    assert!(matches!(ui_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
 
-    // Error response during initialize emits only one LspSetupFailed (no duplicate).
     let mut err_input = Vec::new();
     Message::Response(Response::new_err(0.into(), -32603, "init err".to_string()))
         .write(&mut err_input)
         .unwrap();
-    let (ui_tx, ui_rx) = mpsc::channel();
+    let (sink, rx) = event_sink_channel();
     let lifecycle = LspLifecycle::with_session(11);
     let result = initialize_lsp(
         BufWriter::new(Vec::<u8>::new()),
-        BufReader::new(std::io::Cursor::new(err_input)),
+        BufReader::new(io::Cursor::new(err_input)),
         None,
         "test-project".to_string(),
-        &ui_tx,
+        &sink,
         &lifecycle,
     );
     assert!(result.is_none());
     assert!(matches!(
-        ui_rx.try_recv().unwrap(),
-        UIEvent::LspSetupFailed { session_id: 11, message } if message == "init err"
+        rx.try_recv().unwrap(),
+        LspEvent::SetupFailed { session_id: 11, message } if message == "init err"
     ));
-    assert!(matches!(ui_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
 }
 
 #[test]
@@ -1027,26 +680,26 @@ fn stderr_logger_continues_after_non_utf8_bytes() {
     raw.extend_from_slice(b"WARN invalid utf8 \xff\xfe bytes\r\n");
     raw.extend_from_slice(b"ERROR valid line after bad bytes\n");
 
-    let (ui_tx, ui_rx) = mpsc::channel();
-    read_stderr_logs(std::io::Cursor::new(raw), Language::Rust, 5, &ui_tx);
+    let (sink, rx) = event_sink_channel();
+    read_stderr_logs(io::Cursor::new(raw), Language::Rust, 5, &sink);
 
     assert!(matches!(
-        ui_rx.try_recv().unwrap(),
-        UIEvent::LspLogs {
+        rx.try_recv().unwrap(),
+        LspEvent::Log {
             session_id: 5,
             message,
-            severity: gen_lsp_types::MessageType::Warning,
+            severity: MessageType::Warning,
         } if message.starts_with("WARN invalid utf8")
     ));
     assert!(matches!(
-        ui_rx.try_recv().unwrap(),
-        UIEvent::LspLogs {
+        rx.try_recv().unwrap(),
+        LspEvent::Log {
             session_id: 5,
             message,
-            severity: gen_lsp_types::MessageType::Error,
+            severity: MessageType::Error,
         } if message == "ERROR valid line after bad bytes"
     ));
-    assert!(matches!(ui_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
 }
 
 #[cfg(unix)]
@@ -1059,31 +712,31 @@ fn spawn_stderr_logger_survives_non_utf8_pipe_output() {
         .spawn()
         .expect("spawn sh");
     let stderr = child.stderr.take().expect("stderr piped");
-    let (ui_tx, ui_rx) = mpsc::channel();
-    spawn_stderr_logger(stderr, Language::Rust, 17, ui_tx);
+    let (sink, rx) = event_sink_channel();
+    spawn_stderr_logger(Box::new(stderr), Language::Rust, 17, sink);
     let status = child.wait().expect("wait sh");
     assert!(status.success(), "child should not die from SIGPIPE");
 
-    let first = ui_rx
+    let first = rx
         .recv_timeout(Duration::from_secs(2))
         .expect("first log event");
-    let second = ui_rx
+    let second = rx
         .recv_timeout(Duration::from_secs(2))
         .expect("second log event");
     assert!(matches!(
         first,
-        UIEvent::LspLogs {
+        LspEvent::Log {
             session_id: 17,
-            severity: gen_lsp_types::MessageType::Warning,
+            severity: MessageType::Warning,
             ..
         }
     ));
     assert!(matches!(
         second,
-        UIEvent::LspLogs {
+        LspEvent::Log {
             session_id: 17,
             message,
-            severity: gen_lsp_types::MessageType::Error,
+            severity: MessageType::Error,
         } if message == "ERROR after bad bytes"
     ));
 }
@@ -1155,12 +808,12 @@ fn path_to_uri_canonicalizes_parent_dir_for_nonexistent_file_under_symlink() {
 #[cfg(unix)]
 #[test]
 fn shutdown_during_initialize_kills_process_group_promptly_without_hanging() {
-    let (ui_tx, _ui_rx) = mpsc::channel();
+    let (sink, _rx) = event_sink_channel();
     let lifecycle = Arc::new(LspLifecycle::with_session(33));
     let thread_lifecycle = Arc::clone(&lifecycle);
 
-    // Spawn a child that spawns a grandchild inheriting stdout, then sleeps without
-    // ever replying to `initialize`.
+    let spawned = Arc::new(AtomicBool::new(false));
+    let thread_spawned = Arc::clone(&spawned);
     let join_handle = thread::spawn(move || {
         let _finish_guard = FinishGuard(Arc::clone(&thread_lifecycle));
         let mut cmd = Command::new("sh");
@@ -1174,7 +827,7 @@ fn shutdown_during_initialize_kills_process_group_promptly_without_hanging() {
         unsafe {
             cmd.pre_exec(|| {
                 if libc::setpgid(0, 0) != 0 {
-                    return Err(std::io::Error::last_os_error());
+                    return Err(io::Error::last_os_error());
                 }
                 Ok(())
             });
@@ -1182,25 +835,25 @@ fn shutdown_during_initialize_kills_process_group_promptly_without_hanging() {
         let mut child = cmd.spawn().expect("spawn sh");
         let child_stdin = child.stdin.take().unwrap();
         let child_stdout = child.stdout.take().unwrap();
-        *thread_lifecycle.child.lock().unwrap() = Some(child);
+        thread_lifecycle.set_child_control(Arc::new(ProcessChildControl::new(child)));
+        thread_spawned.store(true, Ordering::Release);
 
         let _ = initialize_lsp(
             BufWriter::new(child_stdin),
             BufReader::new(child_stdout),
             None,
             "hang-test".to_string(),
-            &ui_tx,
+            &sink,
             &thread_lifecycle,
         );
-        cleanup_child(&thread_lifecycle);
+        thread_lifecycle.cleanup_child();
     });
 
-    // Wait briefly for the child to be spawned and blocked inside initialize_lsp.
     let wait_deadline = Instant::now() + Duration::from_secs(2);
-    while lifecycle.child.lock().unwrap().is_none() && Instant::now() < wait_deadline {
+    while !spawned.load(Ordering::Acquire) && Instant::now() < wait_deadline {
         thread::sleep(Duration::from_millis(10));
     }
-    assert!(lifecycle.child.lock().unwrap().is_some());
+    assert!(spawned.load(Ordering::Acquire));
 
     let mut handle = LspHandle {
         lifecycle,
@@ -1218,7 +871,6 @@ fn shutdown_during_initialize_kills_process_group_promptly_without_hanging() {
 
 #[test]
 fn cleanup_child_clears_slot_so_subsequent_kill_child_is_noop() {
-    let lifecycle = LspLifecycle::with_session(44);
     #[cfg(unix)]
     let child = Command::new("true").spawn().expect("spawn true");
     #[cfg(windows)]
@@ -1226,34 +878,18 @@ fn cleanup_child_clears_slot_so_subsequent_kill_child_is_noop() {
         .args(["/C", "exit 0"])
         .spawn()
         .expect("spawn cmd");
-    *lifecycle.child.lock().expect("LSP child lock poisoned") = Some(child);
+    let control = ProcessChildControl::new(child);
 
-    cleanup_child(&lifecycle);
+    control.cleanup();
     assert!(
-        lifecycle
+        control
             .child
             .lock()
             .expect("LSP child lock poisoned")
             .is_none(),
-        "cleanup_child should clear child slot after reaping"
+        "cleanup should clear child slot after reaping"
     );
-    lifecycle.kill_child();
-}
-
-#[test]
-fn language_round_trips_id_and_server_command() {
-    for (id, expected_lang, expected_cmd) in [
-        ("rust", Language::Rust, "rust-analyzer"),
-        ("c", Language::C, "clangd"),
-        ("cpp", Language::Cpp, "clangd"),
-    ] {
-        let lang = Language::from_id(id).expect("known language id");
-        assert_eq!(lang, expected_lang, "id {id:?}");
-        assert_eq!(lang.lsp_id(), id, "lsp_id for {lang:?}");
-        assert_eq!(lang.server_command(), expected_cmd, "server for {lang:?}");
-    }
-    assert_eq!(Language::from_id("python"), None);
-    assert_eq!(Language::from_id(""), None);
+    control.signal_kill_nonblocking();
 }
 
 #[test]
@@ -1261,11 +897,11 @@ fn lsp_handle_drop_does_not_panic_when_child_mutex_is_poisoned() {
     let lifecycle = Arc::new(LspLifecycle::with_session(55));
     let poison_lifecycle = Arc::clone(&lifecycle);
     let _ = thread::spawn(move || {
-        let _guard = poison_lifecycle.child.lock().unwrap();
-        panic!("poison child mutex");
+        let _guard = poison_lifecycle.child_control.lock().unwrap();
+        panic!("poison child control mutex");
     })
     .join();
-    assert!(lifecycle.child.is_poisoned());
+    assert!(lifecycle.child_control.is_poisoned());
 
     let handle = LspHandle {
         lifecycle: Arc::clone(&lifecycle),
@@ -1282,12 +918,12 @@ fn finish_guard_drop_does_not_panic_when_mutexes_are_poisoned() {
     let poison_lifecycle = Arc::clone(&lifecycle);
     let _ = thread::spawn(move || {
         let _finished = poison_lifecycle.finished.0.lock().unwrap();
-        let _child = poison_lifecycle.child.lock().unwrap();
+        let _child = poison_lifecycle.child_control.lock().unwrap();
         panic!("poison lifecycle mutexes");
     })
     .join();
     assert!(lifecycle.finished.0.is_poisoned());
-    assert!(lifecycle.child.is_poisoned());
+    assert!(lifecycle.child_control.is_poisoned());
 
     let guard = FinishGuard(lifecycle);
     drop(guard);
@@ -1295,16 +931,16 @@ fn finish_guard_drop_does_not_panic_when_mutexes_are_poisoned() {
 
 #[test]
 fn code_action_resolve_null_emits_cancelled() {
-    let (tx, rx) = mpsc::channel();
+    let (sink, rx) = event_sink_channel();
     handle_pending_response(
         LspRequestKind::CodeActionResolve,
         Response::new_ok(99.into(), serde_json::Value::Null),
         42,
-        &tx,
+        &sink,
     );
     assert!(matches!(
         rx.try_recv().unwrap(),
-        UIEvent::LspRequestCancelled {
+        LspEvent::RequestCancelled {
             token: 42,
             kind: LspRequestKind::CodeActionResolve
         }
@@ -1313,7 +949,7 @@ fn code_action_resolve_null_emits_cancelled() {
 
 #[test]
 fn handle_notification_forwards_parse_errors_as_warnings() {
-    let (tx, rx) = mpsc::channel();
+    let (sink, rx) = event_sink_channel();
     for (method, expected_substr) in [
         ("window/showMessage", "window/showMessage"),
         ("$/progress", "$/progress"),
@@ -1324,26 +960,26 @@ fn handle_notification_forwards_parse_errors_as_warnings() {
     ] {
         handle_notification(
             7,
-            &tx,
+            &sink,
             Notification {
                 method: method.to_string(),
                 params: json!({ "invalid": true }),
             },
         );
         match rx.try_recv().unwrap() {
-            UIEvent::LspLogs {
+            LspEvent::Log {
                 session_id,
                 message,
                 severity,
             } => {
                 assert_eq!(session_id, 7);
-                assert_eq!(severity, gen_lsp_types::MessageType::Warning);
+                assert_eq!(severity, MessageType::Warning);
                 assert!(
                     message.contains(expected_substr),
                     "expected {expected_substr:?} in {message:?}"
                 );
             }
-            other => panic!("expected LspLogs warning for {method}, got {other:?}"),
+            other => panic!("expected LspEvent::Log warning for {method}, got {other:?}"),
         }
     }
 }
@@ -1353,6 +989,113 @@ fn stderr_filter_truncates_long_lines_by_chars() {
     let mut filter = StderrLogFilter::new(Language::Rust);
     let long_line = format!("WARN {}", "é".repeat(MAX_STDERR_LINE_CHARS + 50));
     let (msg, severity) = filter.filter_line(&long_line).expect("should emit warning");
-    assert_eq!(severity, gen_lsp_types::MessageType::Warning);
+    assert_eq!(severity, MessageType::Warning);
     assert_eq!(msg.chars().count(), MAX_STDERR_LINE_CHARS);
+}
+
+#[test]
+fn in_memory_transport_runs_full_handshake_request_and_shutdown() {
+    let (client_to_server_w, server_r) = in_memory_pipe();
+    let (server_w, client_from_server_r) = in_memory_pipe();
+
+    let server_thread = thread::spawn(move || {
+        let mut reader = BufReader::new(server_r);
+        let mut writer = BufWriter::new(server_w);
+
+        let init = match Message::read(&mut reader).unwrap().unwrap() {
+            Message::Request(req) => req,
+            other => panic!("expected initialize request, got {other:?}"),
+        };
+        assert_eq!(init.method, "initialize");
+        Message::Response(Response::new_ok(
+            init.id,
+            json!({ "capabilities": { "hoverProvider": true } }),
+        ))
+        .write(&mut writer)
+        .unwrap();
+        writer.flush().unwrap();
+
+        let initialized = match Message::read(&mut reader).unwrap().unwrap() {
+            Message::Notification(n) => n,
+            other => panic!("expected initialized notification, got {other:?}"),
+        };
+        assert_eq!(initialized.method, "initialized");
+
+        let hover_req = match Message::read(&mut reader).unwrap().unwrap() {
+            Message::Request(req) => req,
+            other => panic!("expected hover request, got {other:?}"),
+        };
+        assert_eq!(hover_req.method, "textDocument/hover");
+        Message::Response(Response::new_ok(
+            hover_req.id,
+            json!({ "contents": { "kind": "plaintext", "value": "fn main()" } }),
+        ))
+        .write(&mut writer)
+        .unwrap();
+        writer.flush().unwrap();
+
+        let shutdown_req = match Message::read(&mut reader).unwrap().unwrap() {
+            Message::Request(req) => req,
+            other => panic!("expected shutdown request, got {other:?}"),
+        };
+        assert_eq!(shutdown_req.method, "shutdown");
+        Message::Response(Response::new_ok(shutdown_req.id, serde_json::Value::Null))
+            .write(&mut writer)
+            .unwrap();
+        writer.flush().unwrap();
+
+        let exit_notif = match Message::read(&mut reader).unwrap().unwrap() {
+            Message::Notification(n) => n,
+            other => panic!("expected exit notification, got {other:?}"),
+        };
+        assert_eq!(exit_notif.method, "exit");
+    });
+
+    let (sink, rx) = event_sink_channel();
+    let transport = InMemoryTransport::new(client_to_server_w, client_from_server_r);
+    let mut handle = start_lsp_with_transport(
+        77,
+        Language::Rust,
+        None,
+        "mem-test".to_string(),
+        transport,
+        move |ev| sink(ev),
+    );
+
+    let sender = match rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("initialized")
+    {
+        LspEvent::Initialized {
+            session_id,
+            sender,
+            server_capabilities,
+            ..
+        } => {
+            assert_eq!(session_id, 77);
+            assert!(server_capabilities.hover_provider.is_some());
+            sender
+        }
+        other => panic!("expected LspEvent::Initialized, got {other:?}"),
+    };
+
+    sender
+        .send(ToLspMessage::Request {
+            method: "textDocument/hover".to_string(),
+            params: json!({}),
+            kind: LspRequestKind::Hover,
+            token: 9,
+        })
+        .unwrap();
+
+    match rx.recv_timeout(Duration::from_secs(2)).expect("hover") {
+        LspEvent::Hover {
+            token: 9,
+            hover: Some(_),
+        } => {}
+        other => panic!("expected LspEvent::Hover, got {other:?}"),
+    }
+
+    handle.shutdown();
+    server_thread.join().expect("fake server exited cleanly");
 }

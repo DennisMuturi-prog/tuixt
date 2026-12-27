@@ -62,23 +62,23 @@ impl App {
         if self.documents.is_empty() {
             return;
         }
-        let (language_id, command) = {
+        let (language, root_path) = {
             let file_path = &self.active_file().file_path;
-            let Some(language_id) = language_id_for_path(file_path) else {
+            let Some(language) = Language::from_path(file_path) else {
                 return;
             };
-            let Some(command) =
-                crate::rust_ide_features_setup::language_server_command(language_id)
-            else {
-                return;
+            let start = if file_path.is_empty() {
+                std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+            } else {
+                PathBuf::from(file_path)
             };
-            (language_id, command)
+            let root_path = language.find_project_root(&start);
+            (language, root_path)
         };
-        if self
-            .lsp_session
-            .as_ref()
-            .is_some_and(|session| session.command == command)
-        {
+        if self.lsp_session.as_ref().is_some_and(|session| {
+            session.language.server_command() == language.server_command()
+                && session.root_path == root_path
+        }) {
             return;
         }
         if self.lsp_session.is_some() {
@@ -89,11 +89,11 @@ impl App {
         };
         let session_id = self.next_lsp_session_id.wrapping_add(1).max(1);
         self.next_lsp_session_id = session_id;
-        let file_path = &self.documents[self.active_document].file.file_path;
-        let handle = starter(language_id, file_path, session_id);
+        let handle = starter(language, root_path.as_deref(), session_id);
         self.lsp_session = Some(ActiveLspSession {
             id: session_id,
-            command,
+            language,
+            root_path,
             handle,
         });
     }
@@ -139,16 +139,7 @@ impl App {
             doc.keymap.clear();
             doc.search_input = None;
         }
-        let kinds = [
-            LspRequestKind::Completion,
-            LspRequestKind::CompletionResolve,
-            LspRequestKind::CodeAction,
-            LspRequestKind::CodeActionResolve,
-            LspRequestKind::Formatting,
-            LspRequestKind::Definition,
-            LspRequestKind::Hover,
-        ];
-        for kind in kinds {
+        for kind in LspRequestKind::AUTO_CANCEL_KINDS {
             if self.pending_lsp_requests.remove(&kind).is_some()
                 && let Some(ref tx) = self.to_lsp_tx
             {
@@ -236,8 +227,8 @@ impl App {
             Err(err) => return Err(err),
         };
 
-        let (parser, highlights_query, highlight_styles) = language_id_for_path(path)
-            .and_then(crate::rust_ide_features_setup::syntax_highlighting_setup_for_language)
+        let (parser, highlights_query, highlight_styles) = Language::from_path(path)
+            .and_then(syntax_highlighting_setup_for_language)
             .map_or((None, None, None), |(parser, query, styles)| {
                 (Some(parser), Some(query), Some(styles))
             });
@@ -359,29 +350,22 @@ mod tests {
             None,
             rx,
         );
-        let (ui_tx, _ui_rx) = mpsc::channel();
-        let started =
-            std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, String, u64)>::new()));
+        let started = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(Language, u64)>::new()));
         let started_for_starter = std::sync::Arc::clone(&started);
-        app.set_lsp_starter(Box::new(move |language_id, file_path, session_id| {
-            started_for_starter.lock().unwrap().push((
-                language_id.to_string(),
-                file_path.to_string(),
-                session_id,
-            ));
-            crate::rust_ide_features_setup::start_lsp_for_session(
-                session_id,
-                "unsupported",
-                None,
-                String::new(),
-                ui_tx.clone(),
-            )
+        app.set_lsp_starter(Box::new(move |language, _root_path, session_id| {
+            started_for_starter
+                .lock()
+                .unwrap()
+                .push((language, session_id));
+            LspHandle::noop(session_id)
         }));
+        assert_eq!(*started.lock().unwrap(), vec![(Language::C, 1)]);
         assert_eq!(
-            *started.lock().unwrap(),
-            vec![("c".to_string(), "main.c".to_string(), 1)]
+            app.lsp_session
+                .as_ref()
+                .map(|s| s.language.server_command()),
+            Some("clangd")
         );
-        assert_eq!(app.lsp_session.as_ref().map(|s| s.command), Some("clangd"));
     }
 
     #[test]
@@ -404,23 +388,14 @@ mod tests {
 
         let (_tx, rx) = mpsc::channel();
         let mut app = App::new_init(80, 24, rx);
-        let (ui_tx, _ui_rx) = mpsc::channel();
-        let started =
-            std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, String, u64)>::new()));
+        let started = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(Language, u64)>::new()));
         let started_for_starter = std::sync::Arc::clone(&started);
-        app.set_lsp_starter(Box::new(move |language_id, file_path, session_id| {
-            started_for_starter.lock().unwrap().push((
-                language_id.to_string(),
-                file_path.to_string(),
-                session_id,
-            ));
-            crate::rust_ide_features_setup::start_lsp_for_session(
-                session_id,
-                "unsupported",
-                None,
-                String::new(),
-                ui_tx.clone(),
-            )
+        app.set_lsp_starter(Box::new(move |language, _root_path, session_id| {
+            started_for_starter
+                .lock()
+                .unwrap()
+                .push((language, session_id));
+            LspHandle::noop(session_id)
         }));
 
         let rs_str = rs_path.to_string_lossy().to_string();
@@ -434,26 +409,72 @@ mod tests {
         app.open_file_in_tab(&cpp_str, OpenMode::ExistingOnly)
             .unwrap();
         assert_eq!(started.lock().unwrap().len(), 2);
-        assert_eq!(
-            started.lock().unwrap()[0],
-            ("rust".to_string(), rs_str.clone(), 1)
-        );
-        assert_eq!(
-            started.lock().unwrap()[1],
-            ("c".to_string(), c_str.clone(), 2)
-        );
+        assert_eq!(started.lock().unwrap()[0], (Language::Rust, 1));
+        assert_eq!(started.lock().unwrap()[1], (Language::C, 2));
 
         app.switch_tab(0);
         assert_eq!(started.lock().unwrap().len(), 3);
-        assert_eq!(started.lock().unwrap()[2], ("rust".to_string(), rs_str, 3));
+        assert_eq!(started.lock().unwrap()[2], (Language::Rust, 3));
 
         app.close_current_tab();
         assert_eq!(started.lock().unwrap().len(), 4);
-        assert_eq!(app.lsp_session.as_ref().map(|s| s.command), Some("clangd"));
+        assert_eq!(
+            app.lsp_session
+                .as_ref()
+                .map(|s| s.language.server_command()),
+            Some("clangd")
+        );
 
         app.close_current_tab();
         app.close_current_tab();
         assert!(app.lsp_session.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn switching_between_two_rust_workspaces_restarts_lsp_session() {
+        let dir = std::env::temp_dir().join(format!(
+            "tuixt-lsp-root-switch-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let ws_a = dir.join("ws_a");
+        let ws_b = dir.join("ws_b");
+        std::fs::create_dir_all(&ws_a).unwrap();
+        std::fs::create_dir_all(&ws_b).unwrap();
+        std::fs::write(ws_a.join("Cargo.toml"), "[package]\nname = \"a\"\n").unwrap();
+        std::fs::write(ws_b.join("Cargo.toml"), "[package]\nname = \"b\"\n").unwrap();
+        let file_a = ws_a.join("lib.rs");
+        let file_b = ws_b.join("lib.rs");
+        std::fs::write(&file_a, "pub fn a() {}\n").unwrap();
+        std::fs::write(&file_b, "pub fn b() {}\n").unwrap();
+
+        let (_tx, rx) = mpsc::channel();
+        let mut app = App::new_init(80, 24, rx);
+        let started =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::<(Option<PathBuf>, u64)>::new()));
+        let started_for_starter = std::sync::Arc::clone(&started);
+        app.set_lsp_starter(Box::new(move |_language, root_path, session_id| {
+            started_for_starter
+                .lock()
+                .unwrap()
+                .push((root_path.map(Path::to_path_buf), session_id));
+            LspHandle::noop(session_id)
+        }));
+
+        app.open_file_in_tab(file_a.to_str().unwrap(), OpenMode::ExistingOnly)
+            .unwrap();
+        app.open_file_in_tab(file_b.to_str().unwrap(), OpenMode::ExistingOnly)
+            .unwrap();
+        let recorded = started.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[0].0, Some(std::fs::canonicalize(&ws_a).unwrap()));
+        assert_eq!(recorded[1].0, Some(std::fs::canonicalize(&ws_b).unwrap()));
+        drop(recorded);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -472,34 +493,27 @@ mod tests {
             None,
             rx,
         );
-        let (ui_tx, _ui_rx) = mpsc::channel();
-        app.set_lsp_starter(Box::new(move |_language_id, _file_path, session_id| {
-            crate::rust_ide_features_setup::start_lsp_for_session(
-                session_id,
-                "unsupported",
-                None,
-                String::new(),
-                ui_tx.clone(),
-            )
+        app.set_lsp_starter(Box::new(|_language, _root_path, session_id| {
+            LspHandle::noop(session_id)
         }));
         let active_id = app.lsp_session.as_ref().unwrap().id;
         let (lsp_tx, _lsp_rx) = mpsc::channel();
 
-        app.process_ui_event(UIEvent::LspInitialized {
+        app.process_ui_event(UIEvent::Lsp(LspEvent::Initialized {
             session_id: active_id + 100,
             sender: lsp_tx.clone(),
             server_capabilities: Box::default(),
             server_info: None,
-        })
+        }))
         .unwrap();
         assert!(app.to_lsp_tx.is_none());
 
-        app.process_ui_event(UIEvent::LspInitialized {
+        app.process_ui_event(UIEvent::Lsp(LspEvent::Initialized {
             session_id: active_id,
             sender: lsp_tx,
             server_capabilities: Box::default(),
             server_info: None,
-        })
+        }))
         .unwrap();
         assert!(app.to_lsp_tx.is_some());
         app.show_message_request = Some(ShowMessageRequestState {
@@ -509,18 +523,18 @@ mod tests {
             selected: 0,
         });
 
-        app.process_ui_event(UIEvent::LspSetupFailed {
+        app.process_ui_event(UIEvent::Lsp(LspEvent::SetupFailed {
             session_id: active_id + 100,
             message: "stale failure".to_string(),
-        })
+        }))
         .unwrap();
         assert!(app.lsp_session.is_some());
         assert!(app.to_lsp_tx.is_some());
 
-        app.process_ui_event(UIEvent::LspSetupFailed {
+        app.process_ui_event(UIEvent::Lsp(LspEvent::SetupFailed {
             session_id: active_id,
             message: "clangd missing".to_string(),
-        })
+        }))
         .unwrap();
         assert!(app.lsp_session.is_none());
         assert!(app.to_lsp_tx.is_none());

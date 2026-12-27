@@ -954,29 +954,7 @@ impl App {
     }
 
     pub(super) fn language_label(path: &str) -> &'static str {
-        match Path::new(path)
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .map(|ext| ext.to_ascii_lowercase())
-            .as_deref()
-        {
-            Some("rs") => "RUST",
-            Some("toml") => "TOML",
-            Some("md") => "MARKDOWN",
-            Some("json") => "JSON",
-            Some("js" | "jsx") => "JAVASCRIPT",
-            Some("ts" | "tsx") => "TYPESCRIPT",
-            Some("py") => "PYTHON",
-            Some("c" | "h") => "C",
-            Some("cpp" | "cc" | "cxx" | "hh" | "hpp" | "hxx") => "C++",
-            Some("go") => "GO",
-            Some("sh" | "bash" | "zsh") => "SHELL",
-            Some("yaml" | "yml") => "YAML",
-            Some("html") => "HTML",
-            Some("css") => "CSS",
-            Some("txt") => "TEXT",
-            _ => "PLAIN",
-        }
+        crate::language::Language::display_label_for_path(path)
     }
 
     fn draw_footer(&self, frame: &mut Frame, area: Rect, current_line: usize, current_col: usize) {
@@ -2682,8 +2660,7 @@ impl App {
             };
             let single_line_log = Self::sanitize_single_line(&log.message);
             spans.push(Span::styled(single_line_log, Style::default().fg(color)));
-        } else if spans.is_empty() && language_id_for_path(&self.active_file().file_path).is_some()
-        {
+        } else if spans.is_empty() && Language::from_path(&self.active_file().file_path).is_some() {
             spans.push(Span::styled(
                 "LSP starting...",
                 Style::default().fg(theme::YELLOW),

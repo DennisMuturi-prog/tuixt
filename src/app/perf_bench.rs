@@ -7,7 +7,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{Terminal, backend::TestBackend};
 
 use super::*;
-use crate::rust_ide_features_setup::rust_syntax_highlighting_setup;
+use crate::app::rust_syntax_highlighting_setup;
 use crate::text::SearchDirection;
 use file_state::SyntaxWindow;
 
