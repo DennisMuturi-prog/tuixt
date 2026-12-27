@@ -5,7 +5,7 @@ pub(super) struct CompletionDocCacheKey {
     pub(super) badge_color: Color,
     pub(super) label: String,
     pub(super) detail: Option<String>,
-    pub(super) doc: Option<(String, bool)>,
+    pub(super) doc: Option<(String, crate::render::DocFormat)>,
     pub(super) show_loading: bool,
     pub(super) inner_width: usize,
 }

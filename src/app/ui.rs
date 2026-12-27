@@ -1,7 +1,4 @@
-use std::{
-    borrow::Cow,
-    cmp::{max, min},
-};
+use std::cmp::{max, min};
 
 use ratatui::{
     Frame,
@@ -20,6 +17,21 @@ use crate::{
 };
 
 use super::*;
+
+/// Maximum inner content width (excluding border padding) for the hover popup.
+pub(super) const HOVER_MAX_INNER_WIDTH: usize = 76;
+/// Maximum height in rows for the hover popup.
+pub(super) const HOVER_MAX_HEIGHT: usize = 14;
+/// Maximum inner content width (excluding border padding) for the help popup.
+pub(super) const HELP_MAX_INNER_WIDTH: usize = 78;
+/// Maximum height in rows for the help popup.
+pub(super) const HELP_MAX_HEIGHT: usize = 30;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CursorVisibility {
+    Visible,
+    Hidden,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum DocLoadingState {
@@ -58,17 +70,6 @@ fn pending_operator_hint(op: PendingOperator) -> (&'static str, Color) {
         PendingOperator::Yank => ("y ... (y) yank line", theme::YELLOW),
         PendingOperator::NextBracket => ("] ... (d) next diagnostic", theme::YELLOW),
         PendingOperator::PrevBracket => ("[ ... (d) previous diagnostic", theme::YELLOW),
-    }
-}
-
-const SPACES_POOL: &str = "                                                                                                                                                                                                                                                                ";
-
-#[inline]
-fn spaces(n: usize) -> Cow<'static, str> {
-    if n <= SPACES_POOL.len() {
-        Cow::Borrowed(&SPACES_POOL[..n])
-    } else {
-        Cow::Owned(" ".repeat(n))
     }
 }
 
@@ -316,38 +317,44 @@ pub(super) struct PreparedFrame {
     completion_doc_rect: Option<Rect>,
 }
 
-fn documentation_parts(doc: &Documentation) -> (&str, bool) {
+fn documentation_parts(doc: &Documentation) -> (&str, crate::render::DocFormat) {
     match doc {
-        Documentation::String(s) => (s.as_str(), false),
-        Documentation::MarkupContent(mc) => (mc.value.as_str(), mc.kind == MarkupKind::Markdown),
+        Documentation::String(s) => (s.as_str(), crate::render::DocFormat::Plain),
+        Documentation::MarkupContent(mc) => (
+            mc.value.as_str(),
+            if mc.kind == MarkupKind::Markdown {
+                crate::render::DocFormat::Markdown
+            } else {
+                crate::render::DocFormat::Plain
+            },
+        ),
     }
 }
 
 /// Convert LSP hover documentation into the visible, styled text that is shown
 /// in the documentation buffer.
 pub(super) fn documentation_to_read_only(doc: &Documentation) -> crate::text::ReadOnlyText {
-    let (raw, is_markdown) = documentation_parts(doc);
-    crate::render::decorations::format_doc_to_read_only(raw, is_markdown)
+    let (raw, format) = documentation_parts(doc);
+    crate::render::decorations::format_doc_to_read_only(raw, format)
 }
 
 fn formatted_doc_text_cached_in(
     doc_lines_cache: &mut Option<DocLinesCache>,
     doc: &Documentation,
 ) -> Rc<crate::text::ReadOnlyText> {
-    let (raw, is_markdown) = documentation_parts(doc);
+    let (raw, format) = documentation_parts(doc);
     if let Some(cached) = doc_lines_cache.as_ref()
         && cached.raw == raw
-        && cached.is_markdown == is_markdown
+        && cached.format == format
     {
         return Rc::clone(&cached.text);
     }
     let text = Rc::new(crate::render::decorations::format_doc_to_read_only(
-        raw,
-        is_markdown,
+        raw, format,
     ));
     *doc_lines_cache = Some(DocLinesCache {
         raw: raw.to_string(),
-        is_markdown,
+        format,
         text: Rc::clone(&text),
     });
     text
@@ -508,10 +515,8 @@ impl App {
         let middle = Rect::new(area.x, area.y + 2, area.width, middle_h);
         let footer = Rect::new(area.x, area.y + 2 + middle_h, area.width, 3);
         let (explorer, editor_area) = if self.explorer.open {
-            let explorer_width = (middle.width / 3)
-                .clamp(20, 38)
-                .min(middle.width.saturating_sub(12));
-            if explorer_width >= 14 {
+            let explorer_width = explorer_width_for(middle.width, 12);
+            if explorer_width > 0 {
                 (
                     Some(Rect::new(middle.x, middle.y, explorer_width, middle.height)),
                     Rect::new(
@@ -711,14 +716,15 @@ impl App {
 
         let layout = self.editor_layout(area);
         if let Some(ref mut pane) = self.active_document_mut().hover_popup {
-            let rect = Self::floating_pane_rect(area, pane, 76, 14);
+            let rect =
+                Self::floating_pane_rect(area, pane, HOVER_MAX_INNER_WIDTH, HOVER_MAX_HEIGHT);
             pane.resize(
                 rect.width.saturating_sub(2).max(1) as usize,
                 rect.height.saturating_sub(2).max(1) as usize,
             );
         }
         if let Some(ref mut pane) = self.active_document_mut().help_popup {
-            let rect = Self::floating_pane_rect(area, pane, 78, 30);
+            let rect = Self::floating_pane_rect(area, pane, HELP_MAX_INNER_WIDTH, HELP_MAX_HEIGHT);
             pane.resize(
                 rect.width.saturating_sub(2).max(1) as usize,
                 rect.height.saturating_sub(2).max(1) as usize,
@@ -726,9 +732,7 @@ impl App {
         }
 
         let mut completion_doc_rect = None;
-        if matches!(self.active_document().mode, Mode::Insert)
-            && !self.explorer.open
-            && matches!(self.active_file().completion, CompletionUiState::Open(_))
+        if self.completion_popup_visible()
             && let Some(popup_rect) = self.completion_popup_rect(area, layout.text)
             && let Some(doc_rect) = Self::completion_doc_rect(area, popup_rect)
         {
@@ -778,10 +782,8 @@ impl App {
         }
         if self.screen == Screen::Init || self.documents.is_empty() {
             if self.explorer.open {
-                let explorer_width = (area.width / 3)
-                    .clamp(20, 38)
-                    .min(area.width.saturating_sub(24));
-                if explorer_width >= 14 {
+                let explorer_width = explorer_width_for(area.width, 24);
+                if explorer_width > 0 {
                     let exp_rect = Rect::new(area.x, area.y, explorer_width, area.height);
                     let init_rect = Rect::new(
                         area.x + explorer_width,
@@ -837,16 +839,18 @@ impl App {
         let current_col = self.active_viewport().line_column + 1;
         self.draw_footer(frame, layout.footer, current_line, current_col);
 
-        if matches!(self.active_document().mode, Mode::Insert)
-            && !self.explorer.open
-            && matches!(self.active_file().completion, CompletionUiState::Open(_))
-        {
+        if self.completion_popup_visible() {
+            let doc_cursor = if focus == FocusTarget::CompletionDocs {
+                CursorVisibility::Visible
+            } else {
+                CursorVisibility::Hidden
+            };
             self.draw_completion_popup(
                 frame,
                 area,
                 layout.text,
                 prepared.completion_doc_rect,
-                focus == FocusTarget::CompletionDocs,
+                doc_cursor,
             );
         }
 
@@ -867,7 +871,12 @@ impl App {
             }
         }
         if self.active_document().hover_popup.is_some() {
-            self.draw_hover_popup(frame, area, focus == FocusTarget::HoverPopup);
+            let cursor = if focus == FocusTarget::HoverPopup {
+                CursorVisibility::Visible
+            } else {
+                CursorVisibility::Hidden
+            };
+            self.draw_hover_popup(frame, area, cursor);
         }
 
         if let Mode::Exiting = self.active_document().mode {
@@ -905,7 +914,12 @@ impl App {
         }
 
         if self.active_document().help_popup.is_some() {
-            self.draw_help_popup(frame, area, focus == FocusTarget::HelpPopup);
+            let cursor = if focus == FocusTarget::HelpPopup {
+                CursorVisibility::Visible
+            } else {
+                CursorVisibility::Hidden
+            };
+            self.draw_help_popup(frame, area, cursor);
         }
         if let Some(ref request) = self.show_message_request {
             self.draw_show_message_popup(frame, area, request);
@@ -1728,14 +1742,36 @@ impl App {
         frame.render_widget(paragraph, popup_rect);
     }
 
-    pub(super) fn draw_hover_popup(&self, frame: &mut Frame, area: Rect, show_cursor: bool) {
+    fn completion_popup_visible(&self) -> bool {
+        matches!(self.active_document().mode, Mode::Insert)
+            && !self.explorer.open
+            && matches!(self.active_file().completion, CompletionUiState::Open(_))
+    }
+
+    pub(super) fn draw_hover_popup(&self, frame: &mut Frame, area: Rect, cursor: CursorVisibility) {
         if let Some(ref pane) = self.active_document().hover_popup {
-            Self::draw_read_only_surface(frame, area, pane, "Documentation", 76, 14, show_cursor);
+            Self::draw_read_only_surface(
+                frame,
+                area,
+                pane,
+                "Documentation",
+                HOVER_MAX_INNER_WIDTH,
+                HOVER_MAX_HEIGHT,
+                cursor,
+            );
         }
     }
-    pub(super) fn draw_help_popup(&self, frame: &mut Frame, area: Rect, show_cursor: bool) {
+    pub(super) fn draw_help_popup(&self, frame: &mut Frame, area: Rect, cursor: CursorVisibility) {
         if let Some(ref pane) = self.active_document().help_popup {
-            Self::draw_read_only_surface(frame, area, pane, "Help", 78, 30, show_cursor);
+            Self::draw_read_only_surface(
+                frame,
+                area,
+                pane,
+                "Help",
+                HELP_MAX_INNER_WIDTH,
+                HELP_MAX_HEIGHT,
+                cursor,
+            );
         }
     }
     fn draw_read_only_surface(
@@ -1745,7 +1781,7 @@ impl App {
         label: &str,
         max_width: usize,
         max_height: usize,
-        show_cursor: bool,
+        cursor: CursorVisibility,
     ) {
         let popup_rect = Self::floating_pane_rect(area, pane, max_width, max_height);
         let title = match pane.search_prompt() {
@@ -1769,7 +1805,7 @@ impl App {
                 .add_modifier(Modifier::BOLD),
             background: Some(theme::OVERLAY),
             base_style: crate::render::decorations::doc_text_style().bg(theme::OVERLAY),
-            show_cursor,
+            show_cursor: cursor == CursorVisibility::Visible,
             clear: true,
             line_numbers: false,
         };
@@ -1936,7 +1972,7 @@ impl App {
         area: Rect,
         text_area: Rect,
         completion_doc_rect: Option<Rect>,
-        show_doc_cursor: bool,
+        doc_cursor: CursorVisibility,
     ) {
         let Some(popup_rect) = self.completion_popup_rect(area, text_area) else {
             return;
@@ -2097,7 +2133,7 @@ impl App {
         frame.render_widget(list, popup_rect);
 
         if let Some(doc_rect) = completion_doc_rect {
-            self.draw_completion_doc_pane(frame, area, doc_rect, show_doc_cursor);
+            self.draw_completion_doc_pane(frame, area, doc_rect, doc_cursor);
         }
     }
     fn build_completion_doc_buffer_with_formatted(
@@ -2176,7 +2212,7 @@ impl App {
         frame: &mut Frame,
         area: Rect,
         doc_rect: Rect,
-        show_cursor: bool,
+        cursor: CursorVisibility,
     ) {
         let CompletionUiState::Open(ref completion) = self.active_file().completion else {
             return;
@@ -2205,7 +2241,7 @@ impl App {
                 .add_modifier(Modifier::BOLD),
             background: Some(surface_bg),
             base_style: crate::render::decorations::doc_text_style().bg(surface_bg),
-            show_cursor: doc_focused && show_cursor,
+            show_cursor: doc_focused && cursor == CursorVisibility::Visible,
             clear: true,
             line_numbers: false,
         };
@@ -3267,7 +3303,13 @@ mod tests {
         small
             .draw(|frame| {
                 let area = frame.area();
-                app.draw_completion_popup(frame, area, Rect::new(4, 2, 16, 7), None, false);
+                app.draw_completion_popup(
+                    frame,
+                    area,
+                    Rect::new(4, 2, 16, 7),
+                    None,
+                    CursorVisibility::Hidden,
+                );
             })
             .unwrap();
     }

@@ -4,8 +4,11 @@
 //! [`LspTransport`] (production child process or in-memory test pipe) and an
 //! event callback receiving [`LspEvent`].
 
+#[cfg(test)]
+use std::collections::VecDeque;
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::BTreeMap,
+    fmt,
     io::{self, BufRead, BufReader, BufWriter, Read, Write},
     path::Path,
     process::{Child, Command, Stdio},
@@ -197,7 +200,7 @@ pub enum LspEvent {
 }
 
 /// Callback receiving [`LspEvent`]s from an active LSP session.
-pub type LspEventSink = Arc<dyn Fn(LspEvent) + Send + Sync>;
+type LspEventSink = Arc<dyn Fn(LspEvent) + Send + Sync>;
 
 /// Lifecycle control for the process or fake server backing an [`LspConnectionIo`].
 pub trait LspChildControl: Send + Sync {
@@ -213,6 +216,14 @@ pub struct LspConnectionIo {
     pub reader: Box<dyn Read + Send>,
     pub stderr: Option<Box<dyn Read + Send>>,
     pub child_control: Arc<dyn LspChildControl>,
+}
+
+impl fmt::Debug for LspConnectionIo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LspConnectionIo")
+            .field("has_stderr", &self.stderr.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 /// Seam supplying byte streams for an LSP session (child process in prod, in-memory pipe in tests).
@@ -328,23 +339,28 @@ impl LspTransport for ProcessTransport {
     }
 }
 
-#[derive(Default)]
+#[cfg(test)]
+#[derive(Debug, Default)]
 struct PipeState {
     buf: VecDeque<u8>,
     closed: bool,
 }
 
 /// Write half of an in-memory blocking byte pipe.
-#[derive(Clone)]
+#[cfg(test)]
+#[derive(Clone, Debug)]
 pub struct PipeWriter {
     state: Arc<(Mutex<PipeState>, Condvar)>,
 }
 
 /// Read half of an in-memory blocking byte pipe.
+#[cfg(test)]
+#[derive(Debug)]
 pub struct PipeReader {
     state: Arc<(Mutex<PipeState>, Condvar)>,
 }
 
+#[cfg(test)]
 impl Write for PipeWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let (lock, cvar) = &*self.state;
@@ -362,6 +378,7 @@ impl Write for PipeWriter {
     }
 }
 
+#[cfg(test)]
 impl Drop for PipeWriter {
     fn drop(&mut self) {
         let (lock, cvar) = &*self.state;
@@ -372,6 +389,7 @@ impl Drop for PipeWriter {
     }
 }
 
+#[cfg(test)]
 impl Read for PipeReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let (lock, cvar) = &*self.state;
@@ -390,6 +408,7 @@ impl Read for PipeReader {
     }
 }
 
+#[cfg(test)]
 impl Drop for PipeReader {
     fn drop(&mut self) {
         let (lock, cvar) = &*self.state;
@@ -401,6 +420,7 @@ impl Drop for PipeReader {
 }
 
 /// Creates a connected in-memory blocking `(writer, reader)` pipe pair.
+#[cfg(test)]
 #[must_use]
 pub fn in_memory_pipe() -> (PipeWriter, PipeReader) {
     let state = Arc::new((Mutex::new(PipeState::default()), Condvar::new()));
@@ -413,10 +433,13 @@ pub fn in_memory_pipe() -> (PipeWriter, PipeReader) {
 }
 
 /// In-memory [`LspTransport`] adapter for deterministic end-to-end LSP tests.
+#[cfg(test)]
+#[derive(Debug)]
 pub struct InMemoryTransport {
     io: Mutex<Option<LspConnectionIo>>,
 }
 
+#[cfg(test)]
 impl InMemoryTransport {
     /// Wraps the client-facing halves of two [`in_memory_pipe`] pairs.
     #[must_use]
@@ -432,6 +455,7 @@ impl InMemoryTransport {
     }
 }
 
+#[cfg(test)]
 impl LspTransport for InMemoryTransport {
     fn connect(&self, _language: Language) -> Result<LspConnectionIo, String> {
         self.io

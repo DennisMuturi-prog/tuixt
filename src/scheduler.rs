@@ -1,3 +1,5 @@
+//! Pure redraw and wake-deadline scheduling for UI and LSP events.
+
 use std::time::{Duration, Instant};
 
 /// Minimum interval between redraws triggered by throttled events (such as server logs).

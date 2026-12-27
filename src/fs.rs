@@ -1,10 +1,16 @@
+//! Filesystem abstraction for workspace exploration and atomic file persistence.
+
+#[cfg(test)]
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
+    path::Component,
+};
+use std::{
     fs,
     io::{self, Write},
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -13,23 +19,37 @@ const SYMLINK_MAX_DEPTH: usize = 40;
 
 static SAVE_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Metadata for a single directory entry returned by [`WorkspaceFs::read_dir`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DirEntryInfo {
+    /// Entry path relative to the queried directory.
     pub path: PathBuf,
+    /// Lossy UTF-8 display name of the entry.
     pub name: String,
+    /// Whether the entry (following symlinks) resolves to a directory.
     pub is_dir: bool,
 }
 
+/// Filesystem seam used by the editor, explorer, and persistence routines.
 pub trait WorkspaceFs {
+    /// Returns the current working directory.
     fn current_dir(&self) -> io::Result<PathBuf>;
+    /// Resolves symlinks and relative segments to an absolute canonical path.
     fn canonicalize(&self, path: &Path) -> io::Result<PathBuf>;
+    /// Returns `true` if `path` (following symlinks) exists and is a directory.
     fn is_dir(&self, path: &Path) -> bool;
+    /// Returns `true` if a filesystem entry (including a dangling symlink) exists at `path`.
     fn symlink_exists(&self, path: &Path) -> bool;
+    /// Lists the immediate entries of directory `dir`.
     fn read_dir(&self, dir: &Path) -> io::Result<Vec<DirEntryInfo>>;
+    /// Reads the entire contents of `path` as a UTF-8 string.
     fn read_to_string(&self, path: &Path) -> io::Result<String>;
+    /// Atomically writes `content` to `path`, preserving existing symlinks and permissions.
     fn write_atomic(&self, path: &Path, content: &str) -> io::Result<()>;
 }
 
+/// Production [`WorkspaceFs`] backed by the operating system filesystem.
+#[derive(Debug, Default, Clone, Copy)]
 pub struct RealFs;
 
 fn resolve_write_target(target: &Path) -> io::Result<PathBuf> {
@@ -155,6 +175,7 @@ impl WorkspaceFs for RealFs {
     }
 }
 
+#[cfg(test)]
 #[derive(Debug)]
 struct MemoryFsState {
     cwd: PathBuf,
@@ -164,12 +185,22 @@ struct MemoryFsState {
     unreadable_dirs: BTreeSet<PathBuf>,
 }
 
+#[cfg(test)]
 enum OwnedComp {
     Root,
     Parent,
     Normal(OsString),
 }
 
+#[cfg(test)]
+fn pop_to_root(path: &mut PathBuf) {
+    path.pop();
+    if path.as_os_str().is_empty() {
+        path.push("/");
+    }
+}
+
+#[cfg(test)]
 fn push_components_reversed(stack: &mut Vec<OwnedComp>, path: &Path) {
     let mut comps = Vec::new();
     for comp in path.components() {
@@ -184,6 +215,7 @@ fn push_components_reversed(stack: &mut Vec<OwnedComp>, path: &Path) {
     stack.extend(comps.into_iter().rev());
 }
 
+#[cfg(test)]
 fn normalize_path(cwd: &Path, path: &Path) -> PathBuf {
     let full = if path.is_absolute() {
         path.to_path_buf()
@@ -196,12 +228,7 @@ fn normalize_path(cwd: &Path, path: &Path) -> PathBuf {
             Component::Prefix(p) => out.push(p.as_os_str()),
             Component::RootDir => out.push(comp.as_os_str()),
             Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-                if out.as_os_str().is_empty() {
-                    out.push("/");
-                }
-            }
+            Component::ParentDir => pop_to_root(&mut out),
             Component::Normal(name) => out.push(name),
         }
     }
@@ -211,6 +238,7 @@ fn normalize_path(cwd: &Path, path: &Path) -> PathBuf {
     out
 }
 
+#[cfg(test)]
 fn ensure_dir_chain(dirs: &mut BTreeSet<PathBuf>, dir: &Path) {
     let mut cur = PathBuf::new();
     for comp in dir.components() {
@@ -222,6 +250,7 @@ fn ensure_dir_chain(dirs: &mut BTreeSet<PathBuf>, dir: &Path) {
     }
 }
 
+#[cfg(test)]
 fn resolve_memory_path(
     state: &MemoryFsState,
     path: &Path,
@@ -240,12 +269,7 @@ fn resolve_memory_path(
     while let Some(comp) = stack.pop() {
         match comp {
             OwnedComp::Root => resolved = PathBuf::from("/"),
-            OwnedComp::Parent => {
-                resolved.pop();
-                if resolved.as_os_str().is_empty() {
-                    resolved.push("/");
-                }
-            }
+            OwnedComp::Parent => pop_to_root(&mut resolved),
             OwnedComp::Normal(name) => {
                 resolved.push(name);
                 if stack.is_empty() && !follow_last {
@@ -259,10 +283,7 @@ fn resolve_memory_path(
                     if target.is_absolute() {
                         resolved = PathBuf::from("/");
                     } else {
-                        resolved.pop();
-                        if resolved.as_os_str().is_empty() {
-                            resolved.push("/");
-                        }
+                        pop_to_root(&mut resolved);
                     }
                     push_components_reversed(&mut stack, target);
                 }
@@ -272,22 +293,30 @@ fn resolve_memory_path(
     Ok(resolved)
 }
 
+/// In-memory [`WorkspaceFs`] test double supporting files, directories, symlinks, and errors.
+#[cfg(test)]
 #[derive(Debug)]
 pub struct MemoryFs {
     state: RefCell<MemoryFsState>,
 }
 
+#[cfg(test)]
 impl Default for MemoryFs {
     fn default() -> Self {
         Self::new()
     }
 }
 
+#[cfg(test)]
 impl MemoryFs {
+    /// Creates an empty in-memory filesystem with `/` as the working directory.
+    #[must_use]
     pub fn new() -> Self {
         Self::with_cwd("/")
     }
 
+    /// Creates an empty in-memory filesystem rooted at working directory `cwd`.
+    #[must_use]
     pub fn with_cwd(cwd: impl AsRef<Path>) -> Self {
         let mut dirs = BTreeSet::new();
         dirs.insert(PathBuf::from("/"));
@@ -304,12 +333,14 @@ impl MemoryFs {
         }
     }
 
+    /// Creates directory `path` and any missing parent directories.
     pub fn add_dir(&self, path: impl AsRef<Path>) {
         let mut state = self.state.borrow_mut();
         let abs = normalize_path(&state.cwd, path.as_ref());
         ensure_dir_chain(&mut state.dirs, &abs);
     }
 
+    /// Writes `content` to `path`, creating any missing parent directories.
     pub fn add_file(&self, path: impl AsRef<Path>, content: impl Into<String>) {
         let mut state = self.state.borrow_mut();
         let abs = normalize_path(&state.cwd, path.as_ref());
@@ -319,6 +350,7 @@ impl MemoryFs {
         state.files.insert(abs, content.into());
     }
 
+    /// Registers a symlink at `link` pointing to `target`.
     pub fn add_symlink(&self, link: impl AsRef<Path>, target: impl AsRef<Path>) {
         let mut state = self.state.borrow_mut();
         let abs = normalize_path(&state.cwd, link.as_ref());
@@ -328,18 +360,21 @@ impl MemoryFs {
         state.symlinks.insert(abs, target.as_ref().to_path_buf());
     }
 
+    /// Marks `dir` so [`WorkspaceFs::read_dir`] fails with `PermissionDenied`.
     pub fn mark_unreadable(&self, dir: impl AsRef<Path>) {
         let mut state = self.state.borrow_mut();
         let abs = normalize_path(&state.cwd, dir.as_ref());
         state.unreadable_dirs.insert(abs);
     }
 
+    /// Reads `path` directly from the in-memory store, following symlinks.
     pub fn read_file(&self, path: impl AsRef<Path>) -> Option<String> {
         let state = self.state.borrow();
         let resolved = resolve_memory_path(&state, path.as_ref(), true).ok()?;
         state.files.get(&resolved).cloned()
     }
 
+    /// Returns `true` if `path` resolves to an existing directory or file.
     pub fn exists(&self, path: impl AsRef<Path>) -> bool {
         let state = self.state.borrow();
         resolve_memory_path(&state, path.as_ref(), true).is_ok_and(|resolved| {
@@ -348,6 +383,7 @@ impl MemoryFs {
     }
 }
 
+#[cfg(test)]
 impl WorkspaceFs for MemoryFs {
     fn current_dir(&self) -> io::Result<PathBuf> {
         Ok(self.state.borrow().cwd.clone())

@@ -66,15 +66,28 @@ use crate::{
 
 /// Minimum terminal width and height required to render the editor UI.
 pub const MIN_TERMINAL_SIZE: u16 = 11;
-/// Terminal rows (and default initial columns) reserved for editor chrome.
+/// Terminal rows reserved for editor chrome.
 pub const EDITOR_CHROME_ROWS: u16 = 5;
 
+const SPACES_POOL: &str = "                                                                                                                                                                                                                                                                ";
+
+#[inline]
 fn spaces(count: usize) -> Cow<'static, str> {
-    const BLANK: &str = "                                                                ";
-    if count <= BLANK.len() {
-        Cow::Borrowed(&BLANK[..count])
+    if count <= SPACES_POOL.len() {
+        Cow::Borrowed(&SPACES_POOL[..count])
     } else {
         Cow::Owned(" ".repeat(count))
+    }
+}
+
+pub(super) fn explorer_width_for(total_width: u16, min_content_width: u16) -> u16 {
+    let explorer_width = (total_width / 3)
+        .clamp(20, 38)
+        .min(total_width.saturating_sub(min_content_width));
+    if explorer_width >= 14 {
+        explorer_width
+    } else {
+        0
     }
 }
 
@@ -415,11 +428,46 @@ impl CompletionState {
 
 struct DocLinesCache {
     raw: String,
-    is_markdown: bool,
+    format: crate::render::DocFormat,
     text: Rc<crate::text::ReadOnlyText>,
 }
 
 impl App {
+    fn with_screen(
+        screen: Screen,
+        documents: Vec<EditorDocument>,
+        terminal_width: u16,
+        terminal_height: u16,
+        ui_event_rx: Receiver<UIEvent>,
+    ) -> Self {
+        Self {
+            exit: false,
+            terminal_width,
+            terminal_height,
+            screen,
+            documents,
+            active_document: 0,
+            ui_event_rx,
+            to_lsp_tx: None,
+            server_capabilities: None,
+            server_info: None,
+            server_logs: VecDeque::new(),
+            lsp_progress: Vec::new(),
+            next_lsp_request_token: 0,
+            pending_lsp_requests: HashMap::new(),
+            show_message_request: None,
+            lsp_starter: None,
+            next_lsp_session_id: 0,
+            lsp_session: None,
+            stopping_lsp_threads: Vec::new(),
+            fs: Box::new(RealFs),
+            explorer: FileExplorer::default(),
+            init_screen: InitScreenState::default(),
+            close_tab_confirm: false,
+            last_cursor_style: None,
+        }
+    }
+
     /// runs the application's main loop until the user quits
     pub fn new(
         initial_content: &str,
@@ -442,32 +490,13 @@ impl App {
             wrap,
             file_path,
         );
-        Self {
-            exit: false,
+        Self::with_screen(
+            Screen::Editor,
+            vec![document],
             terminal_width,
             terminal_height,
-            screen: Screen::Editor,
-            documents: vec![document],
-            active_document: 0,
             ui_event_rx,
-            to_lsp_tx: None,
-            server_capabilities: None,
-            server_info: None,
-            server_logs: VecDeque::new(),
-            lsp_progress: Vec::new(),
-            next_lsp_request_token: 0,
-            pending_lsp_requests: HashMap::new(),
-            show_message_request: None,
-            lsp_starter: None,
-            next_lsp_session_id: 0,
-            lsp_session: None,
-            stopping_lsp_threads: Vec::new(),
-            fs: Box::new(RealFs),
-            explorer: FileExplorer::default(),
-            init_screen: InitScreenState::default(),
-            close_tab_confirm: false,
-            last_cursor_style: None,
-        }
+        )
     }
 
     #[cfg(test)]
@@ -479,8 +508,10 @@ impl App {
         file_path: String,
         ui_event_rx: Receiver<UIEvent>,
     ) -> Self {
+        let line_count = initial_content.bytes().filter(|&b| b == b'\n').count() + 1;
+        let gutter_width = Self::gutter_width_for_line_count(line_count);
         let terminal_width =
-            u16::try_from(viewport_width.saturating_add(usize::from(EDITOR_CHROME_ROWS)))
+            u16::try_from(viewport_width.saturating_add(usize::from(gutter_width)))
                 .unwrap_or(u16::MAX);
         let terminal_height =
             u16::try_from(viewport_height.saturating_add(usize::from(EDITOR_CHROME_ROWS)))
@@ -500,36 +531,17 @@ impl App {
         terminal_height: u16,
         ui_event_rx: Receiver<UIEvent>,
     ) -> Self {
-        Self {
-            exit: false,
+        Self::with_screen(
+            Screen::Init,
+            Vec::new(),
             terminal_width,
             terminal_height,
-            screen: Screen::Init,
-            documents: Vec::new(),
-            active_document: 0,
             ui_event_rx,
-            to_lsp_tx: None,
-            server_capabilities: None,
-            server_info: None,
-            server_logs: VecDeque::new(),
-            lsp_progress: Vec::new(),
-            next_lsp_request_token: 0,
-            pending_lsp_requests: HashMap::new(),
-            show_message_request: None,
-            lsp_starter: None,
-            next_lsp_session_id: 0,
-            lsp_session: None,
-            stopping_lsp_threads: Vec::new(),
-            fs: Box::new(RealFs),
-            explorer: FileExplorer::default(),
-            init_screen: InitScreenState::default(),
-            close_tab_confirm: false,
-            last_cursor_style: None,
-        }
+        )
     }
 
-    pub fn set_fs(&mut self, fs: Box<dyn WorkspaceFs>) {
-        self.fs = fs;
+    pub fn set_fs(&mut self, fs: impl WorkspaceFs + 'static) {
+        self.fs = Box::new(fs);
     }
 
     fn shutdown_all_lsp(&mut self) {
@@ -541,8 +553,11 @@ impl App {
         }
     }
 
-    pub fn set_lsp_starter(&mut self, starter: LspStarter) {
-        self.lsp_starter = Some(starter);
+    pub fn set_lsp_starter(
+        &mut self,
+        starter: impl FnMut(Language, Option<&Path>, u64) -> LspHandle + 'static,
+    ) {
+        self.lsp_starter = Some(Box::new(starter));
         self.maybe_start_lsp();
     }
 
@@ -659,13 +674,23 @@ impl App {
                         return Ok(EventRedrawKind::None);
                     }
                 }
+                FocusTarget::CompletionDocs => {
+                    let changed = match self.active_file_mut().completion {
+                        CompletionUiState::Open(ref mut completion) => {
+                            completion.doc_pane.handle_paste(&pasted_string)
+                        }
+                        _ => false,
+                    };
+                    if !changed {
+                        return Ok(EventRedrawKind::None);
+                    }
+                }
                 FocusTarget::CloseTabConfirm
                 | FocusTarget::Explorer
                 | FocusTarget::InitMenu
                 | FocusTarget::ShowMessageRequest
                 | FocusTarget::ModeExiting
                 | FocusTarget::CodeActions
-                | FocusTarget::CompletionDocs
                 | FocusTarget::CompletionList
                 | FocusTarget::Editor => {
                     return Ok(EventRedrawKind::None);
@@ -1268,9 +1293,7 @@ mod event_routing_tests {
     }
 
     fn attach_dummy_lsp_session(app: &mut App) -> (u64, mpsc::Receiver<ToLspMessage>) {
-        app.set_lsp_starter(Box::new(|_language, _root_path, session_id| {
-            LspHandle::noop(session_id)
-        }));
+        app.set_lsp_starter(|_language, _root_path, session_id| LspHandle::noop(session_id));
         let session_id = app.lsp_session.as_ref().expect("session started").id;
         let (lsp_tx, lsp_rx) = mpsc::channel();
         app.process_ui_event(UIEvent::Lsp(LspEvent::Initialized {
@@ -1660,6 +1683,16 @@ mod event_routing_tests {
     }
 
     #[test]
+    fn with_viewport_uses_exact_width_for_thousand_plus_lines() {
+        let content = "line\n".repeat(1200);
+        let (_tx, rx) = mpsc::channel();
+        let app = App::with_viewport(&content, 40, 20, false, "big.rs".to_string(), rx);
+        assert_eq!(app.active_view().width, 40);
+        assert_eq!(app.active_view().height, 20);
+        assert!(app.editor_gutter_width() > EDITOR_CHROME_ROWS);
+    }
+
+    #[test]
     fn app_new_clamps_tiny_terminal_dimensions_to_at_least_one() {
         let (_tx, rx) = mpsc::channel();
         let app = App::new("hi\n", 1, 2, false, "tiny.rs".to_string(), rx);
@@ -1812,7 +1845,7 @@ mod event_routing_tests {
         assert_unchanged(&app);
         app.active_document_mut().help_popup = None;
 
-        // 4. CompletionDocs ignores paste even while editor is in Insert mode.
+        // 4. CompletionDocs ignores paste when search is inactive and updates search when active.
         app.active_document_mut().search_input = None;
         app.active_document_mut().mode = Mode::Insert;
         app.active_file_mut().completion = CompletionUiState::Open(Box::new(CompletionState {
@@ -1826,7 +1859,13 @@ mod event_routing_tests {
             selected: 0,
             scroll_offset: 0,
             triggered_by_char: false,
-            doc_pane: default_completion_doc_pane(),
+            doc_pane: FloatingPane::new_read_only(
+                "Docs",
+                crate::text::ReadOnlyText::new("completion doc body"),
+                20,
+                5,
+                true,
+            ),
             doc_focused: true,
             doc_pane_gen: None,
             pending_resolve_idx: None,
@@ -1837,6 +1876,16 @@ mod event_routing_tests {
                 .unwrap(),
             EventRedrawKind::None
         );
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+        assert_eq!(
+            app.process_ui_event(UIEvent::PasteEvent("doc\r\n".to_string()))
+                .unwrap(),
+            EventRedrawKind::Immediate
+        );
+        let CompletionUiState::Open(ref completion) = app.active_file().completion else {
+            panic!("completion should remain open");
+        };
+        assert_eq!(completion.doc_pane.search_prompt(), Some(("doc", true)));
         let mut text = String::new();
         app.active_buffer().tree().get_text(&mut text);
         assert_eq!(text, "abc");

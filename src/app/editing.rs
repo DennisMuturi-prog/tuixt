@@ -194,8 +194,8 @@ impl App {
     }
     fn open_help_popup(&mut self) {
         let text = crate::render::decorations::help_read_only_text();
-        let width = crate::render::max_line_width(&text).clamp(36, 78) + 2;
-        let height = crate::text::TextSource::line_count(&text).clamp(4, 30);
+        let width = crate::render::max_line_width(&text).clamp(36, ui::HELP_MAX_INNER_WIDTH) + 2;
+        let height = crate::text::TextSource::line_count(&text).clamp(4, ui::HELP_MAX_HEIGHT);
         self.active_document_mut().hover_popup = None;
         self.active_document_mut().help_popup = Some(FloatingPane::new_read_only(
             "Help", text, width, height, true,
@@ -2638,7 +2638,7 @@ mod tests {
     #[test]
     fn visual_ctrl_r_and_change_clear_visual_anchor_safely() {
         let mut app = test_app("héllo world\n");
-        app.set_fs(Box::new(crate::fs::MemoryFs::new()));
+        app.set_fs(crate::fs::MemoryFs::new());
         // Create a redo entry that replaces ASCII with multibyte text.
         app.insert(0, "🦀");
         app.undo();

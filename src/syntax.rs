@@ -28,11 +28,17 @@ const SYNTAX_TOP_LEVEL_LOOKBACK_LINES: usize = 80;
 /// Byte and point description of a single text edit for incremental reparsing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SyntaxEdit {
+    /// Start byte offset of the replaced range in the document.
     pub start_byte: usize,
+    /// End byte offset of the replaced range before the edit.
     pub old_end_byte: usize,
+    /// End byte offset of the inserted text after the edit.
     pub new_end_byte: usize,
+    /// Start row/column point of the replaced range.
     pub start_position: Point,
+    /// End row/column point of the replaced range before the edit.
     pub old_end_position: Point,
+    /// End row/column point of the inserted text after the edit.
     pub new_end_position: Point,
 }
 
@@ -49,10 +55,19 @@ impl SyntaxEdit {
     }
 }
 
+/// Byte coverage of the current tree-sitter syntax tree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SyntaxWindow {
+    /// The syntax tree covers the entire document.
     FullDocument,
-    Window { start: usize, end: usize },
+    /// The syntax tree covers only the half-open byte range `[start, end)`.
+    Window {
+        /// Inclusive start byte offset of the parsed window.
+        start: usize,
+        /// Exclusive end byte offset of the parsed window.
+        end: usize,
+    },
+    /// An out-of-window edit invalidated the tree and a fresh parse is required.
     Invalidated,
 }
 
@@ -153,9 +168,6 @@ impl SyntaxHighlighter {
 
     /// Ensures the syntax tree cleanly covers `range` before querying.
     pub fn ensure_window_for_range(&mut self, text: &dyn TextSource, range: Range<usize>) {
-        if self.window == SyntaxWindow::FullDocument {
-            return;
-        }
         let covering_window = match self.window {
             SyntaxWindow::Window { start, end } if range.start >= start && range.end <= end => {
                 Some((start, end))

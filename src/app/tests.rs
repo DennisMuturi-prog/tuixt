@@ -412,7 +412,7 @@ fn tab_backtab_soft_backspace_and_open_lines() {
     let mut app3 = make_test_app("hello");
     let mem = crate::fs::MemoryFs::new();
     mem.add_dir("/src");
-    app3.set_fs(Box::new(mem));
+    app3.set_fs(mem);
     app3.active_view_mut().visual_anchor = Some(0);
     app3.active_view_mut().cursor.index = 4; // inclusive visual range covers "hello"
     app3.active_document_mut().mode = Mode::Visual;
@@ -2511,7 +2511,7 @@ fn gutter_expands_for_large_line_numbers_without_truncating() {
     app.active_document_mut().compute_line_starts_with_no_wrap();
 
     assert_eq!(app.editor_gutter_width(), 7);
-    assert_eq!(app.active_view().width, 85 - 7);
+    assert_eq!(app.active_view().width, 80);
 
     press_key(&mut app, KeyCode::Char('G'));
     let buf = app.render_to_buffer();

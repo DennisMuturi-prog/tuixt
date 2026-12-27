@@ -169,7 +169,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         App::new_init(initial_window_width, initial_window_height, ui_event_rx)
     };
     let lsp_ui_event_tx = ui_event_tx;
-    app.set_lsp_starter(Box::new(move |language, root_path, session_id| {
+    app.set_lsp_starter(move |language, root_path, session_id| {
         let project_name = root_path
             .and_then(|p| p.file_name())
             .map(|name| name.to_string_lossy().into_owned())
@@ -179,7 +179,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         start_lsp_for_session(session_id, language, root_uri, project_name, move |ev| {
             let _ = tx.send(UIEvent::Lsp(ev));
         })
-    }));
+    });
     ratatui::run(|terminal| -> Result<(), Box<dyn Error>> {
         let _terminal_extras = TerminalExtrasGuard::enter()?;
         let _input_guard = InputThreadGuard::spawn(term_ui_event_tx)?;

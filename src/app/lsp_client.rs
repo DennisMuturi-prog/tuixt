@@ -15,14 +15,10 @@ use super::*;
 const INDENT_SCAN_MAX_LINES: usize = 200;
 /// Minimum inner content width (excluding border padding) for the hover popup.
 const HOVER_MIN_INNER_WIDTH: usize = 28;
-/// Maximum inner content width (excluding border padding) for the hover popup.
-const HOVER_MAX_INNER_WIDTH: usize = 76;
 /// Horizontal border padding added to the hover popup width.
 const HOVER_BORDER_WIDTH: usize = 2;
 /// Minimum height in rows for the hover popup.
 const HOVER_MIN_HEIGHT: usize = 1;
-/// Maximum height in rows for the hover popup.
-const HOVER_MAX_HEIGHT: usize = 14;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum DiagnosticDirection {
@@ -1763,10 +1759,10 @@ impl App {
         }
         let text = (*self.formatted_doc_text_cached(&documentation)).clone();
         let width = crate::render::max_line_width(&text)
-            .clamp(HOVER_MIN_INNER_WIDTH, HOVER_MAX_INNER_WIDTH)
+            .clamp(HOVER_MIN_INNER_WIDTH, ui::HOVER_MAX_INNER_WIDTH)
             + HOVER_BORDER_WIDTH;
-        let height =
-            crate::text::TextSource::line_count(&text).clamp(HOVER_MIN_HEIGHT, HOVER_MAX_HEIGHT);
+        let height = crate::text::TextSource::line_count(&text)
+            .clamp(HOVER_MIN_HEIGHT, ui::HOVER_MAX_HEIGHT);
         self.active_document_mut().hover_popup = Some(FloatingPane::new_read_only(
             "Documentation",
             text,

@@ -29,14 +29,7 @@ impl App {
         if !self.explorer.open {
             return 0;
         }
-        let explorer_width = (self.terminal_width / 3)
-            .clamp(20, 38)
-            .min(self.terminal_width.saturating_sub(12));
-        if explorer_width >= 14 {
-            explorer_width
-        } else {
-            0
-        }
+        explorer_width_for(self.terminal_width, 12)
     }
 
     pub(super) fn editor_area_width(&self) -> u16 {
@@ -329,13 +322,13 @@ mod tests {
         );
         let started = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(Language, u64)>::new()));
         let started_for_starter = std::sync::Arc::clone(&started);
-        app.set_lsp_starter(Box::new(move |language, _root_path, session_id| {
+        app.set_lsp_starter(move |language, _root_path, session_id| {
             started_for_starter
                 .lock()
                 .unwrap()
                 .push((language, session_id));
             LspHandle::noop(session_id)
-        }));
+        });
         assert_eq!(*started.lock().unwrap(), vec![(Language::C, 1)]);
         assert_eq!(
             app.lsp_session
@@ -367,13 +360,13 @@ mod tests {
         let mut app = App::new_init(80, 24, rx);
         let started = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(Language, u64)>::new()));
         let started_for_starter = std::sync::Arc::clone(&started);
-        app.set_lsp_starter(Box::new(move |language, _root_path, session_id| {
+        app.set_lsp_starter(move |language, _root_path, session_id| {
             started_for_starter
                 .lock()
                 .unwrap()
                 .push((language, session_id));
             LspHandle::noop(session_id)
-        }));
+        });
 
         let rs_str = rs_path.to_string_lossy().to_string();
         let c_str = c_path.to_string_lossy().to_string();
@@ -435,13 +428,13 @@ mod tests {
         let started =
             std::sync::Arc::new(std::sync::Mutex::new(Vec::<(Option<PathBuf>, u64)>::new()));
         let started_for_starter = std::sync::Arc::clone(&started);
-        app.set_lsp_starter(Box::new(move |_language, root_path, session_id| {
+        app.set_lsp_starter(move |_language, root_path, session_id| {
             started_for_starter
                 .lock()
                 .unwrap()
                 .push((root_path.map(Path::to_path_buf), session_id));
             LspHandle::noop(session_id)
-        }));
+        });
 
         app.open_file_in_tab(file_a.to_str().unwrap(), OpenMode::ExistingOnly)
             .unwrap();
@@ -467,9 +460,7 @@ mod tests {
             "main.c".to_string(),
             rx,
         );
-        app.set_lsp_starter(Box::new(|_language, _root_path, session_id| {
-            LspHandle::noop(session_id)
-        }));
+        app.set_lsp_starter(|_language, _root_path, session_id| LspHandle::noop(session_id));
         let active_id = app.lsp_session.as_ref().unwrap().id;
         let (lsp_tx, _lsp_rx) = mpsc::channel();
 

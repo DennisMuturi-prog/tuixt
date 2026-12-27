@@ -560,10 +560,20 @@ pub fn help_read_only_text() -> ReadOnlyText {
     builder.finish()
 }
 
+/// Content format for documentation rendered by [`format_doc_to_read_only`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DocFormat {
+    /// Literal plain text lines without Markdown parsing.
+    Plain,
+    /// Markdown with fenced code blocks, headings, and inline formatting.
+    Markdown,
+}
+
 /// Format raw plain-text or Markdown documentation into visible, styled
 /// read-only text.
 #[must_use]
-pub fn format_doc_to_read_only(raw: &str, is_markdown: bool) -> ReadOnlyText {
+pub fn format_doc_to_read_only(raw: &str, format: DocFormat) -> ReadOnlyText {
+    let is_markdown = format == DocFormat::Markdown;
     let text_style = doc_text_style();
     let code_line_style = doc_code_line_style();
     let heading_style = doc_heading_style();

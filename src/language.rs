@@ -109,26 +109,38 @@ impl Language {
         if let Some(lang) = Self::from_path(path.as_ref()) {
             return lang.display_label();
         }
-        match path
-            .as_ref()
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .map(str::to_ascii_lowercase)
-            .as_deref()
+        let Some(ext) = path.as_ref().extension().and_then(|ext| ext.to_str()) else {
+            return "PLAIN";
+        };
+        if ext.eq_ignore_ascii_case("toml") {
+            "TOML"
+        } else if ext.eq_ignore_ascii_case("md") {
+            "MARKDOWN"
+        } else if ext.eq_ignore_ascii_case("json") {
+            "JSON"
+        } else if ext.eq_ignore_ascii_case("js") || ext.eq_ignore_ascii_case("jsx") {
+            "JAVASCRIPT"
+        } else if ext.eq_ignore_ascii_case("ts") || ext.eq_ignore_ascii_case("tsx") {
+            "TYPESCRIPT"
+        } else if ext.eq_ignore_ascii_case("py") {
+            "PYTHON"
+        } else if ext.eq_ignore_ascii_case("go") {
+            "GO"
+        } else if ext.eq_ignore_ascii_case("sh")
+            || ext.eq_ignore_ascii_case("bash")
+            || ext.eq_ignore_ascii_case("zsh")
         {
-            Some("toml") => "TOML",
-            Some("md") => "MARKDOWN",
-            Some("json") => "JSON",
-            Some("js" | "jsx") => "JAVASCRIPT",
-            Some("ts" | "tsx") => "TYPESCRIPT",
-            Some("py") => "PYTHON",
-            Some("go") => "GO",
-            Some("sh" | "bash" | "zsh") => "SHELL",
-            Some("yaml" | "yml") => "YAML",
-            Some("html") => "HTML",
-            Some("css") => "CSS",
-            Some("txt") => "TEXT",
-            _ => "PLAIN",
+            "SHELL"
+        } else if ext.eq_ignore_ascii_case("yaml") || ext.eq_ignore_ascii_case("yml") {
+            "YAML"
+        } else if ext.eq_ignore_ascii_case("html") {
+            "HTML"
+        } else if ext.eq_ignore_ascii_case("css") {
+            "CSS"
+        } else if ext.eq_ignore_ascii_case("txt") {
+            "TEXT"
+        } else {
+            "PLAIN"
         }
     }
 
@@ -204,6 +216,15 @@ fn project_search_start(start_path: &Path) -> Option<PathBuf> {
     }
 }
 
+fn parent_dir(current: &Path) -> Option<PathBuf> {
+    match current.parent() {
+        Some(parent) if parent != current && !parent.as_os_str().is_empty() => {
+            Some(parent.to_path_buf())
+        }
+        _ => None,
+    }
+}
+
 /// Finds the enclosing Cargo workspace root or nearest `Cargo.toml` directory.
 #[must_use]
 pub fn find_rust_project_root(start_path: &Path) -> Option<PathBuf> {
@@ -224,12 +245,10 @@ pub fn find_rust_project_root(start_path: &Path) -> Option<PathBuf> {
             }
         }
 
-        match current.parent() {
-            Some(parent) if parent != current.as_path() && !parent.as_os_str().is_empty() => {
-                current = parent.to_path_buf();
-            }
-            _ => break,
-        }
+        let Some(parent) = parent_dir(&current) else {
+            break;
+        };
+        current = parent;
     }
 
     found_manifest_dir
@@ -250,12 +269,10 @@ pub fn find_c_project_root(start_path: &Path) -> Option<PathBuf> {
         }) {
             return Some(current);
         }
-        match current.parent() {
-            Some(parent) if parent != current.as_path() && !parent.as_os_str().is_empty() => {
-                current = parent.to_path_buf();
-            }
-            _ => break,
-        }
+        let Some(parent) = parent_dir(&current) else {
+            break;
+        };
+        current = parent;
     }
     None
 }
@@ -263,34 +280,7 @@ pub fn find_c_project_root(start_path: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(label: &str) -> Self {
-            static COUNTER: AtomicUsize = AtomicUsize::new(0);
-            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let dir = std::env::temp_dir().join(format!(
-                "tuixt_lang_test_{}_{}_{}",
-                std::process::id(),
-                label,
-                id
-            ));
-            std::fs::create_dir_all(&dir).expect("create temp test dir");
-            Self(dir)
-        }
-
-        fn path(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
+    use crate::fs::TempDir;
 
     #[test]
     fn language_from_path_and_display_label() {

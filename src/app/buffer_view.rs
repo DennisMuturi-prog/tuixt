@@ -1703,7 +1703,7 @@ mod tests {
 
         // Exit insert mode with an in-memory FS so autosave doesn't write to disk,
         // and scroll down 1 line: must visit line 25 ("line-24"), not line 49!
-        app.set_fs(Box::new(crate::fs::MemoryFs::new()));
+        app.set_fs(crate::fs::MemoryFs::new());
         press(&mut app, KeyCode::Esc);
         press(&mut app, KeyCode::Char('j'));
         assert_eq!(app.active_document().current_hard_line(), 25);
