@@ -1,6 +1,7 @@
-use std::sync::mpsc;
+use std::{collections::HashSet, sync::mpsc};
 
-use gen_lsp_types::{CodeActionProvider, DocumentFormattingProvider, TextEdit};
+use gen_lsp_types::{CodeActionProvider, CompletionItemKind, DocumentFormattingProvider, TextEdit};
+use ratatui::style::Color;
 
 use super::*;
 
@@ -110,12 +111,7 @@ fn lsp_document_lifecycle_and_completion_insertion() {
     app.active_view_mut().cursor.index = 19;
     app.active_document_mut().mode = Mode::Insert;
     app.request_completions(CompletionTriggerKind::Invoked, None);
-    assert!(matches!(
-        app.active_file().completion,
-        CompletionUiState::Pending {
-            triggered_by_char: false
-        }
-    ));
+    assert!(app.active_file().completion.is_pending());
     match lsp_rx.try_recv().unwrap() {
         ToLspMessage::Request { method, kind, .. } => {
             assert_eq!(method, "textDocument/completion");
@@ -124,39 +120,22 @@ fn lsp_document_lifecycle_and_completion_insertion() {
         _ => panic!("expected completion request"),
     }
 
-    app.active_file_mut().completion = CompletionUiState::Open(Box::new(CompletionState {
-        all_items: vec![
-            CompletionItem {
-                label: "println!".to_string(),
-                text_edit: Some(CompletionItemTextEdit::TextEdit(TextEdit::new(
-                    LspRange::new(LspPosition::new(1, 4), LspPosition::new(1, 7)),
-                    "println!".to_string(),
-                ))),
-                ..Default::default()
-            },
-            CompletionItem {
-                label: "panic!".to_string(),
-                ..Default::default()
-            },
-        ],
-        filtered_indices: vec![0, 1],
-        is_incomplete: false,
-        selected: 0,
-        scroll_offset: 0,
-        triggered_by_char: false,
-        doc_pane: default_completion_doc_pane(),
-        doc_focused: false,
-        doc_pane_gen: None,
-        pending_resolve_idx: None,
-        resolved_indices: HashSet::new(),
-
-        lowercase_filter_keys: Vec::new(),
-    }));
+    app.active_file_mut().completion.open_for_test(vec![
+        CompletionItem {
+            label: "println!".to_string(),
+            text_edit: Some(CompletionItemTextEdit::TextEdit(TextEdit::new(
+                LspRange::new(LspPosition::new(1, 4), LspPosition::new(1, 7)),
+                "println!".to_string(),
+            ))),
+            ..Default::default()
+        },
+        CompletionItem {
+            label: "panic!".to_string(),
+            ..Default::default()
+        },
+    ]);
     app.accept_selected_completion();
-    assert!(matches!(
-        app.active_file().completion,
-        CompletionUiState::Closed
-    ));
+    assert!(!app.active_file().completion.is_active());
 
     let mut text = String::new();
     app.active_buffer().tree().get_text(&mut text);
@@ -207,40 +186,23 @@ fn completion_state_machine_filters_locally_and_handles_incomplete() {
         }
         _ => panic!("expected Invoked completion request"),
     }
-    assert!(matches!(
-        app.active_file().completion,
-        CompletionUiState::Pending { .. }
-    ));
+    assert!(app.active_file().completion.is_pending());
 
     // 2. Server responds with is_incomplete: false -> Open
-    app.active_file_mut().completion = CompletionUiState::Open(Box::new(CompletionState {
-        all_items: vec![
-            CompletionItem {
-                label: "println!".to_string(),
-                ..Default::default()
-            },
-            CompletionItem {
-                label: "print!".to_string(),
-                ..Default::default()
-            },
-            CompletionItem {
-                label: "panic!".to_string(),
-                ..Default::default()
-            },
-        ],
-        filtered_indices: vec![0, 1, 2],
-        is_incomplete: false,
-        selected: 0,
-        scroll_offset: 0,
-        triggered_by_char: false,
-        doc_pane: default_completion_doc_pane(),
-        doc_focused: false,
-        doc_pane_gen: None,
-        pending_resolve_idx: None,
-        resolved_indices: HashSet::new(),
-
-        lowercase_filter_keys: Vec::new(),
-    }));
+    app.active_file_mut().completion.open_for_test(vec![
+        CompletionItem {
+            label: "println!".to_string(),
+            ..Default::default()
+        },
+        CompletionItem {
+            label: "print!".to_string(),
+            ..Default::default()
+        },
+        CompletionItem {
+            label: "panic!".to_string(),
+            ..Default::default()
+        },
+    ]);
 
     // 3. Typing 'r' while Open with is_incomplete: false -> filters locally, NO new request
     app.insert(app.active_view().cursor.index, "r");
@@ -253,16 +215,15 @@ fn completion_state_machine_filters_locally_and_handles_incomplete() {
         lsp_rx.try_recv().is_err(),
         "should not re-request when is_incomplete is false"
     );
-    if let CompletionUiState::Open(ref state) = app.active_file().completion {
-        assert_eq!(state.filtered_indices, vec![0, 1]); // println!, print! (panic! filtered out)
-    } else {
-        panic!("expected Open completion state");
-    }
+    assert_eq!(
+        app.active_file().completion.filtered_indices(),
+        Some([0, 1].as_slice())
+    ); // println!, print! (panic! filtered out)
 
     // 4. With is_incomplete: true -> typing 'i' fires TriggerForIncompleteCompletions (3)
-    if let CompletionUiState::Open(ref mut state) = app.active_file_mut().completion {
-        state.is_incomplete = true;
-    }
+    app.active_file_mut()
+        .completion
+        .set_incomplete_for_test(true);
     app.insert(app.active_view().cursor.index, "i");
     app.update_completion_after_char('i', "i");
     let _ = lsp_rx.try_recv().unwrap(); // didChange
@@ -1043,26 +1004,14 @@ fn completion_resolve_merges_docs_and_caches_result() {
         }),
         ..Default::default()
     });
-    app.active_file_mut().completion = CompletionUiState::Open(Box::new(CompletionState {
-        all_items: vec![CompletionItem {
+    app.active_file_mut()
+        .completion
+        .open_for_test(vec![CompletionItem {
             label: "println!".to_string(),
             kind: Some(CompletionItemKind::Function),
             data: Some(serde_json::json!({ "id": 1 })),
             ..Default::default()
-        }],
-        filtered_indices: vec![0],
-        is_incomplete: false,
-        selected: 0,
-        scroll_offset: 0,
-        triggered_by_char: false,
-        doc_pane: default_completion_doc_pane(),
-        doc_focused: false,
-        doc_pane_gen: None,
-        pending_resolve_idx: None,
-        resolved_indices: HashSet::new(),
-
-        lowercase_filter_keys: Vec::new(),
-    }));
+        }]);
 
     app.request_resolve_selected_completion();
     match lsp_rx.try_recv().unwrap() {
@@ -1083,20 +1032,19 @@ fn completion_resolve_merges_docs_and_caches_result() {
         ..Default::default()
     });
 
-    if let CompletionUiState::Open(ref state) = app.active_file().completion {
-        assert!(state.pending_resolve_idx.is_none());
-        assert!(state.resolved_indices.contains(&0));
-        assert_eq!(
-            state.all_items[0].detail.as_deref(),
-            Some("macro_rules! println")
-        );
-        assert!(state.all_items[0].documentation.is_some());
-        let text =
-            ui::documentation_to_read_only(state.all_items[0].documentation.as_ref().unwrap());
-        assert_eq!(text.text(), "Print\nPrints to stdout.\nprintln!(\"hi\");");
-    } else {
-        panic!("expected Open completion state");
-    }
+    assert!(app.active_file().completion.is_open());
+    assert!(app.active_file().completion.pending_resolve_idx().is_none());
+    assert!(
+        app.active_file()
+            .completion
+            .resolved_indices()
+            .is_some_and(|r| r.contains(&0))
+    );
+    let items = app.active_file().completion.items().unwrap();
+    assert_eq!(items[0].detail.as_deref(), Some("macro_rules! println"));
+    assert!(items[0].documentation.is_some());
+    let text = ui::documentation_to_read_only(items[0].documentation.as_ref().unwrap());
+    assert_eq!(text.text(), "Print\nPrints to stdout.\nprintln!(\"hi\");");
 
     // Calling again does not re-request cached item
     app.request_resolve_selected_completion();
@@ -1135,27 +1083,15 @@ fn draw_renders_loading_code_actions_and_completion_docs_panes() {
     // Completion list + docs pane
     app.active_file_mut().code_actions.close();
     app.active_document_mut().mode = Mode::Insert;
-    app.active_file_mut().completion = CompletionUiState::Open(Box::new(CompletionState {
-        all_items: vec![CompletionItem {
+    app.active_file_mut()
+        .completion
+        .open_for_test(vec![CompletionItem {
             label: "println!".to_string(),
             kind: Some(CompletionItemKind::Function),
             detail: Some("macro_rules!".to_string()),
             documentation: Some(Documentation::String("Writes to stdout.".to_string())),
             ..Default::default()
-        }],
-        filtered_indices: vec![0],
-        is_incomplete: false,
-        selected: 0,
-        scroll_offset: 0,
-        triggered_by_char: false,
-        doc_pane: default_completion_doc_pane(),
-        doc_focused: false,
-        doc_pane_gen: None,
-        pending_resolve_idx: None,
-        resolved_indices: HashSet::new(),
-
-        lowercase_filter_keys: Vec::new(),
-    }));
+        }]);
     terminal.draw(|f| app.draw(f)).unwrap();
     let buf_text: String = terminal
         .backend()
@@ -1179,8 +1115,9 @@ fn accepting_completion_applies_additional_text_edits_atomically() {
     let read_start = source.find("    read").unwrap() + 4;
     app.active_view_mut().cursor.index = read_start + 4;
     app.active_document_mut().mode = Mode::Insert;
-    app.active_file_mut().completion = CompletionUiState::Open(Box::new(CompletionState {
-        all_items: vec![CompletionItem {
+    app.active_file_mut()
+        .completion
+        .open_for_test(vec![CompletionItem {
             label: "read_to_string".to_string(),
             text_edit: Some(CompletionItemTextEdit::TextEdit(TextEdit::new(
                 LspRange::new(LspPosition::new(3, 4), LspPosition::new(3, 8)),
@@ -1191,20 +1128,7 @@ fn accepting_completion_applies_additional_text_edits_atomically() {
                 "use std::io::Read;\n".to_string(),
             )]),
             ..Default::default()
-        }],
-        filtered_indices: vec![0],
-        is_incomplete: false,
-        selected: 0,
-        scroll_offset: 0,
-        triggered_by_char: false,
-        doc_pane: default_completion_doc_pane(),
-        doc_focused: false,
-        doc_pane_gen: None,
-        pending_resolve_idx: None,
-        resolved_indices: HashSet::new(),
-
-        lowercase_filter_keys: Vec::new(),
-    }));
+        }]);
 
     app.accept_selected_completion();
     let mut text = String::new();
@@ -1240,46 +1164,32 @@ fn selecting_cached_completion_clears_stale_pending_resolve() {
         }),
         ..Default::default()
     });
-    app.active_file_mut().completion = CompletionUiState::Open(Box::new(CompletionState {
-        all_items: vec![
-            CompletionItem {
-                label: "unresolved".to_string(),
-                ..Default::default()
-            },
-            CompletionItem {
-                label: "cached".to_string(),
-                detail: Some("already known".to_string()),
-                documentation: Some(Documentation::String("docs".to_string())),
-                ..Default::default()
-            },
-        ],
-        filtered_indices: vec![0, 1],
-        is_incomplete: false,
-        selected: 0,
-        scroll_offset: 0,
-        triggered_by_char: false,
-        doc_pane: default_completion_doc_pane(),
-        doc_focused: false,
-        doc_pane_gen: None,
-        pending_resolve_idx: None,
-        resolved_indices: HashSet::new(),
-
-        lowercase_filter_keys: Vec::new(),
-    }));
+    app.active_file_mut().completion.open_for_test(vec![
+        CompletionItem {
+            label: "unresolved".to_string(),
+            ..Default::default()
+        },
+        CompletionItem {
+            label: "cached".to_string(),
+            detail: Some("already known".to_string()),
+            documentation: Some(Documentation::String("docs".to_string())),
+            ..Default::default()
+        },
+    ]);
 
     app.request_resolve_selected_completion();
     let _ = lsp_rx.try_recv().unwrap();
-    if let CompletionUiState::Open(ref mut state) = app.active_file_mut().completion {
-        state.selected = 1;
-    }
+    app.active_file_mut().completion.set_selected_for_test(1);
     app.request_resolve_selected_completion();
-    if let CompletionUiState::Open(ref state) = app.active_file().completion {
-        assert!(state.pending_resolve_idx.is_none());
-        assert!(state.resolved_indices.contains(&1));
-    } else {
-        panic!("expected Open completion state");
-    }
-    assert!(app.active_file().completion_resolve_started_at.is_none());
+    assert!(app.active_file().completion.is_open());
+    assert!(app.active_file().completion.pending_resolve_idx().is_none());
+    assert!(
+        app.active_file()
+            .completion
+            .resolved_indices()
+            .is_some_and(|r| r.contains(&1))
+    );
+    assert!(!app.active_file().completion.has_resolve_started_at());
     assert!(matches!(
         lsp_rx.try_recv().unwrap(),
         ToLspMessage::Cancel(LspRequestKind::CompletionResolve)
@@ -1417,9 +1327,9 @@ fn stale_lsp_completion_and_failure_events_are_ignored() {
     app.active_document_mut().compute_line_starts_with_no_wrap();
     app.active_document_mut().mode = Mode::Insert;
     app.active_view_mut().cursor.index = "fn main() {\n    p".len();
-    app.active_file_mut().completion = CompletionUiState::Pending {
-        triggered_by_char: false,
-    };
+    app.active_file_mut()
+        .completion
+        .begin_fetch(CompletionTriggerSource::Manual);
     app.pending_lsp_requests
         .insert(LspRequestKind::Completion, 10);
 
@@ -1433,10 +1343,7 @@ fn stale_lsp_completion_and_failure_events_are_ignored() {
         is_incomplete: false,
     }))
     .unwrap();
-    assert!(matches!(
-        app.active_file().completion,
-        CompletionUiState::Pending { .. }
-    ));
+    assert!(app.active_file().completion.is_pending());
 
     app.process_ui_event(UIEvent::Lsp(LspEvent::RequestFailed {
         token: 9,
@@ -1444,10 +1351,7 @@ fn stale_lsp_completion_and_failure_events_are_ignored() {
         message: "old failure".to_string(),
     }))
     .unwrap();
-    assert!(matches!(
-        app.active_file().completion,
-        CompletionUiState::Pending { .. }
-    ));
+    assert!(app.active_file().completion.is_pending());
     assert!(app.active_file().lsp_status_message.is_none());
 
     let fresh_items = vec![
@@ -1466,12 +1370,12 @@ fn stale_lsp_completion_and_failure_events_are_ignored() {
         is_incomplete: false,
     }))
     .unwrap();
-    if let CompletionUiState::Open(ref state) = app.active_file().completion {
-        assert_eq!(state.all_items.len(), 2);
-        assert_eq!(state.selected, 0);
-    } else {
-        panic!("expected fresh completion response to be accepted");
-    }
+    assert!(app.active_file().completion.is_open());
+    assert_eq!(
+        app.active_file().completion.items().map(<[_]>::len),
+        Some(2)
+    );
+    assert_eq!(app.active_file().completion.selected_index(), Some(0));
 }
 
 #[test]
@@ -1501,32 +1405,26 @@ fn completion_refresh_preserves_selection_and_does_not_mix_resolved_items() {
     };
     let mut resolved_a = overloaded_a.clone();
     resolved_a.detail = Some("resolved docs".to_string());
-    app.active_file_mut().completion = CompletionUiState::Open(Box::new(CompletionState {
-        all_items: vec![
+    let mut pane =
+        FloatingPane::new_read_only("Docs", crate::text::ReadOnlyText::new(""), 40, 10, true);
+    pane.view.cursor.index = 3;
+    pane.view.top_line = 2;
+    app.active_file_mut().completion.open_configured_for_test(
+        vec![
             CompletionItem {
                 label: "alpha".to_string(),
                 ..Default::default()
             },
             resolved_a,
         ],
-        filtered_indices: vec![0, 1],
-        is_incomplete: true,
-        selected: 1,
-        scroll_offset: 0,
-        triggered_by_char: false,
-        doc_pane: {
-            let mut pane = default_completion_doc_pane();
-            pane.view.cursor.index = 3;
-            pane.view.top_line = 2;
-            pane
-        },
-        doc_focused: false,
-        doc_pane_gen: None,
-        pending_resolve_idx: None,
-        resolved_indices: HashSet::from([1]),
-
-        lowercase_filter_keys: Vec::new(),
-    }));
+        1,
+        true,
+        false,
+        pane,
+    );
+    app.active_file_mut()
+        .completion
+        .set_resolved_indices_for_test(HashSet::from([1]));
     app.pending_lsp_requests
         .insert(LspRequestKind::Completion, 21);
     app.process_ui_event(UIEvent::Lsp(LspEvent::Completions {
@@ -1542,20 +1440,20 @@ fn completion_refresh_preserves_selection_and_does_not_mix_resolved_items() {
         is_incomplete: false,
     }))
     .unwrap();
-    if let CompletionUiState::Open(ref state) = app.active_file().completion {
-        assert_eq!(state.selected, 2);
-        assert_eq!(state.doc_pane.view.cursor.index, 3);
-        assert_eq!(state.doc_pane.view.top_line, 2);
-        assert!(
-            state.all_items[1].detail.is_none(),
-            "unresolved item with different data must not inherit another item's docs"
-        );
-        assert!(!state.resolved_indices.contains(&1));
-        assert_eq!(state.all_items[2].detail.as_deref(), Some("resolved docs"));
-        assert!(state.resolved_indices.contains(&2));
-    } else {
-        panic!("expected Open completion state");
-    }
+    assert!(app.active_file().completion.is_open());
+    assert_eq!(app.active_file().completion.selected_index(), Some(2));
+    let pane = app.active_file().completion.doc_pane().unwrap();
+    assert_eq!(pane.view.cursor.index, 3);
+    assert_eq!(pane.view.top_line, 2);
+    let items = app.active_file().completion.items().unwrap();
+    assert!(
+        items[1].detail.is_none(),
+        "unresolved item with different data must not inherit another item's docs"
+    );
+    let resolved = app.active_file().completion.resolved_indices().unwrap();
+    assert!(!resolved.contains(&1));
+    assert_eq!(items[2].detail.as_deref(), Some("resolved docs"));
+    assert!(resolved.contains(&2));
 }
 
 #[test]
@@ -1904,25 +1802,10 @@ fn highlight_markdown_and_completion_filter_caches_reuse_and_invalidate() {
             ..Default::default()
         },
     ];
-    let keys = App::completion_filter_keys(&items);
-    assert_eq!(keys, vec!["println".to_string(), "panic!".to_string()]);
-    assert_eq!(App::filter_completion_items(&items, &keys, "pr"), vec![0]);
-    let mut state = CompletionState {
-        all_items: items,
-        filtered_indices: vec![0, 1],
-        lowercase_filter_keys: Vec::new(),
-        is_incomplete: false,
-        selected: 0,
-        scroll_offset: 0,
-        triggered_by_char: false,
-        doc_pane: default_completion_doc_pane(),
-        doc_focused: false,
-        doc_pane_gen: None,
-        pending_resolve_idx: None,
-        resolved_indices: HashSet::new(),
-    };
-    state.ensure_filter_keys();
-    assert_eq!(state.lowercase_filter_keys, keys);
+    let mut session = CompletionSession::new();
+    session.open_for_test(items);
+    assert_eq!(session.refilter("pr"), CompletionEditOutcome::Refiltered);
+    assert_eq!(session.filtered_indices(), Some([0].as_slice()));
 }
 
 #[test]

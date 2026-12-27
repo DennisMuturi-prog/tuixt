@@ -115,11 +115,9 @@ impl App {
 
     pub(super) fn reset_active_transient_state(&mut self) {
         if let Some(doc) = self.documents.get_mut(self.active_document) {
-            doc.file.completion = CompletionUiState::Closed;
+            doc.file.completion.clear();
             doc.file.code_actions.close();
             doc.file.formatting_pending_version = None;
-            doc.file.completion_resolve_started_at = None;
-            doc.file.completion_popup_inner_width = None;
             doc.file.lsp_status_message = None;
             doc.pending_operator = None;
             doc.hover_popup = None;

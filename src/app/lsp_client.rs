@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::time::Instant;
 
 use gen_lsp_types::{
@@ -7,7 +6,7 @@ use gen_lsp_types::{
 };
 use lsp_server::Notification;
 
-use crate::scheduler::{DOC_LOADING_DELAY, SERVER_LOG_TTL};
+use crate::scheduler::SERVER_LOG_TTL;
 
 use super::*;
 
@@ -38,16 +37,7 @@ impl App {
         if self.documents.is_empty() || self.screen != Screen::Editor {
             return None;
         }
-        let CompletionUiState::Open(ref state) = self.active_file().completion else {
-            return None;
-        };
-        let &selected_idx = state.filtered_indices.get(state.selected)?;
-        if state.pending_resolve_idx != Some(selected_idx) {
-            return None;
-        }
-        let started = self.active_file().completion_resolve_started_at?;
-        let deadline = started + DOC_LOADING_DELAY;
-        (Instant::now() < deadline).then_some(deadline)
+        self.active_file().completion.loading_deadline()
     }
     pub(super) fn byte_offset_to_lsp_position(&self, byte_offset: usize) -> LspPosition {
         let tree = self.active_buffer().tree();
@@ -317,7 +307,11 @@ impl App {
         let Some(uri) = self.active_file().document_uri.clone() else {
             return;
         };
-        let triggered_by_char = trigger_character.is_some();
+        let source = if trigger_character.is_some() {
+            CompletionTriggerSource::Character
+        } else {
+            CompletionTriggerSource::Manual
+        };
         let position = self.byte_offset_to_lsp_position(self.active_view().cursor.index);
         let context = Some(CompletionContext {
             trigger_kind,
@@ -342,61 +336,15 @@ impl App {
         ) {
             return;
         }
-        if !matches!(self.active_file().completion, CompletionUiState::Open(_)) {
-            self.active_file_mut().completion = CompletionUiState::Pending { triggered_by_char };
-        }
+        self.active_file_mut().completion.begin_fetch(source);
     }
     pub(super) fn is_completion_trigger_char(&self, ch: char) -> bool {
-        let mut buf = [0u8; 4];
-        let s = ch.encode_utf8(&mut buf);
-        if let Some(ref caps) = self.server_capabilities
-            && let Some(ref provider) = caps.completion_provider
-            && let Some(ref triggers) = provider.trigger_characters
-        {
-            return triggers.iter().any(|t| t == s);
-        }
-        ch == '.' || ch == ':'
-    }
-    fn refilter_open_completion(&mut self, prefix: &str) -> bool {
-        let new_width = {
-            let CompletionUiState::Open(ref mut state) = self.active_file_mut().completion else {
-                return false;
-            };
-            state.ensure_filter_keys();
-            state.filtered_indices = Self::filter_completion_items(
-                &state.all_items,
-                &state.lowercase_filter_keys,
-                prefix,
-            );
-            state.selected = 0;
-            state.scroll_offset = 0;
-            state.doc_pane.reset_view();
-            state.doc_pane_gen = None;
-            state.doc_focused = false;
-            (!state.filtered_indices.is_empty()).then(|| {
-                Self::compute_completion_popup_inner_width(
-                    &state.all_items,
-                    &state.filtered_indices,
-                )
-            })
-        };
-        if let Some(width) = new_width {
-            self.active_file_mut().completion_popup_inner_width = Some(width);
-            true
-        } else {
-            self.close_completion();
-            false
-        }
-    }
-    fn finish_completion_resolve_without_request(&mut self, had_pending: bool) {
-        if had_pending {
-            self.pending_lsp_requests
-                .remove(&LspRequestKind::CompletionResolve);
-            if let Some(ref tx) = self.to_lsp_tx {
-                let _ = tx.send(ToLspMessage::Cancel(LspRequestKind::CompletionResolve));
-            }
-        }
-        self.active_file_mut().completion_resolve_started_at = None;
+        let server_triggers = self
+            .server_capabilities
+            .as_ref()
+            .and_then(|caps| caps.completion_provider.as_ref())
+            .and_then(|provider| provider.trigger_characters.as_deref());
+        CompletionSession::is_trigger_char(ch, server_triggers)
     }
     pub(super) fn update_completion_after_char(&mut self, value: char, encoded: &str) {
         if self.is_completion_trigger_char(value) {
@@ -411,49 +359,35 @@ impl App {
             self.close_completion();
             return;
         }
-        let prefix = self.identifier_prefix_at_cursor();
-        let (is_closed, request_incomplete, should_refilter) = match &self.active_file().completion
-        {
-            CompletionUiState::Closed => (true, false, false),
-            CompletionUiState::Pending { .. } => (false, false, false),
-            CompletionUiState::Open(state) => (false, state.is_incomplete, !state.is_incomplete),
-        };
-        let request_closed = is_closed
-            && self.to_lsp_tx.is_some()
-            && self.active_file().document_opened
-            && !self.is_cursor_in_comment_or_string();
-        if request_closed {
-            self.request_completions(CompletionTriggerKind::Invoked, None);
-        } else if request_incomplete {
-            self.request_completions(CompletionTriggerKind::TriggerForIncompleteCompletions, None);
-        } else if should_refilter && self.refilter_open_completion(&prefix) {
-            self.request_resolve_selected_completion();
+        if !self.active_file().completion.is_active() {
+            if self.to_lsp_tx.is_some()
+                && self.active_file().document_opened
+                && !self.is_cursor_in_comment_or_string()
+            {
+                self.request_completions(CompletionTriggerKind::Invoked, None);
+            }
+            return;
         }
+        let prefix = self.identifier_prefix_at_cursor();
+        let outcome = self.active_file_mut().completion.on_ident_char(&prefix);
+        self.apply_completion_edit_outcome(outcome);
     }
     pub(super) fn update_completion_after_backspace(&mut self) {
         let prefix = self.identifier_prefix_at_cursor();
-        let (should_close, request_incomplete, should_refilter) =
-            match &self.active_file().completion {
-                CompletionUiState::Closed => (false, false, false),
-                CompletionUiState::Pending { triggered_by_char } => {
-                    (prefix.is_empty() && !*triggered_by_char, false, false)
-                }
-                CompletionUiState::Open(state) => {
-                    if prefix.is_empty() && !state.triggered_by_char {
-                        (true, false, false)
-                    } else if state.is_incomplete {
-                        (false, true, false)
-                    } else {
-                        (false, false, true)
-                    }
-                }
-            };
-        if should_close {
-            self.close_completion();
-        } else if request_incomplete {
-            self.request_completions(CompletionTriggerKind::TriggerForIncompleteCompletions, None);
-        } else if should_refilter && self.refilter_open_completion(&prefix) {
-            self.request_resolve_selected_completion();
+        let outcome = self.active_file_mut().completion.on_backspace(&prefix);
+        self.apply_completion_edit_outcome(outcome);
+    }
+    fn apply_completion_edit_outcome(&mut self, outcome: CompletionEditOutcome) {
+        match outcome {
+            CompletionEditOutcome::None => {}
+            CompletionEditOutcome::Refiltered => self.request_resolve_selected_completion(),
+            CompletionEditOutcome::RequestIncomplete => {
+                self.request_completions(
+                    CompletionTriggerKind::TriggerForIncompleteCompletions,
+                    None,
+                );
+            }
+            CompletionEditOutcome::Close(cancels) => self.reconcile_completion_cancels(cancels),
         }
     }
     pub(super) fn completion_resolve_supported(&self) -> bool {
@@ -467,109 +401,41 @@ impl App {
         if !self.completion_resolve_supported() || self.to_lsp_tx.is_none() {
             return;
         }
-        enum ResolvePlan {
-            None,
-            CancelOnly {
-                had_pending: bool,
-            },
-            Request {
-                item_idx: usize,
-                params: serde_json::Value,
-            },
-        }
-        let plan = {
-            let CompletionUiState::Open(ref mut state) = self.active_file_mut().completion else {
-                return;
-            };
-            let Some(&item_idx) = state.filtered_indices.get(state.selected) else {
-                return;
-            };
-            if state.pending_resolve_idx == Some(item_idx) {
-                ResolvePlan::None
-            } else if state.resolved_indices.contains(&item_idx) {
-                ResolvePlan::CancelOnly {
-                    had_pending: state.pending_resolve_idx.take().is_some(),
-                }
-            } else {
-                let Some(item) = state.all_items.get(item_idx) else {
-                    return;
-                };
-                if item.documentation.is_some() && item.detail.is_some() {
-                    state.resolved_indices.insert(item_idx);
-                    ResolvePlan::CancelOnly {
-                        had_pending: state.pending_resolve_idx.take().is_some(),
-                    }
-                } else if let Ok(params) = serde_json::to_value(item) {
-                    ResolvePlan::Request { item_idx, params }
-                } else {
-                    ResolvePlan::None
-                }
+        match self.active_file_mut().completion.plan_resolve_selected() {
+            CompletionResolvePlan::None => {}
+            CompletionResolvePlan::ClearTimer => {
+                self.active_file_mut()
+                    .completion
+                    .finish_resolve_without_request();
             }
-        };
-        match plan {
-            ResolvePlan::None => {}
-            ResolvePlan::CancelOnly { had_pending } => {
-                self.finish_completion_resolve_without_request(had_pending);
+            CompletionResolvePlan::CancelPending => {
+                self.pending_lsp_requests
+                    .remove(&LspRequestKind::CompletionResolve);
+                if let Some(ref tx) = self.to_lsp_tx {
+                    let _ = tx.send(ToLspMessage::Cancel(LspRequestKind::CompletionResolve));
+                }
+                self.active_file_mut()
+                    .completion
+                    .finish_resolve_without_request();
             }
-            ResolvePlan::Request { item_idx, params } => {
+            CompletionResolvePlan::Request { item_idx, params } => {
                 if !self.send_lsp_request(
                     "completionItem/resolve",
                     params,
                     LspRequestKind::CompletionResolve,
                 ) {
-                    if let CompletionUiState::Open(ref mut state) =
-                        self.active_file_mut().completion
-                    {
-                        state.pending_resolve_idx = None;
-                    }
-                    self.active_file_mut().completion_resolve_started_at = None;
+                    self.active_file_mut().completion.abort_resolve();
                     return;
                 }
-                if let CompletionUiState::Open(ref mut state) = self.active_file_mut().completion {
-                    state.pending_resolve_idx = Some(item_idx);
-                }
-                self.active_file_mut().completion_resolve_started_at = Some(Instant::now());
+                self.active_file_mut().completion.begin_resolve(item_idx);
             }
         }
     }
     pub(super) fn handle_lsp_completion_item_resolved(&mut self, resolved: CompletionItem) -> bool {
-        let doc = &mut self.documents[self.active_document];
-        let had_visible_loading = doc
+        self.documents[self.active_document]
             .file
-            .completion_resolve_started_at
-            .is_some_and(|started| started.elapsed() >= DOC_LOADING_DELAY);
-        let CompletionUiState::Open(ref mut state) = doc.file.completion else {
-            return false;
-        };
-        let Some(item_idx) = state.pending_resolve_idx.take() else {
-            return false;
-        };
-        doc.file.completion_resolve_started_at = None;
-        let Some(item) = state.all_items.get_mut(item_idx) else {
-            return had_visible_loading;
-        };
-        if item.label != resolved.label {
-            return had_visible_loading;
-        }
-        let mut changed = had_visible_loading;
-        if resolved.documentation.is_some() {
-            item.documentation = resolved.documentation;
-            changed = true;
-        }
-        if resolved.detail.is_some() {
-            item.detail = resolved.detail;
-            changed = true;
-        }
-        if resolved.label_details.is_some() {
-            item.label_details = resolved.label_details;
-            changed = true;
-        }
-        if resolved.additional_text_edits.is_some() {
-            item.additional_text_edits = resolved.additional_text_edits;
-            changed = true;
-        }
-        state.resolved_indices.insert(item_idx);
-        changed
+            .completion
+            .on_item_resolved(resolved)
     }
     pub(super) fn is_cursor_in_comment_or_string(&mut self) -> bool {
         let doc = &mut self.documents[self.active_document];
@@ -578,94 +444,6 @@ impl App {
         };
         let cursor_index = doc.view.cursor.index;
         syntax.is_in_comment_or_string(doc.buffer.text(), cursor_index)
-    }
-    pub(super) fn completion_item_matches(
-        item: &CompletionItem,
-        prev_item: &CompletionItem,
-    ) -> bool {
-        if item.label != prev_item.label || item.kind != prev_item.kind {
-            return false;
-        }
-        match (&item.data, &prev_item.data) {
-            (Some(a), Some(b)) => a == b,
-            (None, None) => match (&item.detail, &prev_item.detail) {
-                (Some(a), Some(b)) => a == b,
-                (None, None) => {
-                    item.filter_text == prev_item.filter_text
-                        && item.insert_text == prev_item.insert_text
-                        && item.text_edit == prev_item.text_edit
-                }
-                _ => false,
-            },
-            _ => false,
-        }
-    }
-    pub(super) fn completion_filter_keys(items: &[CompletionItem]) -> Vec<String> {
-        items
-            .iter()
-            .map(|item| {
-                item.filter_text
-                    .as_deref()
-                    .unwrap_or(&item.label)
-                    .to_lowercase()
-            })
-            .collect()
-    }
-    pub(super) fn filter_completion_items(
-        items: &[CompletionItem],
-        lowercase_keys: &[String],
-        prefix: &str,
-    ) -> Vec<usize> {
-        if prefix.is_empty() {
-            return (0..items.len()).collect();
-        }
-        let needle: Vec<char> = prefix.chars().flat_map(|c| c.to_lowercase()).collect();
-        let mut prefix_matches = Vec::new();
-        let mut fuzzy_matches = Vec::new();
-
-        for (idx, item) in items.iter().enumerate() {
-            let text: Cow<'_, str> = match lowercase_keys.get(idx) {
-                Some(key) => Cow::Borrowed(key.as_str()),
-                None => Cow::Owned(
-                    item.filter_text
-                        .as_deref()
-                        .unwrap_or(&item.label)
-                        .to_lowercase(),
-                ),
-            };
-            let mut chars = text.chars();
-            let starts_with = needle
-                .iter()
-                .all(|&expected| chars.next() == Some(expected));
-            if starts_with {
-                prefix_matches.push(idx);
-            } else if Self::is_subsequence_lower(&needle, &text) {
-                fuzzy_matches.push(idx);
-            }
-        }
-
-        prefix_matches.extend(fuzzy_matches);
-        prefix_matches
-    }
-    pub(super) fn is_subsequence_lower(needle: &[char], text: &str) -> bool {
-        let mut n_idx = 0;
-        for ch in text.chars() {
-            if n_idx < needle.len() && ch == needle[n_idx] {
-                n_idx += 1;
-            }
-        }
-        n_idx == needle.len()
-    }
-    fn trailing_identifier(before: &str) -> &str {
-        let mut start = before.len();
-        for (idx, ch) in before.char_indices().rev() {
-            if ch.is_alphanumeric() || ch == '_' {
-                start = idx;
-            } else {
-                break;
-            }
-        }
-        &before[start..]
     }
     pub(super) fn identifier_prefix_at_cursor(&self) -> String {
         let cursor = self.active_view().cursor.index;
@@ -676,13 +454,13 @@ impl App {
         let buf_start = vp.buffer_start_index;
         if cursor > buf_start && cursor <= buf_start + vp.window_text.len() {
             let rel = vp.window_text.floor_char_boundary(cursor - buf_start);
-            return Self::trailing_identifier(&vp.window_text[..rel]).to_string();
+            return completion::trailing_identifier(&vp.window_text[..rel]).to_string();
         }
         let tree = self.active_buffer().tree();
         let (_, line_start) = tree.get_line_and_offset_at(cursor);
         let mut before = String::new();
         tree.get_sub_text(&mut before, line_start, cursor.saturating_sub(line_start));
-        Self::trailing_identifier(&before).to_string()
+        completion::trailing_identifier(&before).to_string()
     }
     pub(super) fn push_server_log(&mut self, mut log: ServerLog) {
         const MAX_SERVER_LOGS: usize = 100;
@@ -724,26 +502,19 @@ impl App {
             .remove(&LspRequestKind::Completion);
         self.pending_lsp_requests
             .remove(&LspRequestKind::CompletionResolve);
-        self.active_file_mut().completion = CompletionUiState::Closed;
-        self.active_file_mut().completion_resolve_started_at = None;
-        self.active_file_mut().completion_popup_inner_width = None;
+        self.active_file_mut().completion.clear();
     }
-    pub(super) fn close_completion(&mut self) {
+    pub(super) fn reconcile_completion_cancels(&mut self, cancels: CompletionCancels) {
         let cancel_completion = self
             .pending_lsp_requests
             .remove(&LspRequestKind::Completion)
-            .is_some();
+            .is_some()
+            || cancels.completion();
         let cancel_resolve = self
             .pending_lsp_requests
             .remove(&LspRequestKind::CompletionResolve)
             .is_some()
-            || matches!(
-                &self.active_file().completion,
-                CompletionUiState::Open(state) if state.pending_resolve_idx.is_some()
-            );
-        self.active_file_mut().completion = CompletionUiState::Closed;
-        self.active_file_mut().completion_resolve_started_at = None;
-        self.active_file_mut().completion_popup_inner_width = None;
+            || cancels.resolve();
         if let Some(ref tx) = self.to_lsp_tx {
             if cancel_completion {
                 let _ = tx.send(ToLspMessage::Cancel(LspRequestKind::Completion));
@@ -752,6 +523,10 @@ impl App {
                 let _ = tx.send(ToLspMessage::Cancel(LspRequestKind::CompletionResolve));
             }
         }
+    }
+    pub(super) fn close_completion(&mut self) {
+        let cancels = self.active_file_mut().completion.close();
+        self.reconcile_completion_cancels(cancels);
     }
     pub(super) fn allocate_lsp_request_token(&mut self) -> u64 {
         self.next_lsp_request_token = self.next_lsp_request_token.wrapping_add(1).max(1);
@@ -1647,6 +1422,8 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scheduler::DOC_LOADING_DELAY;
+    use std::collections::HashSet;
     use std::sync::mpsc;
     use std::time::Duration;
 
@@ -2035,8 +1812,8 @@ mod tests {
         });
         let mut resolved = HashSet::new();
         resolved.insert(0);
-        app.active_file_mut().completion = CompletionUiState::Open(Box::new(CompletionState {
-            all_items: vec![
+        app.active_file_mut().completion.open_configured_for_test(
+            vec![
                 CompletionItem {
                     label: "already_resolved".to_string(),
                     ..Default::default()
@@ -2046,18 +1823,14 @@ mod tests {
                     ..Default::default()
                 },
             ],
-            filtered_indices: vec![0, 1],
-            is_incomplete: false,
-            selected: 1,
-            scroll_offset: 0,
-            triggered_by_char: false,
-            doc_pane: default_completion_doc_pane(),
-            doc_focused: false,
-            doc_pane_gen: None,
-            pending_resolve_idx: None,
-            resolved_indices: resolved,
-            lowercase_filter_keys: Vec::new(),
-        }));
+            1,
+            false,
+            false,
+            FloatingPane::new_read_only("Docs", crate::text::ReadOnlyText::new(""), 40, 10, true),
+        );
+        app.active_file_mut()
+            .completion
+            .set_resolved_indices_for_test(resolved);
 
         // Start resolving item 1, then move back to already-resolved item 0.
         app.request_resolve_selected_completion();
@@ -2068,17 +1841,11 @@ mod tests {
                 ..
             }
         ));
-        if let CompletionUiState::Open(ref mut state) = app.active_file_mut().completion {
-            assert_eq!(state.pending_resolve_idx, Some(1));
-            state.selected = 0;
-        }
+        assert_eq!(app.active_file().completion.pending_resolve_idx(), Some(1));
+        app.active_file_mut().completion.set_selected_for_test(0);
         app.request_resolve_selected_completion();
-        if let CompletionUiState::Open(ref state) = app.active_file().completion {
-            assert!(state.pending_resolve_idx.is_none());
-        } else {
-            panic!("expected open completion state");
-        }
-        assert!(app.active_file().completion_resolve_started_at.is_none());
+        assert!(app.active_file().completion.pending_resolve_idx().is_none());
+        assert!(!app.active_file().completion.has_resolve_started_at());
         assert!(
             !app.pending_lsp_requests
                 .contains_key(&LspRequestKind::CompletionResolve)
@@ -2089,29 +1856,31 @@ mod tests {
         ));
 
         // Now resolve item 1 again and return a mismatched label after loading delay.
-        if let CompletionUiState::Open(ref mut state) = app.active_file_mut().completion {
-            state.selected = 1;
-        }
+        app.active_file_mut().completion.set_selected_for_test(1);
         app.request_resolve_selected_completion();
         let _ = lsp_rx.try_recv().unwrap();
-        app.active_file_mut().completion_resolve_started_at = Some(
-            Instant::now()
-                .checked_sub(DOC_LOADING_DELAY + Duration::from_millis(10))
-                .expect("clock uptime >= DOC_LOADING_DELAY"),
-        );
+        app.active_file_mut()
+            .completion
+            .set_resolve_started_at_for_test(Some(
+                Instant::now()
+                    .checked_sub(DOC_LOADING_DELAY + Duration::from_millis(10))
+                    .expect("clock uptime >= DOC_LOADING_DELAY"),
+            ));
 
         let changed = app.handle_lsp_completion_item_resolved(CompletionItem {
             label: "wrong_label".to_string(),
             ..Default::default()
         });
         assert!(changed);
-        assert!(app.active_file().completion_resolve_started_at.is_none());
-        if let CompletionUiState::Open(ref state) = app.active_file().completion {
-            assert!(state.pending_resolve_idx.is_none());
-            assert!(!state.resolved_indices.contains(&1));
-        } else {
-            panic!("expected open completion state");
-        }
+        assert!(!app.active_file().completion.has_resolve_started_at());
+        assert!(app.active_file().completion.is_open());
+        assert!(app.active_file().completion.pending_resolve_idx().is_none());
+        assert!(
+            app.active_file()
+                .completion
+                .resolved_indices()
+                .is_some_and(|r| !r.contains(&1))
+        );
     }
 
     #[test]
@@ -2253,10 +2022,7 @@ mod tests {
 
         // Completion request on closed channel must not stick in Pending.
         app.request_completions(CompletionTriggerKind::Invoked, None);
-        assert!(matches!(
-            app.active_file().completion,
-            CompletionUiState::Closed
-        ));
+        assert!(!app.active_file().completion.is_active());
         assert!(
             !app.pending_lsp_requests
                 .contains_key(&LspRequestKind::Completion)
@@ -2270,30 +2036,16 @@ mod tests {
         );
 
         // Completion resolve on closed channel must not set pending_resolve_idx.
-        app.active_file_mut().completion = CompletionUiState::Open(Box::new(CompletionState {
-            all_items: vec![CompletionItem {
+        app.active_file_mut()
+            .completion
+            .open_for_test(vec![CompletionItem {
                 label: "item".to_string(),
                 ..Default::default()
-            }],
-            filtered_indices: vec![0],
-            is_incomplete: false,
-            selected: 0,
-            scroll_offset: 0,
-            triggered_by_char: false,
-            doc_pane: default_completion_doc_pane(),
-            doc_focused: false,
-            doc_pane_gen: None,
-            pending_resolve_idx: None,
-            resolved_indices: HashSet::new(),
-            lowercase_filter_keys: Vec::new(),
-        }));
+            }]);
         app.request_resolve_selected_completion();
-        if let CompletionUiState::Open(ref state) = app.active_file().completion {
-            assert!(state.pending_resolve_idx.is_none());
-        } else {
-            panic!("expected open completion state");
-        }
-        assert!(app.active_file().completion_resolve_started_at.is_none());
+        assert!(app.active_file().completion.is_open());
+        assert!(app.active_file().completion.pending_resolve_idx().is_none());
+        assert!(!app.active_file().completion.has_resolve_started_at());
         assert!(
             !app.pending_lsp_requests
                 .contains_key(&LspRequestKind::CompletionResolve)
@@ -2365,24 +2117,36 @@ mod tests {
     }
 
     #[test]
-    fn filter_completion_items_matches_uppercase_when_lowercase_keys_empty() {
-        let items = vec![
-            CompletionItem {
-                label: "MyStruct".to_string(),
-                ..Default::default()
-            },
-            CompletionItem {
-                label: "FooBarBaz".to_string(),
-                ..Default::default()
-            },
-            CompletionItem {
-                label: "unrelated".to_string(),
-                ..Default::default()
-            },
-        ];
-        assert_eq!(App::filter_completion_items(&items, &[], "mys"), vec![0]);
-        assert_eq!(App::filter_completion_items(&items, &[], "fbb"), vec![1]);
-        assert!(App::filter_completion_items(&items, &[], "zzz").is_empty());
+    fn completion_session_filters_mixed_case_and_fuzzy() {
+        let mut session = CompletionSession::new();
+        session.begin_fetch(CompletionTriggerSource::Manual);
+        session.on_items_received(
+            vec![
+                CompletionItem {
+                    label: "MyStruct".to_string(),
+                    ..Default::default()
+                },
+                CompletionItem {
+                    label: "FooBarBaz".to_string(),
+                    ..Default::default()
+                },
+                CompletionItem {
+                    label: "unrelated".to_string(),
+                    ..Default::default()
+                },
+            ],
+            false,
+            "",
+            Mode::Insert,
+        );
+        assert_eq!(session.refilter("mys"), CompletionEditOutcome::Refiltered);
+        assert_eq!(session.filtered_indices(), Some([0].as_slice()));
+        assert_eq!(session.refilter("fbb"), CompletionEditOutcome::Refiltered);
+        assert_eq!(session.filtered_indices(), Some([1].as_slice()));
+        assert_eq!(
+            session.refilter("zzz"),
+            CompletionEditOutcome::Close(CompletionCancels::NONE)
+        );
     }
 
     #[test]

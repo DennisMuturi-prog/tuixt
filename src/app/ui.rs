@@ -6,13 +6,11 @@ use ratatui::{
     prelude::Rect,
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, BorderType, Borders, Clear, List, ListItem, Paragraph, Wrap},
+    widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap},
 };
-use unicode_truncate::UnicodeTruncateStr;
 
 use crate::{
     render::decorations::{SweepScratch, sweep_local_spans},
-    scheduler::DOC_LOADING_DELAY,
     text::{fast_str_width, fast_unicode_truncate, fast_unicode_truncate_start},
 };
 
@@ -31,12 +29,6 @@ pub(super) const HELP_MAX_HEIGHT: usize = 30;
 pub(super) enum CursorVisibility {
     Visible,
     Hidden,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum DocLoadingState {
-    Idle,
-    Loading,
 }
 
 struct ConfirmDialog<'a> {
@@ -265,36 +257,6 @@ fn wrapped_line_count(text: &str, max_width: usize) -> usize {
     rows
 }
 
-/// Finds the byte boundary in `label` whose `.to_lowercase()` expansion matches
-/// `prefix_lower` exactly, handling non-1:1 Unicode case folding (such as `'İ'`).
-fn prefix_highlight_split_byte(label: &str, prefix_lower: &str) -> Option<usize> {
-    if prefix_lower.is_empty() {
-        return None;
-    }
-    let target = prefix_lower.as_bytes();
-    let mut matched = 0usize;
-    let mut buf = [0u8; 4];
-    for (byte_idx, ch) in label.char_indices() {
-        if matched == target.len() {
-            return Some(byte_idx);
-        }
-        for lower_ch in ch.to_lowercase() {
-            let encoded = lower_ch.encode_utf8(&mut buf).as_bytes();
-            if matched + encoded.len() > target.len()
-                || &target[matched..matched + encoded.len()] != encoded
-            {
-                return None;
-            }
-            matched += encoded.len();
-        }
-    }
-    if matched == target.len() {
-        Some(label.len())
-    } else {
-        None
-    }
-}
-
 struct EditorLayout {
     top: Rect,
     explorer: Option<Rect>,
@@ -311,7 +273,7 @@ pub(super) struct PreparedFrame {
     completion_doc_rect: Option<Rect>,
 }
 
-fn documentation_parts(doc: &Documentation) -> (&str, crate::render::DocFormat) {
+pub(super) fn documentation_parts(doc: &Documentation) -> (&str, crate::render::DocFormat) {
     match doc {
         Documentation::String(s) => (s.as_str(), crate::render::DocFormat::Plain),
         Documentation::MarkupContent(mc) => (
@@ -332,7 +294,7 @@ pub(super) fn documentation_to_read_only(doc: &Documentation) -> crate::text::Re
     crate::render::decorations::format_doc_to_read_only(raw, format)
 }
 
-fn formatted_doc_text_cached_in(
+pub(super) fn formatted_doc_text_cached_in(
     doc_lines_cache: &mut Option<DocLinesCache>,
     doc: &Documentation,
 ) -> Rc<crate::text::ReadOnlyText> {
@@ -354,110 +316,7 @@ fn formatted_doc_text_cached_in(
     text
 }
 
-fn cached_completion_doc_entry_in(
-    doc_lines_cache: &mut Option<DocLinesCache>,
-    completion_doc_cache: &mut Option<file_state::CompletionDocCacheEntry>,
-    next_generation: &mut u64,
-    item: &CompletionItem,
-    loading_state: DocLoadingState,
-    inner_width: usize,
-) -> (Rc<crate::text::ReadOnlyText>, u64) {
-    let show_loading = loading_state == DocLoadingState::Loading;
-    let (badge, badge_color) = App::completion_kind_badge(item.kind);
-    let doc_key = item.documentation.as_ref().map(documentation_parts);
-    if let Some(entry) = completion_doc_cache.as_ref() {
-        let k = &entry.key;
-        let doc_matches = match (&k.doc, doc_key) {
-            (None, None) => true,
-            (Some((cached_raw, cached_md)), Some((raw, md))) => {
-                cached_raw.as_str() == raw && *cached_md == md
-            }
-            _ => false,
-        };
-        if k.badge == badge
-            && k.badge_color == badge_color
-            && k.label == item.label
-            && k.detail == item.detail
-            && doc_matches
-            && k.show_loading == show_loading
-            && k.inner_width == inner_width
-        {
-            return (Rc::clone(&entry.text), entry.generation);
-        }
-    }
-    let formatted_doc = item
-        .documentation
-        .as_ref()
-        .map(|doc| formatted_doc_text_cached_in(doc_lines_cache, doc));
-    let text = Rc::new(App::build_completion_doc_buffer_with_formatted(
-        item,
-        formatted_doc.as_deref(),
-        loading_state,
-        inner_width,
-    ));
-    let generation = *next_generation;
-    *next_generation = next_generation.wrapping_add(1).max(1);
-    *completion_doc_cache = Some(file_state::CompletionDocCacheEntry {
-        key: file_state::CompletionDocCacheKey {
-            badge,
-            badge_color,
-            label: item.label.clone(),
-            detail: item.detail.clone(),
-            doc: doc_key.map(|(raw, md)| (raw.to_string(), md)),
-            show_loading,
-            inner_width,
-        },
-        text: Rc::clone(&text),
-        generation,
-    });
-    (text, generation)
-}
-
 impl App {
-    pub(super) fn sync_active_completion_doc_pane(
-        &mut self,
-        inner_width: usize,
-        inner_height: usize,
-    ) -> bool {
-        let file = self.active_file_mut();
-        let CompletionUiState::Open(ref mut completion) = file.completion else {
-            return false;
-        };
-        let Some(&item_idx) = completion.filtered_indices.get(completion.selected) else {
-            return false;
-        };
-        let Some(item) = completion.all_items.get(item_idx) else {
-            return false;
-        };
-        let is_resolving = completion.pending_resolve_idx == Some(item_idx);
-        let show_loading = is_resolving
-            && file
-                .completion_resolve_started_at
-                .is_some_and(|started| started.elapsed() >= DOC_LOADING_DELAY);
-        if item.documentation.is_none() && item.detail.is_none() && !show_loading {
-            return false;
-        }
-        let loading_state = if show_loading {
-            DocLoadingState::Loading
-        } else {
-            DocLoadingState::Idle
-        };
-        let (text, generation) = cached_completion_doc_entry_in(
-            &mut file.doc_lines_cache,
-            &mut file.completion_doc_cache,
-            &mut file.next_completion_doc_gen,
-            item,
-            loading_state,
-            inner_width,
-        );
-        if completion.doc_pane_gen != Some(generation) {
-            completion.doc_pane.set_read_only_text((*text).clone());
-            completion.doc_pane_gen = Some(generation);
-        }
-        completion.doc_pane.resize(inner_width, inner_height);
-        true
-    }
-
     pub(super) fn draw_synchronized(&mut self, terminal: &mut DefaultTerminal) -> io::Result<()> {
         let desired_cursor_style = self.desired_cursor_style();
         let sync_cursor = self.last_cursor_style != Some(desired_cursor_style);
@@ -565,121 +424,11 @@ impl App {
         Rect::new(x, y, popup_width, popup_height)
     }
 
-    fn completion_popup_rect(&self, area: Rect, text_area: Rect) -> Option<Rect> {
-        if area.width == 0 || area.height == 0 {
-            return None;
-        }
-        let CompletionUiState::Open(ref completion) = self.active_file().completion else {
-            return None;
-        };
-        if completion.filtered_indices.is_empty() {
-            return None;
-        }
-        const MAX_VISIBLE: usize = 10;
-        let visible_count = completion.filtered_indices.len().min(MAX_VISIBLE);
-        let popup_height = u16::try_from(visible_count.saturating_add(2))
-            .unwrap_or(u16::MAX)
-            .min(area.height);
-
-        let max_inner_width = u16::try_from(
-            self.active_file()
-                .completion_popup_inner_width
-                .unwrap_or_else(|| {
-                    completion
-                        .filtered_indices
-                        .iter()
-                        .skip(completion.scroll_offset)
-                        .take(visible_count)
-                        .filter_map(|&idx| completion.all_items.get(idx))
-                        .map(Self::completion_item_inner_width)
-                        .max()
-                        .unwrap_or(18)
-                        .clamp(22, 62)
-                }),
-        )
-        .unwrap_or(u16::MAX);
-        let popup_width = max_inner_width.saturating_add(2).min(area.width);
-
-        let cursor_x = text_area.x.saturating_add(
-            u16::try_from(self.active_viewport().column_number).unwrap_or(u16::MAX),
-        );
-        let cursor_y = text_area
-            .y
-            .saturating_add(u16::try_from(self.active_viewport().row_number).unwrap_or(u16::MAX));
-
-        let area_right = area.x.saturating_add(area.width);
-        let area_bottom = area.y.saturating_add(area.height);
-        let max_x = area_right.saturating_sub(popup_width);
-        let max_y = area_bottom.saturating_sub(popup_height);
-        let x = cursor_x.clamp(area.x, max_x);
-        let raw_y = if cursor_y.saturating_add(1).saturating_add(popup_height) <= area_bottom {
-            cursor_y.saturating_add(1)
-        } else {
-            cursor_y.saturating_sub(popup_height)
-        };
-        let y = raw_y.clamp(area.y, max_y);
-
-        Some(Rect::new(x, y, popup_width, popup_height))
-    }
-
-    fn completion_doc_rect(area: Rect, popup_rect: Rect) -> Option<Rect> {
-        let area_right = area.x + area.width;
-        let area_bottom = area.y + area.height;
-        let space_right = area_right.saturating_sub(popup_rect.x + popup_rect.width);
-        let space_left = popup_rect.x.saturating_sub(area.x);
-        let space_below = area_bottom.saturating_sub(popup_rect.y + popup_rect.height);
-        let space_above = popup_rect.y.saturating_sub(area.y);
-
-        if space_right >= 28 {
-            let width = space_right.min(54);
-            let height = (area_bottom.saturating_sub(popup_rect.y)).min(18).max(
-                popup_rect
-                    .height
-                    .min(area_bottom.saturating_sub(popup_rect.y)),
-            );
-            Some(Rect::new(
-                popup_rect.x + popup_rect.width,
-                popup_rect.y,
-                width,
-                height,
-            ))
-        } else if space_left >= 28 {
-            let width = space_left.min(54);
-            let height = (area_bottom.saturating_sub(popup_rect.y)).min(18).max(
-                popup_rect
-                    .height
-                    .min(area_bottom.saturating_sub(popup_rect.y)),
-            );
-            Some(Rect::new(
-                popup_rect.x.saturating_sub(width),
-                popup_rect.y,
-                width,
-                height,
-            ))
-        } else if space_below >= 5 {
-            let height = space_below.min(10);
-            Some(Rect::new(
-                popup_rect.x,
-                popup_rect.y + popup_rect.height,
-                popup_rect
-                    .width
-                    .max(36)
-                    .min(area_right.saturating_sub(popup_rect.x)),
-                height,
-            ))
-        } else if space_above >= 5 {
-            let height = space_above.min(10);
-            Some(Rect::new(
-                popup_rect.x,
-                popup_rect.y.saturating_sub(height),
-                popup_rect
-                    .width
-                    .max(36)
-                    .min(area_right.saturating_sub(popup_rect.x)),
-                height,
-            ))
-        } else {
-            None
+    fn completion_anchor(&self, text_area: Rect) -> CompletionAnchor {
+        CompletionAnchor {
+            text_area,
+            cursor_col: self.active_viewport().column_number,
+            cursor_row: self.active_viewport().row_number,
         }
     }
 
@@ -725,17 +474,14 @@ impl App {
             );
         }
 
-        let mut completion_doc_rect = None;
-        if self.completion_popup_visible()
-            && let Some(popup_rect) = self.completion_popup_rect(area, layout.text)
-            && let Some(doc_rect) = Self::completion_doc_rect(area, popup_rect)
-        {
-            let inner_width = doc_rect.width.saturating_sub(2).max(1) as usize;
-            let inner_height = doc_rect.height.saturating_sub(2).max(1) as usize;
-            if self.sync_active_completion_doc_pane(inner_width, inner_height) {
-                completion_doc_rect = Some(doc_rect);
-            }
-        }
+        let completion_doc_rect = if self.completion_popup_visible() {
+            let anchor = self.completion_anchor(layout.text);
+            let file = &mut self.documents[self.active_document].file;
+            file.completion
+                .prepare_frame(&mut file.doc_lines_cache, area, anchor)
+        } else {
+            None
+        };
 
         PreparedFrame {
             area,
@@ -839,10 +585,13 @@ impl App {
             } else {
                 CursorVisibility::Hidden
             };
-            self.draw_completion_popup(
+            let prefix = self.identifier_prefix_at_cursor();
+            let anchor = self.completion_anchor(layout.text);
+            self.active_file().completion.draw(
                 frame,
                 area,
-                layout.text,
+                anchor,
+                &prefix,
                 prepared.completion_doc_rect,
                 doc_cursor,
             );
@@ -1557,14 +1306,9 @@ impl App {
                 theme::CYAN,
             ),
             FocusTarget::CodeActions => self.active_file().code_actions.footer_hint(),
-            FocusTarget::CompletionDocs => (
-                "(h/j/k/l/w/b) move / (gg/G) ends / (v/y) yank / (/) search / (Enter/Tab) accept / (F2/Esc) list",
-                theme::YELLOW,
-            ),
-            FocusTarget::CompletionList => (
-                "(↑/↓) select / (F2) focus docs / (Enter/Tab) accept / (Esc) close",
-                theme::CYAN,
-            ),
+            FocusTarget::CompletionDocs | FocusTarget::CompletionList => {
+                self.active_file().completion.footer_hint()
+            }
             FocusTarget::ModeExiting => ("(y) save & quit / (n/q) quit", theme::RED),
             FocusTarget::Editor => match self.active_document().mode {
                 Mode::Normal => match self.active_document().pending_operator {
@@ -1731,7 +1475,7 @@ impl App {
     fn completion_popup_visible(&self) -> bool {
         matches!(self.active_document().mode, Mode::Insert)
             && !self.explorer.open
-            && matches!(self.active_file().completion, CompletionUiState::Open(_))
+            && self.active_file().completion.popup_visible()
     }
 
     pub(super) fn draw_hover_popup(&self, frame: &mut Frame, area: Rect, cursor: CursorVisibility) {
@@ -1871,382 +1615,11 @@ impl App {
         }
         spans
     }
-    pub(super) fn completion_kind_badge(kind: Option<CompletionItemKind>) -> (&'static str, Color) {
-        match kind {
-            Some(CompletionItemKind::Function) => ("fn ", theme::ACCENT),
-            Some(CompletionItemKind::Method) => ("mth", theme::CYAN),
-            Some(CompletionItemKind::Constructor) => ("new", theme::TEAL),
-            Some(CompletionItemKind::Field) => ("fld", theme::PURPLE),
-            Some(CompletionItemKind::Property) => ("prp", theme::PURPLE),
-            Some(CompletionItemKind::EnumMember) => ("mem", theme::PURPLE),
-            Some(CompletionItemKind::Variable) => ("var", theme::GREEN),
-            Some(CompletionItemKind::Constant) => ("cst", theme::TEAL),
-            Some(CompletionItemKind::Value) => ("val", theme::GREEN),
-            Some(CompletionItemKind::Struct) => ("str", theme::YELLOW),
-            Some(CompletionItemKind::Class) => ("cls", theme::YELLOW),
-            Some(CompletionItemKind::Interface) => ("trt", theme::YELLOW),
-            Some(CompletionItemKind::Enum) => ("enm", theme::YELLOW),
-            Some(CompletionItemKind::TypeParameter) => ("typ", theme::ORANGE),
-            Some(CompletionItemKind::Module) => ("mod", theme::CYAN),
-            Some(CompletionItemKind::File) => ("fil", theme::CYAN),
-            Some(CompletionItemKind::Folder) => ("dir", theme::CYAN),
-            Some(CompletionItemKind::Keyword) => ("kw ", theme::RED),
-            Some(CompletionItemKind::Operator) => ("op ", theme::RED),
-            Some(CompletionItemKind::Snippet) => ("snp", theme::TEAL),
-            Some(CompletionItemKind::Unit) => ("unt", theme::TEXT_MUTED),
-            Some(CompletionItemKind::Color) => ("clr", theme::PINK),
-            Some(CompletionItemKind::Reference) => ("ref", theme::TEXT_MUTED),
-            Some(CompletionItemKind::Event) => ("evt", theme::ORANGE),
-            Some(CompletionItemKind::Text) => ("txt", theme::TEXT_MUTED),
-            Some(CompletionItemKind::Custom(_)) | None => (" · ", theme::TEXT_DIM),
-        }
-    }
-    pub(super) fn is_completion_deprecated(item: &CompletionItem) -> bool {
-        item.tags
-            .as_ref()
-            .is_some_and(|tags| tags.contains(&CompletionItemTag::Deprecated))
-    }
-    pub(super) fn completion_inline_detail(item: &CompletionItem) -> Option<&str> {
-        item.detail.as_deref().or_else(|| {
-            item.label_details
-                .as_ref()
-                .and_then(|ld| ld.description.as_deref())
-        })
-    }
     pub(super) fn formatted_doc_text_cached(
         &mut self,
         doc: &Documentation,
     ) -> Rc<crate::text::ReadOnlyText> {
         formatted_doc_text_cached_in(&mut self.active_file_mut().doc_lines_cache, doc)
-    }
-    pub(super) fn completion_item_inner_width(item: &CompletionItem) -> usize {
-        let label_w = fast_str_width(&Self::sanitize_single_line(&item.label));
-        let label_detail_w = item
-            .label_details
-            .as_ref()
-            .and_then(|ld| ld.detail.as_deref())
-            .map(|d| fast_str_width(&Self::sanitize_single_line(d)))
-            .unwrap_or(0);
-        let detail_w = Self::completion_inline_detail(item)
-            .map(|d| {
-                let sanitized = Self::sanitize_single_line(d);
-                if sanitized.is_empty() {
-                    0
-                } else {
-                    fast_str_width(&sanitized).min(28) + 2
-                }
-            })
-            .unwrap_or(0);
-        // 1 left pad + 3 badge + 1 space + label + label_details + detail + 1 right pad
-        1 + 3 + 1 + label_w + label_detail_w + detail_w + 1
-    }
-    pub(super) fn compute_completion_popup_inner_width(
-        items: &[CompletionItem],
-        indices: &[usize],
-    ) -> usize {
-        indices
-            .iter()
-            .filter_map(|&idx| items.get(idx))
-            .map(Self::completion_item_inner_width)
-            .max()
-            .unwrap_or(18)
-            .clamp(22, 62)
-    }
-    pub(super) fn draw_completion_popup(
-        &self,
-        frame: &mut Frame,
-        area: Rect,
-        text_area: Rect,
-        completion_doc_rect: Option<Rect>,
-        doc_cursor: CursorVisibility,
-    ) {
-        let Some(popup_rect) = self.completion_popup_rect(area, text_area) else {
-            return;
-        };
-        let CompletionUiState::Open(ref completion) = self.active_file().completion else {
-            return;
-        };
-        const MAX_VISIBLE: usize = 10;
-        let surface_bg = theme::OVERLAY;
-        let selected_bg = theme::SELECTION_BG;
-        let border_color = theme::BORDER_FOCUS;
-        let prefix = self.identifier_prefix_at_cursor();
-        let prefix_lower = prefix.to_lowercase();
-        let visible_count = completion.filtered_indices.len().min(MAX_VISIBLE);
-        let inner_width = popup_rect.width.saturating_sub(2) as usize;
-        let items: Vec<ListItem> = completion
-            .filtered_indices
-            .iter()
-            .enumerate()
-            .skip(completion.scroll_offset)
-            .take(visible_count)
-            .filter_map(|(vis_idx, &item_idx)| {
-                let item = completion.all_items.get(item_idx)?;
-                let is_selected = vis_idx == completion.selected;
-                let deprecated = Self::is_completion_deprecated(item);
-                let row_bg = if is_selected { selected_bg } else { surface_bg };
-                let (badge, badge_color) = Self::completion_kind_badge(item.kind);
-                let mut base_fg = if is_selected {
-                    theme::TEXT_BRIGHT
-                } else {
-                    theme::TEXT
-                };
-                let mut label_style = Style::default().bg(row_bg).fg(base_fg);
-                if deprecated {
-                    base_fg = theme::TEXT_DIM;
-                    label_style = Style::default()
-                        .bg(row_bg)
-                        .fg(base_fg)
-                        .add_modifier(Modifier::CROSSED_OUT);
-                } else if is_selected {
-                    label_style = label_style.add_modifier(Modifier::BOLD);
-                }
-
-                let lead = if is_selected { "▌" } else { " " };
-                let lead_color = if is_selected {
-                    theme::ACCENT_BRIGHT
-                } else {
-                    theme::TEXT_DIM
-                };
-                let mut spans = vec![
-                    Span::styled(
-                        lead,
-                        Style::default()
-                            .bg(row_bg)
-                            .fg(lead_color)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(
-                        badge,
-                        Style::default()
-                            .bg(row_bg)
-                            .fg(badge_color)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(" ", Style::default().bg(row_bg)),
-                ];
-
-                let mut used_width = 5usize;
-                let sanitized_label = Self::sanitize_single_line(&item.label);
-                used_width += fast_str_width(&sanitized_label);
-                if !deprecated
-                    && let Some(split_byte) =
-                        prefix_highlight_split_byte(&sanitized_label, &prefix_lower)
-                {
-                    let highlight_fg = if is_selected {
-                        theme::YELLOW
-                    } else {
-                        theme::CYAN
-                    };
-                    spans.push(Span::styled(
-                        sanitized_label[..split_byte].to_string(),
-                        Style::default()
-                            .bg(row_bg)
-                            .fg(highlight_fg)
-                            .add_modifier(Modifier::BOLD),
-                    ));
-                    if split_byte < sanitized_label.len() {
-                        spans.push(Span::styled(
-                            sanitized_label[split_byte..].to_string(),
-                            label_style,
-                        ));
-                    }
-                } else {
-                    spans.push(Span::styled(sanitized_label, label_style));
-                }
-
-                if let Some(ref ld) = item.label_details
-                    && let Some(ref ld_detail) = ld.detail
-                {
-                    let sanitized_ld_detail = Self::sanitize_single_line(ld_detail);
-                    if !sanitized_ld_detail.is_empty() {
-                        let muted = Style::default().bg(row_bg).fg(if is_selected {
-                            theme::TEXT
-                        } else {
-                            theme::TEXT_MUTED
-                        });
-                        used_width += fast_str_width(&sanitized_ld_detail);
-                        spans.push(Span::styled(sanitized_ld_detail, muted));
-                    }
-                }
-
-                if let Some(detail) = Self::completion_inline_detail(item) {
-                    let sanitized_detail = Self::sanitize_single_line(detail);
-                    if !sanitized_detail.is_empty() {
-                        let max_detail_w = inner_width.saturating_sub(used_width + 3).min(28);
-                        if max_detail_w >= 4 {
-                            let (shown, shown_w) = sanitized_detail.unicode_truncate(max_detail_w);
-                            let pad = inner_width.saturating_sub(used_width + shown_w + 1).max(1);
-                            let detail_fg = if is_selected {
-                                theme::TEXT_MUTED
-                            } else {
-                                theme::TEXT_DIM
-                            };
-                            spans.push(Span::styled(" ".repeat(pad), Style::default().bg(row_bg)));
-                            spans.push(Span::styled(
-                                shown.to_string(),
-                                Style::default().bg(row_bg).fg(detail_fg),
-                            ));
-                        }
-                    }
-                }
-
-                Some(ListItem::new(Line::from(spans)).style(Style::default().bg(row_bg)))
-            })
-            .collect();
-
-        let title = format!(
-            " Completions ({}/{}) ",
-            completion.selected + 1,
-            completion.filtered_indices.len()
-        );
-        let list = List::new(items).block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(border_color))
-                .title(Span::styled(
-                    title,
-                    Style::default()
-                        .fg(theme::ACCENT_BRIGHT)
-                        .bg(surface_bg)
-                        .add_modifier(Modifier::BOLD),
-                ))
-                .style(Style::default().bg(surface_bg)),
-        );
-        Self::popup_shadow(frame, popup_rect);
-        frame.render_widget(Clear, popup_rect);
-        frame.render_widget(list, popup_rect);
-
-        if let Some(doc_rect) = completion_doc_rect {
-            self.draw_completion_doc_pane(frame, area, doc_rect, doc_cursor);
-        }
-    }
-    fn build_completion_doc_buffer_with_formatted(
-        item: &CompletionItem,
-        formatted_doc: Option<&crate::text::ReadOnlyText>,
-        loading_state: DocLoadingState,
-        inner_width: usize,
-    ) -> crate::text::ReadOnlyText {
-        use crate::render::decorations::StyledTextBuilder;
-        let mut builder = StyledTextBuilder::new();
-        let (badge, badge_color) = Self::completion_kind_badge(item.kind);
-        let badge_style = Style::default()
-            .fg(badge_color)
-            .add_modifier(Modifier::BOLD);
-        let label_style = Style::default()
-            .fg(theme::TEXT_BRIGHT)
-            .add_modifier(Modifier::BOLD);
-        let sanitized_label = Self::sanitize_single_line(&item.label);
-        builder.push_line_segments(&[
-            (badge, badge_style),
-            (" ", Style::default()),
-            (sanitized_label.as_str(), label_style),
-        ]);
-        if let Some(ref detail) = item.detail {
-            let sanitized_detail = Self::sanitize_single_line(detail);
-            if !sanitized_detail.is_empty() {
-                builder
-                    .push_styled_line(&sanitized_detail, Style::default().fg(theme::ACCENT_BRIGHT));
-            }
-        }
-        let divider_style = Style::default().fg(theme::BORDER);
-        if let Some(formatted) = formatted_doc {
-            if inner_width > 0 {
-                builder.push_styled_line(&"─".repeat(inner_width), divider_style);
-            }
-            builder.push_styled_text(formatted);
-        } else if let Some(ref doc) = item.documentation {
-            if inner_width > 0 {
-                builder.push_styled_line(&"─".repeat(inner_width), divider_style);
-            }
-            let formatted = documentation_to_read_only(doc);
-            builder.push_styled_text(&formatted);
-        } else if loading_state == DocLoadingState::Loading {
-            if inner_width > 0 {
-                builder.push_styled_line(&"─".repeat(inner_width), divider_style);
-            }
-            builder.push_styled_line(
-                "Loading documentation...",
-                Style::default()
-                    .fg(theme::TEXT_DIM)
-                    .add_modifier(Modifier::ITALIC),
-            );
-        }
-        builder.finish()
-    }
-    #[cfg(test)]
-    pub(super) fn cached_completion_doc_buffer(
-        &mut self,
-        item: &CompletionItem,
-        loading_state: DocLoadingState,
-        inner_width: usize,
-    ) -> Rc<crate::text::ReadOnlyText> {
-        let file = self.active_file_mut();
-        cached_completion_doc_entry_in(
-            &mut file.doc_lines_cache,
-            &mut file.completion_doc_cache,
-            &mut file.next_completion_doc_gen,
-            item,
-            loading_state,
-            inner_width,
-        )
-        .0
-    }
-    fn draw_completion_doc_pane(
-        &self,
-        frame: &mut Frame,
-        area: Rect,
-        doc_rect: Rect,
-        cursor: CursorVisibility,
-    ) {
-        let CompletionUiState::Open(ref completion) = self.active_file().completion else {
-            return;
-        };
-        let surface_bg = theme::OVERLAY;
-        let border_color = theme::BORDER_FOCUS;
-        let doc_focused = completion.doc_focused;
-        let title = match completion.doc_pane.search_prompt() {
-            Some((query, forward)) => {
-                format!("Docs [RO] {}{}", if forward { '/' } else { '?' }, query)
-            }
-            None if doc_focused => "Docs [RO] (focused)".to_string(),
-            None => "Docs [RO]".to_string(),
-        };
-        let options = crate::render::TextViewOptions {
-            title: Some(title),
-            border: true,
-            border_style: Style::default().fg(if doc_focused {
-                theme::YELLOW
-            } else {
-                border_color
-            }),
-            title_style: Style::default()
-                .fg(theme::ACCENT_BRIGHT)
-                .bg(surface_bg)
-                .add_modifier(Modifier::BOLD),
-            background: Some(surface_bg),
-            base_style: crate::render::decorations::doc_text_style().bg(surface_bg),
-            show_cursor: doc_focused && cursor == CursorVisibility::Visible,
-            clear: true,
-            line_numbers: false,
-        };
-        Self::popup_shadow(frame, doc_rect);
-        if let Some(position) = crate::render::draw_text_view(
-            frame,
-            doc_rect,
-            &completion.doc_pane.view,
-            completion.doc_pane.buffer.text(),
-            completion.doc_pane.buffer.styles(),
-            &options,
-        ) && area.width > 0
-            && area.height > 0
-        {
-            frame.set_cursor_position(Position::new(
-                position.x.clamp(area.x, area.right().saturating_sub(1)),
-                position.y.clamp(area.y, area.bottom().saturating_sub(1)),
-            ));
-        }
     }
     pub(super) fn draw_show_message_popup(
         &self,
@@ -2713,8 +2086,9 @@ mod tests {
 
         // 1. Top bar server info + completion popup items
         app.active_document_mut().mode = Mode::Insert;
-        app.active_file_mut().completion = CompletionUiState::Open(Box::new(CompletionState {
-            all_items: vec![CompletionItem {
+        app.active_file_mut()
+            .completion
+            .open_for_test(vec![CompletionItem {
                 label: "foo\x1b[31m_bar\x1b[0m\nbad".to_string(),
                 detail: Some("fn()\t\x07->\r ()\nmore".to_string()),
                 label_details: Some(CompletionItemLabelDetails {
@@ -2722,19 +2096,7 @@ mod tests {
                     description: Some("\x1b[32mdesc\x1b[0m".to_string()),
                 }),
                 ..Default::default()
-            }],
-            filtered_indices: vec![0],
-            lowercase_filter_keys: vec!["foo_bar".to_string()],
-            is_incomplete: false,
-            selected: 0,
-            scroll_offset: 0,
-            triggered_by_char: false,
-            doc_pane: default_completion_doc_pane(),
-            doc_focused: false,
-            doc_pane_gen: None,
-            pending_resolve_idx: None,
-            resolved_indices: HashSet::new(),
-        }));
+            }]);
 
         let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
         terminal.draw(|frame| app.draw(frame)).unwrap();
@@ -2747,7 +2109,7 @@ mod tests {
         assert!(!comp_text.contains("bad"));
 
         // 2. Code actions popup
-        app.active_file_mut().completion = CompletionUiState::Closed;
+        app.active_file_mut().completion.clear();
         app.active_document_mut().mode = Mode::Normal;
         app.active_file_mut().code_actions.begin_fetch(0);
         app.active_file_mut().code_actions.on_actions_received(
@@ -2930,23 +2292,12 @@ mod tests {
         app.active_document_mut().mode = Mode::Insert;
         app.active_viewport_mut().row_number = 50;
         app.active_viewport_mut().column_number = 200;
-        app.active_file_mut().completion = CompletionUiState::Open(Box::new(CompletionState {
-            all_items: vec![CompletionItem {
+        app.active_file_mut()
+            .completion
+            .open_for_test(vec![CompletionItem {
                 label: "println!".to_string(),
                 ..Default::default()
-            }],
-            filtered_indices: vec![0],
-            lowercase_filter_keys: vec!["println!".to_string()],
-            is_incomplete: false,
-            selected: 0,
-            scroll_offset: 0,
-            triggered_by_char: false,
-            doc_pane: default_completion_doc_pane(),
-            doc_focused: false,
-            doc_pane_gen: None,
-            pending_resolve_idx: None,
-            resolved_indices: HashSet::new(),
-        }));
+            }]);
 
         // Draw onto a smaller frame without prior ResizeEvent
         let mut small = Terminal::new(TestBackend::new(20, 12)).unwrap();
@@ -2954,66 +2305,26 @@ mod tests {
         let pos = small.get_cursor_position().unwrap();
         assert!(pos.x < 20 && pos.y < 12, "cursor out of bounds: {pos:?}");
 
-        // Direct draw_completion_popup with huge viewport row/col must clamp inside area
+        // Direct completion draw with huge viewport row/col must clamp inside area
         app.active_viewport_mut().row_number = 999;
         app.active_viewport_mut().column_number = 999;
         small
             .draw(|frame| {
                 let area = frame.area();
-                app.draw_completion_popup(
+                app.active_file().completion.draw(
                     frame,
                     area,
-                    Rect::new(4, 2, 16, 7),
+                    CompletionAnchor {
+                        text_area: Rect::new(4, 2, 16, 7),
+                        cursor_col: 999,
+                        cursor_row: 999,
+                    },
+                    "",
                     None,
                     CursorVisibility::Hidden,
                 );
             })
             .unwrap();
-    }
-
-    #[test]
-    fn prefix_highlight_handles_non_1_to_1_unicode_case_folding() {
-        // 'İ' (U+0130, 2 bytes) lowercases to "i\u{0307}" (2 chars, 3 bytes)
-        let label = "İnfo";
-        let prefix_lower: String = "i\u{0307}n"
-            .chars()
-            .flat_map(|c| c.to_lowercase())
-            .collect();
-        let split = prefix_highlight_split_byte(label, &prefix_lower);
-        assert_eq!(split, Some("İn".len()));
-        assert_eq!(&label[..split.unwrap()], "İn");
-        assert_eq!(&label[split.unwrap()..], "fo");
-
-        // Reverse direction: label has decomposed "i\u{0307}nfo", prefix has "İn"
-        let label2 = "i\u{0307}nfo";
-        let prefix_lower2: String = "İn".chars().flat_map(|c| c.to_lowercase()).collect();
-        let split2 = prefix_highlight_split_byte(label2, &prefix_lower2);
-        assert_eq!(split2, Some("i\u{0307}n".len()));
-        assert_eq!(&label2[..split2.unwrap()], "i\u{0307}n");
-
-        // Partial match inside multi-char lowercase expansion safely returns None
-        assert_eq!(prefix_highlight_split_byte("İnfo", "i"), None);
-    }
-
-    #[test]
-    fn cached_completion_doc_buffer_reuses_rc_across_frames() {
-        let mut app = ui_test_app("fn main() {}\n", 80, 24);
-        let item = CompletionItem {
-            label: "println!".to_string(),
-            detail: Some("macro_rules! println".to_string()),
-            documentation: Some(Documentation::MarkupContent(MarkupContent {
-                kind: MarkupKind::Markdown,
-                value: "# Title\n\nPrints to `stdout`.".to_string(),
-            })),
-            ..Default::default()
-        };
-
-        let first = app.cached_completion_doc_buffer(&item, DocLoadingState::Idle, 40);
-        let second = app.cached_completion_doc_buffer(&item, DocLoadingState::Idle, 40);
-        assert!(Rc::ptr_eq(&first, &second));
-
-        let resized = app.cached_completion_doc_buffer(&item, DocLoadingState::Idle, 30);
-        assert!(!Rc::ptr_eq(&first, &resized));
     }
 
     #[test]
@@ -3234,12 +2545,15 @@ mod tests {
         assert!(ca_hint.contains("(Esc) cancel"), "got: {ca_hint}");
         assert!(!ca_hint.contains("hidden"), "got: {ca_hint}");
 
-        app.active_document_mut().hover_popup = Some(default_completion_doc_pane());
+        let dummy_pane = || {
+            FloatingPane::new_read_only("Docs", crate::text::ReadOnlyText::new(""), 40, 10, true)
+        };
+        app.active_document_mut().hover_popup = Some(dummy_pane());
         let hover_hint = hint_row(&app);
         assert!(hover_hint.contains("(f/t/{/})"), "got: {hover_hint}");
         assert!(!hover_hint.contains("hidden"), "got: {hover_hint}");
 
-        app.active_document_mut().help_popup = Some(default_completion_doc_pane());
+        app.active_document_mut().help_popup = Some(dummy_pane());
         let help_hint = hint_row(&app);
         assert!(help_hint.contains("(q/Esc/F1) close"), "got: {help_hint}");
         assert!(!help_hint.contains("hidden"), "got: {help_hint}");
@@ -3273,23 +2587,16 @@ mod tests {
         app.active_file_mut().code_actions.close();
         app.active_document_mut().search_input = None;
         app.active_document_mut().mode = Mode::Insert;
-        app.active_file_mut().completion = CompletionUiState::Open(Box::new(CompletionState {
-            all_items: vec![CompletionItem {
+        app.active_file_mut().completion.open_configured_for_test(
+            vec![CompletionItem {
                 label: "foo".to_string(),
                 ..Default::default()
             }],
-            filtered_indices: vec![0],
-            lowercase_filter_keys: vec!["foo".to_string()],
-            is_incomplete: false,
-            selected: 0,
-            scroll_offset: 0,
-            triggered_by_char: false,
-            doc_pane: default_completion_doc_pane(),
-            doc_focused: true,
-            doc_pane_gen: None,
-            pending_resolve_idx: None,
-            resolved_indices: HashSet::new(),
-        }));
+            0,
+            false,
+            true,
+            dummy_pane(),
+        );
         let docs_hint = hint_row(&app);
         assert!(docs_hint.contains("(F2/Esc) list"), "got: {docs_hint}");
     }

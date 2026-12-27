@@ -1,7 +1,7 @@
 use std::{
     borrow::Cow,
     cmp::{max, min},
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
     error::Error,
     fmt, io,
     ops::Range,
@@ -19,23 +19,22 @@ use crossterm::{
 };
 use gen_lsp_types::{
     CodeAction, CodeActionContext, CodeActionParams, CodeActionResponse, CodeActionTriggerKind,
-    Command, CompletionItem, CompletionItemKind, CompletionItemTag, CompletionItemTextEdit,
-    CompletionTriggerKind, Contents, DefinitionParams, DefinitionProvider, Diagnostic,
-    DiagnosticSeverity, DidChangeTextDocumentParams, DidCloseTextDocumentParams,
-    DidOpenTextDocumentParams, DidSaveTextDocumentParams, DocumentChange, DocumentFormattingParams,
-    Documentation, Edit, ExecuteCommandParams, Hover, HoverParams, HoverProvider, Location,
-    MarkupContent, MarkupKind, MessageActionItem, MessageType, PartialResultParams,
-    Position as LspPosition, ProgressToken, Range as LspRange, ServerCapabilities, ServerInfo,
-    TextDocumentContentChangeEvent, TextDocumentContentChangePartial,
-    TextDocumentContentChangeWholeDocument, TextDocumentIdentifier, TextDocumentItem,
-    TextDocumentPositionParams, TextDocumentSync, TextDocumentSyncKind, TextEdit, Uri,
-    VersionedTextDocumentIdentifier, WorkDoneProgressParams, WorkspaceEdit,
+    Command, CompletionItem, CompletionItemTextEdit, CompletionTriggerKind, Contents,
+    DefinitionParams, DefinitionProvider, Diagnostic, DiagnosticSeverity,
+    DidChangeTextDocumentParams, DidCloseTextDocumentParams, DidOpenTextDocumentParams,
+    DidSaveTextDocumentParams, DocumentChange, DocumentFormattingParams, Documentation, Edit,
+    ExecuteCommandParams, Hover, HoverParams, HoverProvider, Location, MarkupContent, MarkupKind,
+    MessageActionItem, MessageType, PartialResultParams, Position as LspPosition, ProgressToken,
+    Range as LspRange, ServerCapabilities, ServerInfo, TextDocumentContentChangeEvent,
+    TextDocumentContentChangePartial, TextDocumentContentChangeWholeDocument,
+    TextDocumentIdentifier, TextDocumentItem, TextDocumentPositionParams, TextDocumentSync,
+    TextDocumentSyncKind, TextEdit, Uri, VersionedTextDocumentIdentifier, WorkDoneProgressParams,
+    WorkspaceEdit,
 };
 use lsp_server::{RequestId, Response};
 use ratatui::{
     DefaultTerminal,
     crossterm::event::{self, KeyCode, KeyModifiers},
-    style::Color,
 };
 use tree_sitter::Point;
 use unicode_segmentation::UnicodeSegmentation;
@@ -45,6 +44,11 @@ use url::Url;
 use code_actions::{
     CodeActionKeyOutcome, CodeActionMenu, CodeActionReceiveOutcome, CodeActionResolveOutcome,
     CodeActionSelection, LspActivity, MenuAvailability,
+};
+use completion::{
+    CompletionAnchor, CompletionCancelOutcome, CompletionCancels, CompletionDocsKeyOutcome,
+    CompletionEditOutcome, CompletionListKeyOutcome, CompletionReceiveOutcome,
+    CompletionResolvePlan, CompletionSession, CompletionTriggerSource,
 };
 use diagnostics::{DiagnosticDirection, DiagnosticsStore};
 use document::EditorDocument;
@@ -59,7 +63,7 @@ use crate::{
     fs::{RealFs, WorkspaceFs},
     language::Language,
     lsp::{LspEvent, LspHandle, LspProgressKind, LspRequestKind, ToLspMessage, path_to_uri},
-    scheduler::{DOC_LOADING_DELAY, EventRedrawKind, EventScheduler},
+    scheduler::{EventRedrawKind, EventScheduler},
     surface::{FloatingPane, PaneKeyOutcome},
     syntax::SyntaxEdit,
     theme,
@@ -235,10 +239,8 @@ impl App {
             if matches!(doc.mode, Mode::Normal | Mode::Visual) && doc.search_input.is_some() {
                 return FocusTarget::EditorSearch;
             }
-            if matches!(doc.mode, Mode::Insert)
-                && let CompletionUiState::Open(ref completion) = doc.file.completion
-            {
-                return if completion.doc_focused {
+            if matches!(doc.mode, Mode::Insert) && doc.file.completion.is_open() {
+                return if doc.file.completion.is_docs_focused() {
                     FocusTarget::CompletionDocs
                 } else {
                     FocusTarget::CompletionList
@@ -384,38 +386,6 @@ struct LspProgressItem {
     message: Option<String>,
     percentage: Option<u32>,
 }
-enum CompletionUiState {
-    Closed,
-    Pending { triggered_by_char: bool },
-    Open(Box<CompletionState>),
-}
-struct CompletionState {
-    all_items: Vec<CompletionItem>,
-    filtered_indices: Vec<usize>,
-    lowercase_filter_keys: Vec<String>,
-    is_incomplete: bool,
-    selected: usize,
-    scroll_offset: usize,
-    triggered_by_char: bool,
-    doc_pane: FloatingPane,
-    doc_focused: bool,
-    doc_pane_gen: Option<u64>,
-    pending_resolve_idx: Option<usize>,
-    resolved_indices: HashSet<usize>,
-}
-
-fn default_completion_doc_pane() -> FloatingPane {
-    FloatingPane::new_read_only("Docs", crate::text::ReadOnlyText::new(""), 40, 10, true)
-}
-
-impl CompletionState {
-    fn ensure_filter_keys(&mut self) {
-        if self.lowercase_filter_keys.len() != self.all_items.len() {
-            self.lowercase_filter_keys = App::completion_filter_keys(&self.all_items);
-        }
-    }
-}
-
 struct DocLinesCache {
     raw: String,
     format: crate::render::DocFormat,
@@ -665,13 +635,11 @@ impl App {
                     }
                 }
                 FocusTarget::CompletionDocs => {
-                    let changed = match self.active_file_mut().completion {
-                        CompletionUiState::Open(ref mut completion) => {
-                            completion.doc_pane.handle_paste(&pasted_string)
-                        }
-                        _ => false,
-                    };
-                    if !changed {
+                    if !self
+                        .active_file_mut()
+                        .completion
+                        .handle_docs_paste(&pasted_string)
+                    {
                         return Ok(EventRedrawKind::None);
                     }
                 }
@@ -892,30 +860,20 @@ impl App {
                     return EventRedrawKind::None;
                 }
                 match kind {
-                    LspRequestKind::Completion => {
-                        if matches!(
-                            self.active_file().completion,
-                            CompletionUiState::Pending { .. }
-                        ) {
-                            self.close_completion();
-                        }
-                        return EventRedrawKind::None;
-                    }
-                    LspRequestKind::CompletionResolve => {
-                        let had_visible_loading = self
-                            .active_file()
-                            .completion_resolve_started_at
-                            .is_some_and(|started| started.elapsed() >= DOC_LOADING_DELAY);
-                        self.active_file_mut().completion_resolve_started_at = None;
-                        if let CompletionUiState::Open(ref mut state) =
-                            self.active_file_mut().completion
+                    LspRequestKind::Completion | LspRequestKind::CompletionResolve => {
+                        return match self
+                            .active_file_mut()
+                            .completion
+                            .on_cancelled_or_failed(kind)
                         {
-                            state.pending_resolve_idx = None;
-                        }
-                        return if had_visible_loading {
-                            EventRedrawKind::Immediate
-                        } else {
-                            EventRedrawKind::None
+                            CompletionCancelOutcome::ResolveCleared {
+                                had_visible_loading: true,
+                            } => EventRedrawKind::Immediate,
+                            CompletionCancelOutcome::Closed
+                            | CompletionCancelOutcome::Ignored
+                            | CompletionCancelOutcome::ResolveCleared {
+                                had_visible_loading: false,
+                            } => EventRedrawKind::None,
                         };
                     }
                     LspRequestKind::CodeAction | LspRequestKind::CodeActionResolve => {
@@ -953,20 +911,19 @@ impl App {
                         self.close_completion();
                     }
                     LspRequestKind::CompletionResolve => {
-                        let had_visible_loading = self
-                            .active_file()
-                            .completion_resolve_started_at
-                            .is_some_and(|started| started.elapsed() >= DOC_LOADING_DELAY);
-                        self.active_file_mut().completion_resolve_started_at = None;
-                        if let CompletionUiState::Open(ref mut state) =
-                            self.active_file_mut().completion
+                        return match self
+                            .active_file_mut()
+                            .completion
+                            .on_cancelled_or_failed(kind)
                         {
-                            state.pending_resolve_idx = None;
-                        }
-                        return if had_visible_loading {
-                            EventRedrawKind::Immediate
-                        } else {
-                            EventRedrawKind::None
+                            CompletionCancelOutcome::ResolveCleared {
+                                had_visible_loading: true,
+                            } => EventRedrawKind::Immediate,
+                            CompletionCancelOutcome::Closed
+                            | CompletionCancelOutcome::Ignored
+                            | CompletionCancelOutcome::ResolveCleared {
+                                had_visible_loading: false,
+                            } => EventRedrawKind::None,
                         };
                     }
                     LspRequestKind::CodeAction | LspRequestKind::CodeActionResolve => {
@@ -988,7 +945,7 @@ impl App {
     fn handle_lsp_completions_event(
         &mut self,
         token: u64,
-        mut items: Vec<CompletionItem>,
+        items: Vec<CompletionItem>,
         is_incomplete: bool,
     ) -> EventRedrawKind {
         if !self.accept_lsp_response(LspRequestKind::Completion, token) {
@@ -997,132 +954,21 @@ impl App {
         if self.documents.is_empty() || self.screen != Screen::Editor {
             return EventRedrawKind::None;
         }
-        if !matches!(self.active_document().mode, Mode::Insert)
-            || matches!(self.active_file().completion, CompletionUiState::Closed)
-        {
-            return EventRedrawKind::None;
-        }
-        let old_state = std::mem::replace(
-            &mut self.active_file_mut().completion,
-            CompletionUiState::Closed,
-        );
-        let prev = match old_state {
-            CompletionUiState::Pending { triggered_by_char } => PreviousCompletion {
-                triggered_by_char,
-                ..PreviousCompletion::default()
-            },
-            CompletionUiState::Open(open) => {
-                let selected_key = open
-                    .filtered_indices
-                    .get(open.selected)
-                    .and_then(|&idx| open.all_items.get(idx))
-                    .map(CompletionItemKey::from_item);
-                let mut resolved: HashMap<String, Vec<CompletionItem>> = HashMap::new();
-                for (idx, item) in open.all_items.into_iter().enumerate() {
-                    if open.resolved_indices.contains(&idx) {
-                        resolved.entry(item.label.clone()).or_default().push(item);
-                    }
-                }
-                PreviousCompletion {
-                    triggered_by_char: open.triggered_by_char,
-                    selected_key,
-                    selected: open.selected,
-                    scroll_offset: open.scroll_offset,
-                    doc_pane: open.doc_pane,
-                    doc_focused: open.doc_focused,
-                    doc_pane_gen: open.doc_pane_gen,
-                    resolved,
-                }
-            }
-            CompletionUiState::Closed => PreviousCompletion::default(),
-        };
-        let mut resolved_indices = HashSet::new();
-        if !prev.resolved.is_empty() {
-            for (idx, item) in items.iter_mut().enumerate() {
-                if let Some(candidates) = prev.resolved.get(&item.label)
-                    && let Some(prev_item) = candidates
-                        .iter()
-                        .find(|prev_item| Self::completion_item_matches(item, prev_item))
-                {
-                    if item.documentation.is_none() && prev_item.documentation.is_some() {
-                        item.documentation = prev_item.documentation.clone();
-                    }
-                    if item.detail.is_none() && prev_item.detail.is_some() {
-                        item.detail = prev_item.detail.clone();
-                    }
-                    if item.label_details.is_none() && prev_item.label_details.is_some() {
-                        item.label_details = prev_item.label_details.clone();
-                    }
-                    if item.additional_text_edits.is_none()
-                        && prev_item.additional_text_edits.is_some()
-                    {
-                        item.additional_text_edits = prev_item.additional_text_edits.clone();
-                    }
-                    resolved_indices.insert(idx);
-                }
-            }
-        }
+        let mode = self.active_document().mode;
         let prefix = self.identifier_prefix_at_cursor();
-        let lowercase_filter_keys = Self::completion_filter_keys(&items);
-        let filtered_indices =
-            Self::filter_completion_items(&items, &lowercase_filter_keys, &prefix);
-        if filtered_indices.is_empty() {
-            self.close_completion();
-        } else {
-            let selected = prev
-                .selected_key
-                .as_ref()
-                .and_then(|key| {
-                    filtered_indices
-                        .iter()
-                        .position(|&idx| items.get(idx).is_some_and(|item| key.matches(item)))
-                })
-                .unwrap_or(0);
-            let same_selection = selected == prev.selected
-                || prev.selected_key.as_ref().is_some_and(|key| {
-                    filtered_indices
-                        .get(selected)
-                        .and_then(|&idx| items.get(idx))
-                        .is_some_and(|item| key.matches(item))
-                });
-            let (doc_pane, doc_focused, doc_pane_gen, scroll_offset) = if same_selection {
-                let max_visible = 10usize;
-                let scroll_offset = if selected < prev.scroll_offset {
-                    selected
-                } else if selected >= prev.scroll_offset + max_visible {
-                    selected + 1 - max_visible
-                } else {
-                    prev.scroll_offset
-                };
-                (
-                    prev.doc_pane,
-                    prev.doc_focused,
-                    prev.doc_pane_gen,
-                    scroll_offset,
-                )
-            } else {
-                (default_completion_doc_pane(), false, None, 0)
-            };
-            self.active_file_mut().completion_popup_inner_width = Some(
-                Self::compute_completion_popup_inner_width(&items, &filtered_indices),
-            );
-            self.active_file_mut().completion_resolve_started_at = None;
-            self.active_file_mut().completion =
-                CompletionUiState::Open(Box::new(CompletionState {
-                    all_items: items,
-                    filtered_indices,
-                    lowercase_filter_keys,
-                    is_incomplete,
-                    selected,
-                    scroll_offset,
-                    triggered_by_char: prev.triggered_by_char,
-                    doc_pane,
-                    doc_focused,
-                    doc_pane_gen,
-                    pending_resolve_idx: None,
-                    resolved_indices,
-                }));
-            self.request_resolve_selected_completion();
+        match self.active_file_mut().completion.on_items_received(
+            items,
+            is_incomplete,
+            &prefix,
+            mode,
+        ) {
+            CompletionReceiveOutcome::Ignored => return EventRedrawKind::None,
+            CompletionReceiveOutcome::Closed(cancels) => {
+                self.reconcile_completion_cancels(cancels);
+            }
+            CompletionReceiveOutcome::Opened => {
+                self.request_resolve_selected_completion();
+            }
         }
         EventRedrawKind::Immediate
     }
@@ -1146,52 +992,6 @@ fn normalize_pasted_multiline(pasted: &str) -> String {
 
 fn sanitize_single_line_paste(pasted: &str) -> String {
     pasted.chars().filter(|c| !c.is_control()).collect()
-}
-
-struct CompletionItemKey {
-    label: String,
-    kind: Option<CompletionItemKind>,
-    data: Option<serde_json::Value>,
-}
-
-impl CompletionItemKey {
-    fn from_item(item: &CompletionItem) -> Self {
-        Self {
-            label: item.label.clone(),
-            kind: item.kind,
-            data: item.data.clone(),
-        }
-    }
-
-    fn matches(&self, item: &CompletionItem) -> bool {
-        item.label == self.label && item.kind == self.kind && item.data == self.data
-    }
-}
-
-struct PreviousCompletion {
-    triggered_by_char: bool,
-    selected_key: Option<CompletionItemKey>,
-    selected: usize,
-    scroll_offset: usize,
-    doc_pane: FloatingPane,
-    doc_focused: bool,
-    doc_pane_gen: Option<u64>,
-    resolved: HashMap<String, Vec<CompletionItem>>,
-}
-
-impl Default for PreviousCompletion {
-    fn default() -> Self {
-        Self {
-            triggered_by_char: false,
-            selected_key: None,
-            selected: 0,
-            scroll_offset: 0,
-            doc_pane: default_completion_doc_pane(),
-            doc_focused: false,
-            doc_pane_gen: None,
-            resolved: HashMap::new(),
-        }
-    }
 }
 
 fn clamped_top_line(
@@ -1252,6 +1052,7 @@ fn file_path_to_uri(file_path: &str) -> Option<Uri> {
 
 mod buffer_view;
 mod code_actions;
+mod completion;
 mod diagnostics;
 mod document;
 mod editing;
@@ -1303,9 +1104,9 @@ mod event_routing_tests {
 
         // 1. Completion Pending -> Closed
         let comp_token = app.track_lsp_request(LspRequestKind::Completion);
-        app.active_file_mut().completion = CompletionUiState::Pending {
-            triggered_by_char: false,
-        };
+        app.active_file_mut()
+            .completion
+            .begin_fetch(CompletionTriggerSource::Manual);
         let redraw = app
             .process_ui_event(UIEvent::Lsp(LspEvent::RequestCancelled {
                 token: comp_token,
@@ -1313,10 +1114,7 @@ mod event_routing_tests {
             }))
             .unwrap();
         assert_eq!(redraw, EventRedrawKind::None);
-        assert!(matches!(
-            app.active_file().completion,
-            CompletionUiState::Closed
-        ));
+        assert!(!app.active_file().completion.is_active());
         assert!(
             !app.pending_lsp_requests
                 .contains_key(&LspRequestKind::Completion)
@@ -1325,28 +1123,22 @@ mod event_routing_tests {
 
         // 2. CompletionResolve -> clears pending_resolve_idx and started_at while keeping popup open
         let resolve_token = app.track_lsp_request(LspRequestKind::CompletionResolve);
-        app.active_file_mut().completion_resolve_started_at = Some(
-            Instant::now()
-                .checked_sub(Duration::from_secs(1))
-                .expect("clock uptime >= 1s"),
-        );
-        app.active_file_mut().completion = CompletionUiState::Open(Box::new(CompletionState {
-            all_items: vec![CompletionItem {
+        app.active_file_mut()
+            .completion
+            .open_for_test(vec![CompletionItem {
                 label: "foo".to_string(),
                 ..Default::default()
-            }],
-            filtered_indices: vec![0],
-            lowercase_filter_keys: vec!["foo".to_string()],
-            is_incomplete: false,
-            selected: 0,
-            scroll_offset: 0,
-            triggered_by_char: false,
-            doc_pane: default_completion_doc_pane(),
-            doc_focused: false,
-            doc_pane_gen: None,
-            pending_resolve_idx: Some(0),
-            resolved_indices: HashSet::new(),
-        }));
+            }]);
+        app.active_file_mut()
+            .completion
+            .set_pending_resolve_for_test(Some(0));
+        app.active_file_mut()
+            .completion
+            .set_resolve_started_at_for_test(Some(
+                Instant::now()
+                    .checked_sub(Duration::from_secs(1))
+                    .expect("clock uptime >= 1s"),
+            ));
         let redraw = app
             .process_ui_event(UIEvent::Lsp(LspEvent::RequestCancelled {
                 token: resolve_token,
@@ -1354,11 +1146,9 @@ mod event_routing_tests {
             }))
             .unwrap();
         assert_eq!(redraw, EventRedrawKind::Immediate);
-        assert!(app.active_file().completion_resolve_started_at.is_none());
-        match &app.active_file().completion {
-            CompletionUiState::Open(state) => assert_eq!(state.pending_resolve_idx, None),
-            _ => panic!("completion popup should remain open"),
-        }
+        assert!(!app.active_file().completion.has_resolve_started_at());
+        assert!(app.active_file().completion.is_open());
+        assert_eq!(app.active_file().completion.pending_resolve_idx(), None);
         assert!(app.active_file().lsp_status_message.is_none());
 
         // 3. CodeAction Pending -> Closed
@@ -1591,15 +1381,12 @@ mod event_routing_tests {
         // 1. Insert mode: closes completion and normalizes \r and \r\n -> \n
         let mut app = test_editor_app("", "paste.rs");
         app.active_document_mut().mode = Mode::Insert;
-        app.active_file_mut().completion = CompletionUiState::Pending {
-            triggered_by_char: false,
-        };
+        app.active_file_mut()
+            .completion
+            .begin_fetch(CompletionTriggerSource::Manual);
         app.process_ui_event(UIEvent::PasteEvent("line1\rline2\r\nline3".to_string()))
             .unwrap();
-        assert!(matches!(
-            app.active_file().completion,
-            CompletionUiState::Closed
-        ));
+        assert!(!app.active_file().completion.is_active());
         let mut buf = String::new();
         app.active_buffer().tree().get_text(&mut buf);
         assert_eq!(buf, "line1\nline2\nline3");
@@ -1829,29 +1616,22 @@ mod event_routing_tests {
         // 4. CompletionDocs ignores paste when search is inactive and updates search when active.
         app.active_document_mut().search_input = None;
         app.active_document_mut().mode = Mode::Insert;
-        app.active_file_mut().completion = CompletionUiState::Open(Box::new(CompletionState {
-            all_items: vec![CompletionItem {
+        app.active_file_mut().completion.open_configured_for_test(
+            vec![CompletionItem {
                 label: "alpha".to_string(),
                 ..Default::default()
             }],
-            filtered_indices: vec![0],
-            lowercase_filter_keys: vec!["alpha".to_string()],
-            is_incomplete: false,
-            selected: 0,
-            scroll_offset: 0,
-            triggered_by_char: false,
-            doc_pane: FloatingPane::new_read_only(
+            0,
+            false,
+            true,
+            FloatingPane::new_read_only(
                 "Docs",
                 crate::text::ReadOnlyText::new("completion doc body"),
                 20,
                 5,
                 true,
             ),
-            doc_focused: true,
-            doc_pane_gen: None,
-            pending_resolve_idx: None,
-            resolved_indices: HashSet::new(),
-        }));
+        );
         assert_eq!(
             app.process_ui_event(UIEvent::PasteEvent("BOOM".to_string()))
                 .unwrap(),
@@ -1863,10 +1643,13 @@ mod event_routing_tests {
                 .unwrap(),
             EventRedrawKind::Immediate
         );
-        let CompletionUiState::Open(ref completion) = app.active_file().completion else {
-            panic!("completion should remain open");
-        };
-        assert_eq!(completion.doc_pane.search_prompt(), Some(("doc", true)));
+        assert_eq!(
+            app.active_file()
+                .completion
+                .doc_pane()
+                .and_then(FloatingPane::search_prompt),
+            Some(("doc", true))
+        );
         let mut text = String::new();
         app.active_buffer().tree().get_text(&mut text);
         assert_eq!(text, "abc");
@@ -1895,37 +1678,29 @@ mod event_routing_tests {
         app.active_document_mut().mode = Mode::Insert;
         assert_eq!(app.desired_cursor_style(), SetCursorStyle::BlinkingBar);
 
-        app.active_file_mut().completion = CompletionUiState::Open(Box::new(CompletionState {
-            all_items: vec![CompletionItem {
+        app.active_file_mut()
+            .completion
+            .open_for_test(vec![CompletionItem {
                 label: "alpha".to_string(),
                 ..Default::default()
-            }],
-            filtered_indices: vec![0],
-            lowercase_filter_keys: vec!["alpha".to_string()],
-            is_incomplete: false,
-            selected: 0,
-            scroll_offset: 0,
-            triggered_by_char: false,
-            doc_pane: default_completion_doc_pane(),
-            doc_focused: false,
-            doc_pane_gen: None,
-            pending_resolve_idx: None,
-            resolved_indices: HashSet::new(),
-        }));
+            }]);
         assert_eq!(app.focus_target(), FocusTarget::CompletionList);
         assert_eq!(app.desired_cursor_style(), SetCursorStyle::BlinkingBar);
 
-        if let CompletionUiState::Open(ref mut c) = app.active_file_mut().completion {
-            c.doc_focused = true;
-        }
+        app.active_file_mut()
+            .completion
+            .set_doc_focused_for_test(true);
         assert_eq!(app.focus_target(), FocusTarget::CompletionDocs);
         assert_eq!(app.desired_cursor_style(), SetCursorStyle::SteadyBlock);
 
-        app.active_document_mut().hover_popup = Some(default_completion_doc_pane());
+        let dummy_pane = || {
+            FloatingPane::new_read_only("Docs", crate::text::ReadOnlyText::new(""), 40, 10, true)
+        };
+        app.active_document_mut().hover_popup = Some(dummy_pane());
         assert_eq!(app.focus_target(), FocusTarget::HoverPopup);
         assert_eq!(app.desired_cursor_style(), SetCursorStyle::SteadyBlock);
 
-        app.active_document_mut().help_popup = Some(default_completion_doc_pane());
+        app.active_document_mut().help_popup = Some(dummy_pane());
         assert_eq!(app.focus_target(), FocusTarget::HelpPopup);
         assert_eq!(app.desired_cursor_style(), SetCursorStyle::SteadyBlock);
 

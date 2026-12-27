@@ -137,33 +137,20 @@ impl App {
         Ok(())
     }
     pub(super) fn accept_selected_completion(&mut self) {
-        let old = std::mem::replace(
-            &mut self.active_file_mut().completion,
-            CompletionUiState::Closed,
-        );
-        let CompletionUiState::Open(state) = old else {
-            return;
-        };
-        let had_pending_resolve = self
+        let outcome = self.active_file_mut().completion.accept_selected();
+        self.pending_lsp_requests
+            .remove(&LspRequestKind::Completion);
+        let cancel_resolve = self
             .pending_lsp_requests
             .remove(&LspRequestKind::CompletionResolve)
             .is_some()
-            || state.pending_resolve_idx.is_some();
-        self.pending_lsp_requests
-            .remove(&LspRequestKind::Completion);
-        self.active_file_mut().completion_resolve_started_at = None;
-        self.active_file_mut().completion_popup_inner_width = None;
-        if had_pending_resolve && let Some(ref tx) = self.to_lsp_tx {
+            || outcome.cancel_resolve;
+        if cancel_resolve && let Some(ref tx) = self.to_lsp_tx {
             let _ = tx.send(ToLspMessage::Cancel(LspRequestKind::CompletionResolve));
         }
-        let Some(&item_idx) = state.filtered_indices.get(state.selected) else {
+        let Some(item) = outcome.item else {
             return;
         };
-        let mut all_items = state.all_items;
-        if item_idx >= all_items.len() {
-            return;
-        }
-        let item = all_items.swap_remove(item_idx);
         let main_edit = match item.text_edit {
             Some(CompletionItemTextEdit::TextEdit(edit)) => {
                 TextEdit::new(edit.range, edit.new_text)
@@ -773,152 +760,41 @@ impl App {
         }
     }
 
-    fn completion_doc_pane_dims(&self) -> Option<(usize, usize)> {
-        let CompletionUiState::Open(ref completion) = self.active_file().completion else {
-            return None;
-        };
-        Some((
-            completion.doc_pane.view.width,
-            completion.doc_pane.view.height,
-        ))
-    }
-
     fn handle_completion_docs_key(&mut self, key: event::KeyEvent) {
-        self.active_file_mut().lsp_status_message = None;
-        let Some((width, height)) = self.completion_doc_pane_dims() else {
-            return;
-        };
-        if key.code == KeyCode::F(2) {
-            if let CompletionUiState::Open(ref mut completion) = self.active_file_mut().completion {
-                completion.doc_focused = false;
-                completion.doc_pane.clear_keymap();
-            }
-            return;
-        }
-        let is_searching = matches!(
-            &self.active_file().completion,
-            CompletionUiState::Open(c) if c.doc_pane.search_prompt().is_some()
-        );
-        if matches!(key.code, KeyCode::Enter | KeyCode::Tab) && !is_searching {
-            self.accept_selected_completion();
-            return;
-        }
-        let _ = self.sync_active_completion_doc_pane(width, height);
-        let outcome = match self.active_file_mut().completion {
-            CompletionUiState::Open(ref mut completion) => {
-                completion.doc_pane.handle_embedded_key(&key)
-            }
-            _ => return,
-        };
+        let doc = &mut self.documents[self.active_document];
+        doc.file.lsp_status_message = None;
+        let outcome = doc
+            .file
+            .completion
+            .handle_docs_key(key, &mut doc.file.doc_lines_cache);
         match outcome {
-            PaneKeyOutcome::Handled => {}
-            PaneKeyOutcome::Yank(text) => {
+            CompletionDocsKeyOutcome::Handled => {}
+            CompletionDocsKeyOutcome::Accept => self.accept_selected_completion(),
+            CompletionDocsKeyOutcome::Yank(text) => {
                 self.active_document_mut().yank_buffer = text;
                 self.active_document_mut().yank_is_linewise = false;
             }
-            PaneKeyOutcome::Close => {
-                if let CompletionUiState::Open(ref mut completion) =
-                    self.active_file_mut().completion
-                {
-                    completion.doc_focused = false;
-                    completion.doc_pane.clear_keymap();
-                }
-            }
-            PaneKeyOutcome::Unhandled => {
-                if let CompletionUiState::Open(ref mut completion) =
-                    self.active_file_mut().completion
-                {
-                    completion.doc_focused = false;
-                    completion.doc_pane.clear_keymap();
-                }
-                self.handle_insert_mode_key(key);
-            }
+            CompletionDocsKeyOutcome::FallbackToInsert(key) => self.handle_insert_mode_key(key),
         }
     }
 
     fn handle_completion_list_key(&mut self, key: event::KeyEvent) {
-        self.active_file_mut().lsp_status_message = None;
-        if key.code == KeyCode::F(2) {
-            if let CompletionUiState::Open(ref mut completion) = self.active_file_mut().completion {
-                completion.doc_focused = true;
-                completion.doc_pane.clear_keymap();
-            }
-            return;
-        }
-        match key.code {
-            KeyCode::Down => {
-                if let CompletionUiState::Open(ref mut completion) =
-                    self.active_file_mut().completion
-                {
-                    let len = completion.filtered_indices.len();
-                    if len > 0 {
-                        completion.selected = (completion.selected + 1) % len;
-                        completion.doc_pane.reset_view();
-                        completion.doc_pane_gen = None;
-                        completion.doc_focused = false;
-                        clamp_popup_scroll(
-                            completion.selected,
-                            &mut completion.scroll_offset,
-                            POPUP_MAX_VISIBLE,
-                        );
-                    }
-                }
+        let doc = &mut self.documents[self.active_document];
+        doc.file.lsp_status_message = None;
+        let outcome = doc
+            .file
+            .completion
+            .handle_list_key(key, &mut doc.file.doc_lines_cache);
+        match outcome {
+            CompletionListKeyOutcome::Handled => {}
+            CompletionListKeyOutcome::SelectionChanged => {
                 self.request_resolve_selected_completion();
             }
-            KeyCode::Up => {
-                if let CompletionUiState::Open(ref mut completion) =
-                    self.active_file_mut().completion
-                {
-                    let len = completion.filtered_indices.len();
-                    if len > 0 {
-                        completion.selected = if completion.selected == 0 {
-                            len - 1
-                        } else {
-                            completion.selected - 1
-                        };
-                        completion.doc_pane.reset_view();
-                        completion.doc_pane_gen = None;
-                        completion.doc_focused = false;
-                        clamp_popup_scroll(
-                            completion.selected,
-                            &mut completion.scroll_offset,
-                            POPUP_MAX_VISIBLE,
-                        );
-                    }
-                }
-                self.request_resolve_selected_completion();
+            CompletionListKeyOutcome::Accept => self.accept_selected_completion(),
+            CompletionListKeyOutcome::Close(cancels) => {
+                self.reconcile_completion_cancels(cancels);
             }
-            KeyCode::PageDown | KeyCode::PageUp => {
-                if let Some((width, height)) = self.completion_doc_pane_dims() {
-                    let _ = self.sync_active_completion_doc_pane(width, height);
-                    let motion = if key.code == KeyCode::PageDown {
-                        Motion::PageDown
-                    } else {
-                        Motion::PageUp
-                    };
-                    if let CompletionUiState::Open(ref mut completion) =
-                        self.active_file_mut().completion
-                    {
-                        completion.doc_pane.scroll_motion(motion, 1);
-                    }
-                }
-            }
-            KeyCode::Enter | KeyCode::Tab => {
-                self.accept_selected_completion();
-            }
-            KeyCode::Esc => {
-                let pending_resolve = matches!(
-                    &self.active_file().completion,
-                    CompletionUiState::Open(c) if c.pending_resolve_idx.is_some()
-                );
-                if pending_resolve && let Some(ref tx) = self.to_lsp_tx {
-                    let _ = tx.send(ToLspMessage::Cancel(LspRequestKind::CompletionResolve));
-                }
-                self.close_completion();
-            }
-            _ => {
-                self.handle_insert_mode_key(key);
-            }
+            CompletionListKeyOutcome::FallbackToInsert(key) => self.handle_insert_mode_key(key),
         }
     }
 
@@ -1934,55 +1810,38 @@ mod tests {
     fn f2_focuses_completion_docs_and_routes_motions_to_doc_view() {
         let mut app = test_app("fn main() {}");
         app.active_document_mut().mode = Mode::Insert;
-        app.active_file_mut().completion = CompletionUiState::Open(Box::new(CompletionState {
-            all_items: vec![CompletionItem {
+        app.active_file_mut().completion.open_configured_for_test(
+            vec![CompletionItem {
                 label: "println!".to_string(),
                 documentation: Some(Documentation::String(
                     "first line\nsecond line\nthird line".to_string(),
                 )),
                 ..Default::default()
             }],
-            filtered_indices: vec![0],
-            lowercase_filter_keys: Vec::new(),
-            is_incomplete: false,
-            selected: 0,
-            scroll_offset: 0,
-            triggered_by_char: false,
-            doc_pane: FloatingPane::new_read_only(
-                "Docs",
-                crate::text::ReadOnlyText::new(""),
-                20,
-                3,
-                true,
-            ),
-            doc_focused: false,
-            doc_pane_gen: None,
-            pending_resolve_idx: None,
-            resolved_indices: HashSet::new(),
-        }));
+            0,
+            false,
+            false,
+            FloatingPane::new_read_only("Docs", crate::text::ReadOnlyText::new(""), 20, 3, true),
+        );
 
         press(&mut app, KeyCode::F(2));
-        {
-            let CompletionUiState::Open(ref state) = app.active_file().completion else {
-                panic!("completion should stay open");
-            };
-            assert!(state.doc_focused);
-        }
+        assert!(app.active_file().completion.is_open());
+        assert!(app.active_file().completion.is_docs_focused());
+
         press(&mut app, KeyCode::Char('G'));
-        {
-            let CompletionUiState::Open(ref state) = app.active_file().completion else {
-                panic!("completion should stay open");
-            };
-            assert!(state.doc_pane.view.cursor.index > 0);
-            assert!(state.doc_focused);
-        }
+        assert!(app.active_file().completion.is_open());
+        assert!(
+            app.active_file()
+                .completion
+                .doc_pane()
+                .is_some_and(|p| p.view.cursor.index > 0)
+        );
+        assert!(app.active_file().completion.is_docs_focused());
+
         press(&mut app, KeyCode::Esc);
-        {
-            let CompletionUiState::Open(ref state) = app.active_file().completion else {
-                panic!("Esc in focused docs should return focus, not close completion");
-            };
-            assert!(!state.doc_focused);
-        }
+        assert!(app.active_file().completion.is_open());
+        assert!(!app.active_file().completion.is_docs_focused());
+
         press(&mut app, KeyCode::F(2));
         press(&mut app, KeyCode::Char('x'));
         let mut text = String::new();
@@ -1991,9 +1850,42 @@ mod tests {
             text.contains('x'),
             "unhandled docs key should fall back to insert"
         );
-        if let CompletionUiState::Open(ref state) = app.active_file().completion {
-            assert!(!state.doc_focused);
-        }
+        assert!(!app.active_file().completion.is_docs_focused());
+    }
+
+    #[test]
+    fn esc_on_open_completion_with_pending_resolve_cancels_once() {
+        let mut app = test_app("fn main() {}");
+        let (lsp_tx, lsp_rx) = mpsc::channel();
+        app.to_lsp_tx = Some(lsp_tx);
+        app.active_document_mut().mode = Mode::Insert;
+        app.active_file_mut()
+            .completion
+            .open_for_test(vec![CompletionItem {
+                label: "alpha".to_string(),
+                ..Default::default()
+            }]);
+        let token = app.track_lsp_request(LspRequestKind::CompletionResolve);
+        assert!(token > 0);
+        app.active_file_mut()
+            .completion
+            .set_pending_resolve_for_test(Some(0));
+
+        press(&mut app, KeyCode::Esc);
+
+        assert!(!app.active_file().completion.is_active());
+        assert!(
+            !app.pending_lsp_requests
+                .contains_key(&LspRequestKind::CompletionResolve)
+        );
+        assert!(matches!(
+            lsp_rx.try_recv().unwrap(),
+            ToLspMessage::Cancel(LspRequestKind::CompletionResolve)
+        ));
+        assert!(
+            lsp_rx.try_recv().is_err(),
+            "Esc must emit Cancel(CompletionResolve) exactly once"
+        );
     }
 
     #[test]
@@ -2631,28 +2523,14 @@ mod tests {
         assert_eq!(buffer_text(&app), "abc");
 
         // 2. KeyCode::Right in Insert mode closes completion popup.
-        app.active_file_mut().completion = CompletionUiState::Open(Box::new(CompletionState {
-            all_items: vec![CompletionItem {
+        app.active_file_mut()
+            .completion
+            .open_for_test(vec![CompletionItem {
                 label: "alpha".to_string(),
                 ..Default::default()
-            }],
-            filtered_indices: vec![0],
-            lowercase_filter_keys: Vec::new(),
-            is_incomplete: false,
-            selected: 0,
-            scroll_offset: 0,
-            triggered_by_char: false,
-            doc_pane: default_completion_doc_pane(),
-            doc_focused: false,
-            doc_pane_gen: None,
-            pending_resolve_idx: None,
-            resolved_indices: HashSet::new(),
-        }));
+            }]);
         press(&mut app, KeyCode::Right);
-        assert!(matches!(
-            app.active_file().completion,
-            CompletionUiState::Closed
-        ));
+        assert!(!app.active_file().completion.is_active());
 
         // 3. KeyCode::Right across a lone `\r` at EOF never advances past tree_len or panics.
         let mut cr_app = test_app("a\n\r");
