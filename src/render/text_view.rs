@@ -7,14 +7,14 @@ use ratatui::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 
-use super::decorations::{DecorationLayers, IndexedStyleLayer, SweepScratch, sweep_local_spans};
+use super::decorations::{IndexedStyleLayer, SweepScratch, sweep_local_spans};
 use crate::{
     text::{
         TextSource, TextStyleSpan, fast_str_width, fast_unicode_truncate,
         fast_unicode_truncate_start,
     },
     theme,
-    view::{BufferView, LineLayout, LineType, TextEditorLine, Viewport},
+    view::{BufferView, LineLayout, LineType, TextEditorLine},
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -65,12 +65,7 @@ fn text_view_inner(area: Rect, options: &TextViewOptions) -> Option<Rect> {
 
 /// Draw pre-rendered lines using the shared text-view chrome (clear, border,
 /// background, and clipping paragraph).
-pub fn draw_lines(
-    frame: &mut Frame,
-    area: Rect,
-    lines: Vec<Line<'static>>,
-    options: &TextViewOptions,
-) {
+fn draw_lines(frame: &mut Frame, area: Rect, lines: Vec<Line<'static>>, options: &TextViewOptions) {
     let Some(inner) = text_view_inner(area, options) else {
         return;
     };
@@ -376,46 +371,6 @@ fn draw_text_view_with_layout(
     None
 }
 
-fn styled_window_line_with_scratch(
-    content: &str,
-    global_start: usize,
-    decorations: &DecorationLayers,
-    local_spans: &mut Vec<(usize, usize, Style)>,
-    boundaries: &mut Vec<usize>,
-    sweep_scratch: &mut SweepScratch,
-) -> Line<'static> {
-    if content.is_empty() {
-        return Line::from("");
-    }
-    if decorations.is_empty() {
-        return Line::from(Span::raw(content.to_string()));
-    }
-    let global_end = global_start + content.len();
-    decorations.collect_local_spans(global_start..global_end, local_spans, boundaries);
-    if local_spans.is_empty() {
-        return Line::from(Span::raw(content.to_string()));
-    }
-    boundaries.sort_unstable();
-    boundaries.dedup();
-    let mut spans = Vec::with_capacity(boundaries.len().saturating_sub(1));
-    sweep_local_spans(
-        local_spans,
-        boundaries,
-        sweep_scratch,
-        |start, end, style| {
-            if !content.is_char_boundary(start) || !content.is_char_boundary(end) {
-                return;
-            }
-            let slice = content[start..end].to_string();
-            match style {
-                Some(style) => spans.push(Span::styled(slice, style)),
-                None => spans.push(Span::raw(slice)),
-            }
-        },
-    );
-    Line::from(spans)
-}
-
 /// Slices a single viewport row for display, handling wrapping and horizontal scroll.
 ///
 /// Returns `Some((visible_slice, rel_byte_start_in_window_text, pad_cols))`, where
@@ -467,72 +422,6 @@ pub fn slice_viewport_row(
     Some((trimmed, start.saturating_add(prefix_difference), pad_cols))
 }
 
-/// Render the visible window of the lazy `Viewport` with resolved decoration
-/// layers. Styles are expressed in global buffer byte offsets and clipped to
-/// each visible render line; only the queried window is touched, keeping large
-/// files lazy.
-#[must_use]
-pub fn viewport_lines(
-    viewport: &Viewport,
-    view: &BufferView,
-    decorations: &DecorationLayers,
-) -> Vec<Line<'static>> {
-    let window_text = &viewport.window_text;
-    let mut visible_lines = Vec::with_capacity(view.height);
-    let mut local_spans: Vec<(usize, usize, Style)> = Vec::with_capacity(32);
-    let mut boundaries: Vec<usize> = Vec::with_capacity(64);
-    let mut sweep_scratch = SweepScratch::default();
-    for &line in viewport
-        .render_lines
-        .iter()
-        .skip(viewport.top_visible_line.pos_into_render_lines)
-        .take(view.height)
-    {
-        let Some((trimmed, rel_start, pad_cols)) = slice_viewport_row(
-            window_text,
-            line,
-            view.wrap,
-            viewport.start_of_line,
-            view.width,
-        ) else {
-            visible_lines.push(Line::from(""));
-            continue;
-        };
-        if trimmed.is_empty() && pad_cols == 0 {
-            visible_lines.push(Line::from(""));
-            continue;
-        }
-        if trimmed.is_empty() && pad_cols > 0 {
-            let pad = if pad_cols == 1 {
-                Span::raw(" ")
-            } else {
-                Span::raw(" ".repeat(pad_cols))
-            };
-            visible_lines.push(Line::from(pad));
-            continue;
-        }
-        let global_start = viewport.buffer_start_index.saturating_add(rel_start);
-        let mut rendered = styled_window_line_with_scratch(
-            trimmed,
-            global_start,
-            decorations,
-            &mut local_spans,
-            &mut boundaries,
-            &mut sweep_scratch,
-        );
-        if pad_cols > 0 {
-            let pad = if pad_cols == 1 {
-                Span::raw(" ")
-            } else {
-                Span::raw(" ".repeat(pad_cols))
-            };
-            rendered.spans.insert(0, pad);
-        }
-        visible_lines.push(rendered);
-    }
-    visible_lines
-}
-
 /// Width of the widest visible logical line (used to size small floating
 /// documentation buffers before rendering).
 #[must_use]
@@ -552,9 +441,77 @@ pub fn max_line_width(text: &dyn TextSource) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::render::decorations::DecorationLayers;
     use crate::text::ReadOnlyText;
-    use crate::view::{BufferView, ViewMode};
+    use crate::view::{BufferView, ViewMode, Viewport};
     use ratatui::{Terminal, backend::TestBackend};
+
+    /// Renders visible viewport rows using the same `slice_viewport_row` +
+    /// `sweep_local_spans` primitives as `App::render_editor_gutter_and_text`.
+    fn render_viewport_rows(
+        viewport: &Viewport,
+        view: &BufferView,
+        decorations: &DecorationLayers,
+    ) -> Vec<Line<'static>> {
+        let window_text = &viewport.window_text;
+        let mut local_spans = Vec::new();
+        let mut boundaries = Vec::new();
+        let mut sweep_scratch = SweepScratch::default();
+        let mut lines = Vec::new();
+        for &line in viewport
+            .render_lines
+            .iter()
+            .skip(viewport.top_visible_line.pos_into_render_lines)
+            .take(view.height)
+        {
+            let Some((trimmed, rel_start, pad_cols)) = slice_viewport_row(
+                window_text,
+                line,
+                view.wrap,
+                viewport.start_of_line,
+                view.width,
+            ) else {
+                lines.push(Line::from(""));
+                continue;
+            };
+            let mut spans = Vec::new();
+            if pad_cols > 0 {
+                spans.push(Span::raw(" ".repeat(pad_cols)));
+            }
+            if !trimmed.is_empty() {
+                let global_start = viewport.buffer_start_index.saturating_add(rel_start);
+                let global_end = global_start.saturating_add(trimmed.len());
+                decorations.collect_local_spans(
+                    global_start..global_end,
+                    &mut local_spans,
+                    &mut boundaries,
+                );
+                if local_spans.is_empty() {
+                    spans.push(Span::raw(trimmed.to_string()));
+                } else {
+                    boundaries.sort_unstable();
+                    boundaries.dedup();
+                    sweep_local_spans(
+                        &local_spans,
+                        &boundaries,
+                        &mut sweep_scratch,
+                        |start, end, style| {
+                            if !trimmed.is_char_boundary(start) || !trimmed.is_char_boundary(end) {
+                                return;
+                            }
+                            let slice = trimmed[start..end].to_string();
+                            match style {
+                                Some(style) => spans.push(Span::styled(slice, style)),
+                                None => spans.push(Span::raw(slice)),
+                            }
+                        },
+                    );
+                }
+            }
+            lines.push(Line::from(spans));
+        }
+        lines
+    }
 
     fn render_to_text(
         view: &BufferView,
@@ -640,7 +597,7 @@ mod tests {
     }
 
     #[test]
-    fn viewport_lines_resolve_shared_decoration_layers() {
+    fn slice_viewport_row_and_sweep_resolve_shared_decoration_layers() {
         use crate::render::decorations::{
             DecorationLayers, diagnostic_spans, syntax_spans, visual_selection_spans,
         };
@@ -653,7 +610,7 @@ mod tests {
         layers.push(syntax_spans(&[(Style::default().fg(Color::Red), 0..2)]));
         layers.push(diagnostic_spans(&[(Color::Yellow, 0..2)]));
         layers.push(visual_selection_spans(0..1));
-        let lines = viewport_lines(&viewport, &view, &layers);
+        let lines = render_viewport_rows(&viewport, &view, &layers);
         assert_eq!(lines.len(), 3);
         let first_style = lines[0]
             .spans
@@ -676,7 +633,7 @@ mod tests {
     }
 
     #[test]
-    fn viewport_lines_support_horizontal_scroll_without_duplicating_editor_layout() {
+    fn slice_viewport_row_supports_horizontal_scroll_without_duplicating_editor_layout() {
         let text = ReadOnlyText::new("abcdefghij\nxy");
         let mut viewport = Viewport::default();
         text.copy_lines(0, 10, &mut viewport.window_text);
@@ -684,7 +641,7 @@ mod tests {
         viewport.start_of_line = 4;
         let mut view = BufferView::new(4, 4, false);
         view.wrap = false;
-        let lines = viewport_lines(&viewport, &view, &DecorationLayers::new());
+        let lines = render_viewport_rows(&viewport, &view, &DecorationLayers::new());
         let first: String = lines[0].spans.iter().map(|s| s.content.clone()).collect();
         assert_eq!(first, "efgh");
     }
@@ -898,7 +855,7 @@ mod tests {
     }
 
     #[test]
-    fn viewport_lines_pads_split_wide_char_on_horizontal_scroll() {
+    fn slice_viewport_row_pads_split_wide_char_on_horizontal_scroll() {
         let text = ReadOnlyText::new("漢abc");
         let mut viewport = Viewport::default();
         text.copy_lines(0, 10, &mut viewport.window_text);
@@ -907,19 +864,19 @@ mod tests {
 
         let mut view = BufferView::new(4, 2, false);
         view.wrap = false;
-        let lines = viewport_lines(&viewport, &view, &DecorationLayers::new());
+        let lines = render_viewport_rows(&viewport, &view, &DecorationLayers::new());
         let rendered: String = lines[0].spans.iter().map(|s| s.content.as_ref()).collect();
         assert_eq!(rendered, " abc");
 
         // Narrower width truncates after accounting for the leading pad column
         view.width = 3;
-        let lines = viewport_lines(&viewport, &view, &DecorationLayers::new());
+        let lines = render_viewport_rows(&viewport, &view, &DecorationLayers::new());
         let rendered: String = lines[0].spans.iter().map(|s| s.content.as_ref()).collect();
         assert_eq!(rendered, " ab");
 
         // Width == 1 shows only the pad column
         view.width = 1;
-        let lines = viewport_lines(&viewport, &view, &DecorationLayers::new());
+        let lines = render_viewport_rows(&viewport, &view, &DecorationLayers::new());
         let rendered: String = lines[0].spans.iter().map(|s| s.content.as_ref()).collect();
         assert_eq!(rendered, " ");
     }

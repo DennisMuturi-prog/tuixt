@@ -2338,8 +2338,9 @@ mod tests {
                     + app.active_viewport().row_number
                     < app.active_viewport().render_lines.len()
             );
-            // Calling get_display_content must not panic after scrolled undo/redo.
-            assert!(!app.get_display_content().is_empty());
+            // Rendering through the production seam must not panic after scrolled undo/redo.
+            let buf = app.render_to_buffer();
+            assert!(buf.area.width > 0 && buf.area.height > 0);
         }
     }
 
@@ -2376,7 +2377,8 @@ mod tests {
                 + app.active_viewport().row_number
                 < app.active_viewport().render_lines.len()
         );
-        assert!(!app.get_display_content().is_empty());
+        let buf = app.render_to_buffer();
+        assert!(buf.area.width > 0 && buf.area.height > 0);
 
         // Branch 2: offset < buffer_start_index (jump far down so buffer_start_index > 0).
         app.jump_to_document_line(20);
@@ -2390,7 +2392,8 @@ mod tests {
                 + app.active_viewport().row_number
                 < app.active_viewport().render_lines.len()
         );
-        assert!(!app.get_display_content().is_empty());
+        let buf = app.render_to_buffer();
+        assert!(buf.area.width > 0 && buf.area.height > 0);
     }
 
     #[test]
@@ -2611,13 +2614,23 @@ mod tests {
             !syntax.has_parse_error(),
             "freshly parsed syntax tree after growth fallback should have no parse errors"
         );
-        let lines = app.get_display_content();
+        let buf = app.render_to_buffer();
+        let (_, text_rect) = app.rendered_editor_rects(buf.area);
         let expected_kw = theme::style_for_capture("keyword");
-        assert!(lines[0].spans.iter().any(|span| {
-            span.content.as_ref() == "fn"
-                && span.style.fg == expected_kw.fg
-                && span.style.add_modifier == expected_kw.add_modifier
-        }));
+        let row0: String = (text_rect.x..text_rect.right())
+            .map(|x| buf[(x, text_rect.y)].symbol())
+            .collect();
+        let fn_col = row0
+            .find("fn")
+            .unwrap_or_else(|| panic!("expected 'fn' on row 0, got {row0:?}"));
+        let fn_x = text_rect.x + row0[..fn_col].chars().count() as u16;
+        assert_eq!(buf[(fn_x, text_rect.y)].fg, expected_kw.fg.unwrap());
+        assert_eq!(buf[(fn_x, text_rect.y)].modifier, expected_kw.add_modifier);
+        assert_eq!(buf[(fn_x + 1, text_rect.y)].fg, expected_kw.fg.unwrap());
+        assert_eq!(
+            buf[(fn_x + 1, text_rect.y)].modifier,
+            expected_kw.add_modifier
+        );
 
         // Now edit completely outside the current syntax_window and verify fallback invalidates again.
         let far_offset = app.active_buffer().tree().get_tree_len();
@@ -2640,12 +2653,31 @@ mod tests {
             !syntax.has_parse_error(),
             "freshly parsed syntax tree after out-of-window edit should have no parse errors"
         );
-        let tail_lines = app.get_display_content();
-        assert!(tail_lines[0].spans.iter().any(|span| {
-            span.content.as_ref() == "fn"
-                && span.style.fg == expected_kw.fg
-                && span.style.add_modifier == expected_kw.add_modifier
-        }));
+        let tail_buf = app.render_to_buffer();
+        let (_, tail_rect) = app.rendered_editor_rects(tail_buf.area);
+        let tail_row0: String = (tail_rect.x..tail_rect.right())
+            .map(|x| tail_buf[(x, tail_rect.y)].symbol())
+            .collect();
+        let tail_fn_col = tail_row0
+            .find("fn")
+            .unwrap_or_else(|| panic!("expected 'fn' on tail row 0, got {tail_row0:?}"));
+        let tail_fn_x = tail_rect.x + tail_row0[..tail_fn_col].chars().count() as u16;
+        assert_eq!(
+            tail_buf[(tail_fn_x, tail_rect.y)].fg,
+            expected_kw.fg.unwrap()
+        );
+        assert_eq!(
+            tail_buf[(tail_fn_x, tail_rect.y)].modifier,
+            expected_kw.add_modifier
+        );
+        assert_eq!(
+            tail_buf[(tail_fn_x + 1, tail_rect.y)].fg,
+            expected_kw.fg.unwrap()
+        );
+        assert_eq!(
+            tail_buf[(tail_fn_x + 1, tail_rect.y)].modifier,
+            expected_kw.add_modifier
+        );
     }
 
     #[test]

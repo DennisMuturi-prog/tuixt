@@ -532,18 +532,16 @@ fn lsp_diagnostics_navigation_and_rendering() {
     app.jump_to_diagnostic(DiagnosticDirection::Prev);
     assert_eq!(app.active_view().cursor.index, warn2_off);
 
-    // Gutter colors line 1 red and line 2 yellow
-    let gutter = app.get_line_numbers_gutter();
-    assert_eq!(gutter[1].spans[0].style.fg, Some(Color::Red));
-    assert_eq!(gutter[2].spans[0].style.fg, Some(Color::Yellow));
+    // Gutter colors line 1 red and line 2 yellow, and text underlines the diagnostic span
+    let buf = app.render_to_buffer();
+    let (gutter_rect, text_rect) = app.rendered_editor_rects(buf.area);
+    assert_eq!(buf[(gutter_rect.x, gutter_rect.y + 1)].fg, Color::Red);
+    assert_eq!(buf[(gutter_rect.x, gutter_rect.y + 2)].fg, Color::Yellow);
 
-    // Display content underlines the diagnostic span
-    let display = app.get_display_content();
-    let has_underlined_red = display[1].spans.iter().any(|s| {
-        s.style
-            .add_modifier
-            .contains(ratatui::style::Modifier::UNDERLINED)
-            && s.style.underline_color == Some(Color::Red)
+    let has_underlined_red = (text_rect.x..text_rect.right()).any(|x| {
+        let cell = &buf[(x, text_rect.y + 1)];
+        cell.modifier.contains(ratatui::style::Modifier::UNDERLINED)
+            && cell.underline_color == Color::Red
     });
     assert!(has_underlined_red);
 }
@@ -1117,9 +1115,8 @@ fn completion_resolve_merges_docs_and_caches_result() {
             Some("macro_rules! println")
         );
         assert!(state.all_items[0].documentation.is_some());
-        let text = crate::render::decorations::documentation_to_read_only(
-            state.all_items[0].documentation.as_ref().unwrap(),
-        );
+        let text =
+            ui::documentation_to_read_only(state.all_items[0].documentation.as_ref().unwrap());
         assert_eq!(text.text(), "Print\nPrints to stdout.\nprintln!(\"hi\");");
     } else {
         panic!("expected Open completion state");
@@ -1878,8 +1875,8 @@ fn highlight_markdown_and_completion_filter_caches_reuse_and_invalidate() {
         .as_ref()
         .unwrap()
         .highlight_range(app.active_buffer().text(), query_range.clone());
-    let lines = app.get_display_content();
-    assert!(!lines.is_empty());
+    let buf = app.render_to_buffer();
+    assert!(buf.area.width > 0 && buf.area.height > 0);
     let second_layer = app
         .active_file()
         .syntax
@@ -1892,7 +1889,7 @@ fn highlight_markdown_and_completion_filter_caches_reuse_and_invalidate() {
     );
 
     app.insert(0, "// comment\n");
-    let _ = app.get_display_content();
+    let _ = app.render_to_buffer();
     let after_edit_range = app
         .active_document()
         .query_range(app.active_document().visible_start_byte());
@@ -2520,13 +2517,12 @@ fn gutter_expands_for_large_line_numbers_without_truncating() {
     assert_eq!(app.active_view().width, 85 - 7);
 
     press_key(&mut app, KeyCode::Char('G'));
-    let gutter: Vec<String> = app
-        .get_line_numbers_gutter()
-        .iter()
-        .map(|line| {
-            line.spans
-                .iter()
-                .map(|span| span.content.as_ref())
+    let buf = app.render_to_buffer();
+    let (gutter_rect, _) = app.rendered_editor_rects(buf.area);
+    let gutter: Vec<String> = (gutter_rect.y..gutter_rect.bottom())
+        .map(|y| {
+            (gutter_rect.x..gutter_rect.right())
+                .map(|x| buf[(x, y)].symbol())
                 .collect()
         })
         .collect();
@@ -2594,18 +2590,17 @@ fn opening_large_file_keeps_layout_highlighting_and_line_jumps_consistent() {
         .tree()
         .get_line_text(top_line, &mut expected_line);
     let expected_line = expected_line.trim_end_matches(['\r', '\n']);
-    let displayed = app.get_display_content();
-    let first_line: String = displayed[0]
-        .spans
-        .iter()
-        .map(|span| span.content.as_ref())
+    let buf = app.render_to_buffer();
+    let (_, text_rect) = app.rendered_editor_rects(buf.area);
+    let first_line: String = (text_rect.x..text_rect.right())
+        .map(|x| buf[(x, text_rect.y)].symbol())
         .collect();
-    assert_eq!(first_line, expected_line);
+    assert_eq!(first_line.trim_end(), expected_line);
     assert!(
-        displayed[0]
-            .spans
-            .iter()
-            .any(|span| span.style.fg.is_some()),
+        (text_rect.x..text_rect.right()).any(|x| {
+            let fg = buf[(x, text_rect.y)].fg;
+            fg != ratatui::style::Color::Reset && fg != theme::TEXT
+        }),
         "visible lines after a long scroll should keep syntax highlighting"
     );
 

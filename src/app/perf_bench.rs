@@ -270,17 +270,23 @@ fn run_perf_benchmarks() {
         let mut terminal = Terminal::new(TestBackend::new(125, 50)).unwrap();
         terminal.draw(|f| app.draw(f)).unwrap();
 
+        let area = terminal
+            .size()
+            .map(|s| ratatui::layout::Rect::new(0, 0, s.width, s.height))
+            .unwrap();
         let t0 = Instant::now();
         for _ in 0..200 {
-            let _ = std::hint::black_box(app.get_display_content());
+            let _ = std::hint::black_box(app.prepare_frame(area));
         }
-        let disp = t0.elapsed();
+        let prep = t0.elapsed();
 
+        let prepared = app.prepare_frame(area);
+        let app_ref: &App = &app;
         let t0 = Instant::now();
         for _ in 0..200 {
-            let _ = std::hint::black_box(app.get_line_numbers_gutter());
+            terminal.draw(|f| app_ref.render(f, &prepared)).unwrap();
         }
-        let gutter = t0.elapsed();
+        let render_only = t0.elapsed();
 
         let t0 = Instant::now();
         for _ in 0..200 {
@@ -325,12 +331,12 @@ fn run_perf_benchmarks() {
 
         println!("\n--- Breakdown ---");
         println!(
-            "get_display_content (cached):    {:>10.2} us/frame",
-            disp.as_secs_f64() * 1e6 / 200.0
+            "prepare_frame (cached):          {:>10.2} us/frame",
+            prep.as_secs_f64() * 1e6 / 200.0
         );
         println!(
-            "get_line_numbers_gutter:         {:>10.2} us/frame",
-            gutter.as_secs_f64() * 1e6 / 200.0
+            "render (&self, prepared):        {:>10.2} us/frame",
+            render_only.as_secs_f64() * 1e6 / 200.0
         );
         println!(
             "terminal.draw(app.draw):         {:>10.2} us/frame",

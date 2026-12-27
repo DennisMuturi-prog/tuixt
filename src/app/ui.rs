@@ -299,16 +299,428 @@ fn prefix_highlight_split_byte(label: &str, prefix_lower: &str) -> Option<usize>
     }
 }
 
+struct EditorLayout {
+    top: Rect,
+    explorer: Option<Rect>,
+    gutter: Rect,
+    text: Rect,
+    footer: Rect,
+}
+
+/// Pre-computed per-frame state produced by [`App::prepare_frame`] so
+/// [`App::render`] can remain strictly immutable (`&self`).
+pub(super) struct PreparedFrame {
+    area: Rect,
+    editor_decorations: Option<crate::render::DecorationLayers>,
+    completion_doc: Option<Rc<crate::text::ReadOnlyText>>,
+    completion_doc_rect: Option<Rect>,
+}
+
+fn documentation_parts(doc: &Documentation) -> (&str, bool) {
+    match doc {
+        Documentation::String(s) => (s.as_str(), false),
+        Documentation::MarkupContent(mc) => (mc.value.as_str(), mc.kind == MarkupKind::Markdown),
+    }
+}
+
+/// Convert LSP hover documentation into the visible, styled text that is shown
+/// in the documentation buffer.
+pub(super) fn documentation_to_read_only(doc: &Documentation) -> crate::text::ReadOnlyText {
+    let (raw, is_markdown) = documentation_parts(doc);
+    crate::render::decorations::format_doc_to_read_only(raw, is_markdown)
+}
+
+fn formatted_doc_text_cached_in(
+    doc_lines_cache: &mut Option<DocLinesCache>,
+    doc: &Documentation,
+) -> Rc<crate::text::ReadOnlyText> {
+    let (raw, is_markdown) = documentation_parts(doc);
+    if let Some(cached) = doc_lines_cache.as_ref()
+        && cached.raw == raw
+        && cached.is_markdown == is_markdown
+    {
+        return Rc::clone(&cached.text);
+    }
+    let text = Rc::new(crate::render::decorations::format_doc_to_read_only(
+        raw,
+        is_markdown,
+    ));
+    *doc_lines_cache = Some(DocLinesCache {
+        raw: raw.to_string(),
+        is_markdown,
+        text: Rc::clone(&text),
+    });
+    text
+}
+
+fn cached_completion_doc_buffer_in(
+    doc_lines_cache: &mut Option<DocLinesCache>,
+    completion_doc_cache: &mut Option<file_state::CompletionDocCacheEntry>,
+    item: &CompletionItem,
+    loading_state: DocLoadingState,
+    inner_width: usize,
+) -> Rc<crate::text::ReadOnlyText> {
+    let show_loading = loading_state == DocLoadingState::Loading;
+    let (badge, badge_color) = App::completion_kind_badge(item.kind);
+    let doc_key = item.documentation.as_ref().map(documentation_parts);
+    if let Some(entry) = completion_doc_cache.as_ref() {
+        let k = &entry.key;
+        let doc_matches = match (&k.doc, doc_key) {
+            (None, None) => true,
+            (Some((cached_raw, cached_md)), Some((raw, md))) => {
+                cached_raw.as_str() == raw && *cached_md == md
+            }
+            _ => false,
+        };
+        if k.badge == badge
+            && k.badge_color == badge_color
+            && k.label == item.label
+            && k.detail == item.detail
+            && doc_matches
+            && k.show_loading == show_loading
+            && k.inner_width == inner_width
+        {
+            return Rc::clone(&entry.text);
+        }
+    }
+    let formatted_doc = item
+        .documentation
+        .as_ref()
+        .map(|doc| formatted_doc_text_cached_in(doc_lines_cache, doc));
+    let text = Rc::new(App::build_completion_doc_buffer_with_formatted(
+        item,
+        formatted_doc.as_deref(),
+        loading_state,
+        inner_width,
+    ));
+    *completion_doc_cache = Some(file_state::CompletionDocCacheEntry {
+        key: file_state::CompletionDocCacheKey {
+            badge,
+            badge_color,
+            label: item.label.clone(),
+            detail: item.detail.clone(),
+            doc: doc_key.map(|(raw, md)| (raw.to_string(), md)),
+            show_loading,
+            inner_width,
+        },
+        text: Rc::clone(&text),
+    });
+    text
+}
+
 impl App {
     pub(super) fn draw_synchronized(&mut self, terminal: &mut DefaultTerminal) -> io::Result<()> {
         execute!(terminal.backend_mut(), BeginSynchronizedUpdate)?;
-        let res = terminal.draw(|frame| self.draw(frame)).map(|_| ());
+        let res = terminal
+            .draw(|frame| {
+                let prepared = self.prepare_frame(frame.area());
+                self.render(frame, &prepared);
+            })
+            .map(|_| ());
         let end_res = execute!(terminal.backend_mut(), EndSynchronizedUpdate);
         res.and(end_res)
     }
+
+    #[cfg(test)]
     pub(super) fn draw(&mut self, frame: &mut Frame) {
-        let area = frame.area();
-        if area.width < 11 || area.height < 11 {
+        let prepared = self.prepare_frame(frame.area());
+        self.render(frame, &prepared);
+    }
+
+    #[cfg(test)]
+    pub(super) fn render_to_buffer(&mut self) -> ratatui::buffer::Buffer {
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(
+            self.terminal_width,
+            self.terminal_height,
+        ))
+        .unwrap();
+        terminal.draw(|frame| self.draw(frame)).unwrap();
+        terminal.backend().buffer().clone()
+    }
+
+    #[cfg(test)]
+    pub(super) fn rendered_editor_rects(&self, area: Rect) -> (Rect, Rect) {
+        let layout = self.editor_layout(area);
+        (layout.gutter, layout.text)
+    }
+
+    fn editor_layout(&self, area: Rect) -> EditorLayout {
+        let top = Rect::new(area.x, area.y, area.width, 2);
+        let middle_h = area.height.saturating_sub(EDITOR_CHROME_ROWS);
+        let middle = Rect::new(area.x, area.y + 2, area.width, middle_h);
+        let footer = Rect::new(area.x, area.y + 2 + middle_h, area.width, 3);
+        let (explorer, editor_area) = if self.explorer.open {
+            let explorer_width = (middle.width / 3)
+                .clamp(20, 38)
+                .min(middle.width.saturating_sub(12));
+            if explorer_width >= 14 {
+                (
+                    Some(Rect::new(middle.x, middle.y, explorer_width, middle.height)),
+                    Rect::new(
+                        middle.x + explorer_width,
+                        middle.y,
+                        middle.width.saturating_sub(explorer_width),
+                        middle.height,
+                    ),
+                )
+            } else {
+                (None, middle)
+            }
+        } else {
+            (None, middle)
+        };
+        let gutter_width = self.editor_gutter_width().min(editor_area.width);
+        let gutter = Rect::new(
+            editor_area.x,
+            editor_area.y,
+            gutter_width,
+            editor_area.height,
+        );
+        let text = Rect::new(
+            editor_area.x + gutter_width,
+            editor_area.y,
+            editor_area.width.saturating_sub(gutter_width),
+            editor_area.height,
+        );
+        EditorLayout {
+            top,
+            explorer,
+            gutter,
+            text,
+            footer,
+        }
+    }
+
+    fn floating_pane_rect(
+        area: Rect,
+        pane: &FloatingPane,
+        max_width: usize,
+        max_height: usize,
+    ) -> Rect {
+        let max_content_w =
+            crate::render::max_line_width(pane.buffer.text()).clamp(28, max_width) as u16;
+        let body_height =
+            crate::text::TextSource::line_count(pane.buffer.text()).clamp(1, max_height) as u16;
+        let popup_width = (max_content_w + 4).min(area.width);
+        let popup_height = (body_height + 2).min(area.height);
+        let x = area.x + (area.width.saturating_sub(popup_width)) / 2;
+        let y = area.y + (area.height.saturating_sub(popup_height)) / 2;
+        Rect::new(x, y, popup_width, popup_height)
+    }
+
+    fn completion_popup_rect(&self, area: Rect, text_area: Rect) -> Option<Rect> {
+        if area.width == 0 || area.height == 0 {
+            return None;
+        }
+        let CompletionUiState::Open(ref completion) = self.active_file().completion else {
+            return None;
+        };
+        if completion.filtered_indices.is_empty() {
+            return None;
+        }
+        const MAX_VISIBLE: usize = 10;
+        let visible_count = completion.filtered_indices.len().min(MAX_VISIBLE);
+        let popup_height = u16::try_from(visible_count.saturating_add(2))
+            .unwrap_or(u16::MAX)
+            .min(area.height);
+
+        let max_inner_width = u16::try_from(
+            self.active_file()
+                .completion_popup_inner_width
+                .unwrap_or_else(|| {
+                    completion
+                        .filtered_indices
+                        .iter()
+                        .skip(completion.scroll_offset)
+                        .take(visible_count)
+                        .filter_map(|&idx| completion.all_items.get(idx))
+                        .map(Self::completion_item_inner_width)
+                        .max()
+                        .unwrap_or(18)
+                        .clamp(22, 62)
+                }),
+        )
+        .unwrap_or(u16::MAX);
+        let popup_width = max_inner_width.saturating_add(2).min(area.width);
+
+        let cursor_x = text_area.x.saturating_add(
+            u16::try_from(self.active_viewport().column_number).unwrap_or(u16::MAX),
+        );
+        let cursor_y = text_area
+            .y
+            .saturating_add(u16::try_from(self.active_viewport().row_number).unwrap_or(u16::MAX));
+
+        let area_right = area.x.saturating_add(area.width);
+        let area_bottom = area.y.saturating_add(area.height);
+        let max_x = area_right.saturating_sub(popup_width);
+        let max_y = area_bottom.saturating_sub(popup_height);
+        let x = cursor_x.clamp(area.x, max_x);
+        let raw_y = if cursor_y.saturating_add(1).saturating_add(popup_height) <= area_bottom {
+            cursor_y.saturating_add(1)
+        } else {
+            cursor_y.saturating_sub(popup_height)
+        };
+        let y = raw_y.clamp(area.y, max_y);
+
+        Some(Rect::new(x, y, popup_width, popup_height))
+    }
+
+    fn completion_doc_rect(area: Rect, popup_rect: Rect) -> Option<Rect> {
+        let area_right = area.x + area.width;
+        let area_bottom = area.y + area.height;
+        let space_right = area_right.saturating_sub(popup_rect.x + popup_rect.width);
+        let space_left = popup_rect.x.saturating_sub(area.x);
+        let space_below = area_bottom.saturating_sub(popup_rect.y + popup_rect.height);
+        let space_above = popup_rect.y.saturating_sub(area.y);
+
+        if space_right >= 28 {
+            let width = space_right.min(54);
+            let height = (area_bottom.saturating_sub(popup_rect.y)).min(18).max(
+                popup_rect
+                    .height
+                    .min(area_bottom.saturating_sub(popup_rect.y)),
+            );
+            Some(Rect::new(
+                popup_rect.x + popup_rect.width,
+                popup_rect.y,
+                width,
+                height,
+            ))
+        } else if space_left >= 28 {
+            let width = space_left.min(54);
+            let height = (area_bottom.saturating_sub(popup_rect.y)).min(18).max(
+                popup_rect
+                    .height
+                    .min(area_bottom.saturating_sub(popup_rect.y)),
+            );
+            Some(Rect::new(
+                popup_rect.x.saturating_sub(width),
+                popup_rect.y,
+                width,
+                height,
+            ))
+        } else if space_below >= 5 {
+            let height = space_below.min(10);
+            Some(Rect::new(
+                popup_rect.x,
+                popup_rect.y + popup_rect.height,
+                popup_rect
+                    .width
+                    .max(36)
+                    .min(area_right.saturating_sub(popup_rect.x)),
+                height,
+            ))
+        } else if space_above >= 5 {
+            let height = space_above.min(10);
+            Some(Rect::new(
+                popup_rect.x,
+                popup_rect.y.saturating_sub(height),
+                popup_rect
+                    .width
+                    .max(36)
+                    .min(area_right.saturating_sub(popup_rect.x)),
+                height,
+            ))
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn prepare_frame(&mut self, area: Rect) -> PreparedFrame {
+        if area.width < MIN_TERMINAL_SIZE || area.height < MIN_TERMINAL_SIZE {
+            return PreparedFrame {
+                area,
+                editor_decorations: None,
+                completion_doc: None,
+                completion_doc_rect: None,
+            };
+        }
+        if area.width != self.terminal_width || area.height != self.terminal_height {
+            self.terminal_width = area.width;
+            self.terminal_height = area.height;
+        }
+        if self.screen != Screen::Editor || self.documents.is_empty() {
+            return PreparedFrame {
+                area,
+                editor_decorations: None,
+                completion_doc: None,
+                completion_doc_rect: None,
+            };
+        }
+
+        // Line-number thresholds can change the gutter width while editing.
+        self.sync_active_document_size();
+        self.ensure_syntax_window_for_viewport();
+        let editor_decorations = Some(self.editor_decoration_layers());
+
+        let layout = self.editor_layout(area);
+        if let Some(ref mut pane) = self.active_document_mut().hover_popup {
+            let rect = Self::floating_pane_rect(area, pane, 76, 14);
+            pane.resize(
+                rect.width.saturating_sub(2).max(1) as usize,
+                rect.height.saturating_sub(2).max(1) as usize,
+            );
+        }
+        if let Some(ref mut pane) = self.active_document_mut().help_popup {
+            let rect = Self::floating_pane_rect(area, pane, 78, 30);
+            pane.resize(
+                rect.width.saturating_sub(2).max(1) as usize,
+                rect.height.saturating_sub(2).max(1) as usize,
+            );
+        }
+
+        let mut completion_doc = None;
+        let mut completion_doc_rect = None;
+        if matches!(self.active_document().mode, Mode::Insert)
+            && !self.explorer.open
+            && matches!(self.active_file().completion, CompletionUiState::Open(_))
+            && let Some(popup_rect) = self.completion_popup_rect(area, layout.text)
+            && let Some(doc_rect) = Self::completion_doc_rect(area, popup_rect)
+        {
+            let inner_width = doc_rect.width.saturating_sub(2).max(1) as usize;
+            let inner_height = doc_rect.height.saturating_sub(2).max(1) as usize;
+            let file = self.active_file_mut();
+            if let CompletionUiState::Open(ref mut completion) = file.completion
+                && let Some(&item_idx) = completion.filtered_indices.get(completion.selected)
+                && let Some(item) = completion.all_items.get(item_idx)
+            {
+                let is_resolving = completion.pending_resolve_idx == Some(item_idx);
+                let show_loading = is_resolving
+                    && file
+                        .completion_resolve_started_at
+                        .is_some_and(|started| started.elapsed() >= DOC_LOADING_DELAY);
+                if item.documentation.is_some() || item.detail.is_some() || show_loading {
+                    let loading_state = if show_loading {
+                        DocLoadingState::Loading
+                    } else {
+                        DocLoadingState::Idle
+                    };
+                    let text = cached_completion_doc_buffer_in(
+                        &mut file.doc_lines_cache,
+                        &mut file.completion_doc_cache,
+                        item,
+                        loading_state,
+                        inner_width,
+                    );
+                    completion.doc_view.resize(inner_width, inner_height);
+                    completion.doc_view.ensure_visible(&*text);
+                    completion_doc = Some(text);
+                    completion_doc_rect = Some(doc_rect);
+                }
+            }
+        }
+
+        PreparedFrame {
+            area,
+            editor_decorations,
+            completion_doc,
+            completion_doc_rect,
+        }
+    }
+
+    pub(super) fn render(&self, frame: &mut Frame, prepared: &PreparedFrame) {
+        let area = prepared.area;
+        if area.width < MIN_TERMINAL_SIZE || area.height < MIN_TERMINAL_SIZE {
             frame.render_widget(
                 Block::default().style(Style::default().bg(theme::BG_DEEP).fg(theme::TEXT)),
                 area,
@@ -336,15 +748,6 @@ impl App {
             frame.render_widget(msg, area);
             return;
         }
-        if area.width != self.terminal_width || area.height != self.terminal_height {
-            self.terminal_width = area.width;
-            self.terminal_height = area.height;
-        }
-        if self.screen == Screen::Editor && !self.documents.is_empty() {
-            // Line-number thresholds can change the gutter width while editing.
-            self.sync_active_document_size();
-            self.ensure_syntax_window_for_viewport();
-        }
         if self.screen == Screen::Init || self.documents.is_empty() {
             if self.explorer.open {
                 let explorer_width = (area.width / 3)
@@ -367,57 +770,18 @@ impl App {
             return;
         }
 
-        let top_area = Rect::new(area.x, area.y, area.width, 2);
-        let middle_h = area.height.saturating_sub(5);
-        let middle_area = Rect::new(area.x, area.y + 2, area.width, middle_h);
-        let footer_area = Rect::new(area.x, area.y + 2 + middle_h, area.width, 3);
-
-        self.draw_top_bar(frame, top_area);
-
-        let explorer_area = if self.explorer.open {
-            let explorer_width = (middle_area.width / 3)
-                .clamp(20, 38)
-                .min(middle_area.width.saturating_sub(12));
-            if explorer_width >= 14 {
-                let exp_rect = Rect::new(
-                    middle_area.x,
-                    middle_area.y,
-                    explorer_width,
-                    middle_area.height,
-                );
-                let ed_rect = Rect::new(
-                    middle_area.x + explorer_width,
-                    middle_area.y,
-                    middle_area.width.saturating_sub(explorer_width),
-                    middle_area.height,
-                );
-                Some((exp_rect, ed_rect))
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        let editor_area = explorer_area.map(|(_, e)| e).unwrap_or(middle_area);
-        if let Some((exp_area, _)) = explorer_area {
+        let layout = self.editor_layout(area);
+        self.draw_top_bar(frame, layout.top);
+        if let Some(exp_area) = layout.explorer {
             self.draw_file_explorer(frame, exp_area);
         }
 
-        let gutter_width = self.editor_gutter_width().min(editor_area.width);
-        let gutter_rect = Rect::new(
-            editor_area.x,
-            editor_area.y,
-            gutter_width,
-            editor_area.height,
-        );
-        let text_rect = Rect::new(
-            editor_area.x + gutter_width,
-            editor_area.y,
-            editor_area.width.saturating_sub(gutter_width),
-            editor_area.height,
-        );
-
-        self.render_editor_gutter_and_text(frame, gutter_rect, text_rect);
+        let empty_layers = crate::render::DecorationLayers::new();
+        let layers = prepared
+            .editor_decorations
+            .as_ref()
+            .unwrap_or(&empty_layers);
+        self.render_editor_gutter_and_text(frame, layout.gutter, layout.text, layers);
 
         if matches!(
             self.active_document().mode,
@@ -432,27 +796,29 @@ impl App {
                 self.active_file().code_actions,
                 CodeActionUiState::Open(_) | CodeActionUiState::Pending { .. }
             )
-            && text_rect.width > 0
-            && text_rect.height > 0
+            && layout.text.width > 0
+            && layout.text.height > 0
         {
             let col_u16 = u16::try_from(self.active_viewport().column_number).unwrap_or(u16::MAX);
             let row_u16 = u16::try_from(self.active_viewport().row_number).unwrap_or(u16::MAX);
-            let cursor_x = text_rect
+            let cursor_x = layout
+                .text
                 .x
                 .saturating_add(col_u16)
-                .min(text_rect.right().saturating_sub(1))
+                .min(layout.text.right().saturating_sub(1))
                 .min(area.right().saturating_sub(1));
-            let cursor_y = text_rect
+            let cursor_y = layout
+                .text
                 .y
                 .saturating_add(row_u16)
-                .min(text_rect.bottom().saturating_sub(1))
+                .min(layout.text.bottom().saturating_sub(1))
                 .min(area.bottom().saturating_sub(1));
             frame.set_cursor_position(Position::new(cursor_x, cursor_y));
         }
 
         let current_line = self.active_document().current_hard_line() + 1;
         let current_col = self.active_viewport().line_column + 1;
-        self.draw_footer(frame, footer_area, current_line, current_col);
+        self.draw_footer(frame, layout.footer, current_line, current_col);
 
         if let Mode::Exiting = self.active_document().mode {
             let dirty_count = self.dirty_tab_count();
@@ -508,7 +874,11 @@ impl App {
             && !self.explorer.open
             && matches!(self.active_file().completion, CompletionUiState::Open(_))
         {
-            self.draw_completion_popup(frame, area, text_rect);
+            let completion_doc = prepared
+                .completion_doc
+                .as_deref()
+                .zip(prepared.completion_doc_rect);
+            self.draw_completion_popup(frame, area, layout.text, completion_doc);
         }
 
         if matches!(self.active_document().mode, Mode::Normal | Mode::Visual) {
@@ -541,8 +911,13 @@ impl App {
     /// Direct zero-allocation renderer for the editor gutter and text viewport.
     /// Writes directly into `frame.buffer_mut()`, avoiding per-token `String`,
     /// `Span`, `Line`, and `Paragraph` allocations and redundant background fills.
-    fn render_editor_gutter_and_text(&self, frame: &mut Frame, gutter_rect: Rect, text_rect: Rect) {
-        let layers = self.editor_decoration_layers();
+    fn render_editor_gutter_and_text(
+        &self,
+        frame: &mut Frame,
+        gutter_rect: Rect,
+        text_rect: Rect,
+        layers: &crate::render::DecorationLayers,
+    ) {
         let viewport = self.active_viewport();
         let view = self.active_view();
         let window_text = &viewport.window_text;
@@ -1334,37 +1709,25 @@ impl App {
         frame.render_widget(paragraph, popup_rect);
     }
 
-    pub(super) fn draw_hover_popup(&mut self, frame: &mut Frame, area: Rect) {
-        if let Some(ref mut pane) = self.active_document_mut().hover_popup {
+    pub(super) fn draw_hover_popup(&self, frame: &mut Frame, area: Rect) {
+        if let Some(ref pane) = self.active_document().hover_popup {
             Self::draw_read_only_surface(frame, area, pane, "Documentation", 76, 14);
         }
     }
-    pub(super) fn draw_help_popup(&mut self, frame: &mut Frame, area: Rect) {
-        if let Some(ref mut pane) = self.active_document_mut().help_popup {
+    pub(super) fn draw_help_popup(&self, frame: &mut Frame, area: Rect) {
+        if let Some(ref pane) = self.active_document().help_popup {
             Self::draw_read_only_surface(frame, area, pane, "Help", 78, 30);
         }
     }
     fn draw_read_only_surface(
         frame: &mut Frame,
         area: Rect,
-        pane: &mut FloatingPane,
+        pane: &FloatingPane,
         label: &str,
         max_width: usize,
         max_height: usize,
     ) {
-        let max_content_w =
-            crate::render::max_line_width(pane.buffer.text()).clamp(28, max_width) as u16;
-        let body_height =
-            crate::text::TextSource::line_count(pane.buffer.text()).clamp(1, max_height) as u16;
-        let popup_width = (max_content_w + 4).min(area.width);
-        let popup_height = (body_height + 2).min(area.height);
-        let x = area.x + (area.width.saturating_sub(popup_width)) / 2;
-        let y = area.y + (area.height.saturating_sub(popup_height)) / 2;
-        let popup_rect = Rect::new(x, y, popup_width, popup_height);
-        pane.resize(
-            popup_width.saturating_sub(2).max(1) as usize,
-            popup_height.saturating_sub(2).max(1) as usize,
-        );
+        let popup_rect = Self::floating_pane_rect(area, pane, max_width, max_height);
         let title = match pane.search_prompt() {
             Some((query, forward)) => {
                 format!(
@@ -1509,32 +1872,10 @@ impl App {
         })
     }
     pub(super) fn formatted_doc_text_cached(
-        &self,
+        &mut self,
         doc: &Documentation,
     ) -> Rc<crate::text::ReadOnlyText> {
-        let (raw, is_markdown) = match doc {
-            Documentation::String(s) => (s.as_str(), false),
-            Documentation::MarkupContent(mc) => (
-                mc.value.as_str(),
-                mc.kind == gen_lsp_types::MarkupKind::Markdown,
-            ),
-        };
-        {
-            let cache = self.active_file().doc_lines_cache.borrow();
-            if let Some(cached) = cache.as_ref()
-                && cached.raw == raw
-                && cached.is_markdown == is_markdown
-            {
-                return Rc::clone(&cached.text);
-            }
-        }
-        let text = Rc::new(crate::render::decorations::documentation_to_read_only(doc));
-        *self.active_file().doc_lines_cache.borrow_mut() = Some(DocLinesCache {
-            raw: raw.to_string(),
-            is_markdown,
-            text: Rc::clone(&text),
-        });
-        text
+        formatted_doc_text_cached_in(&mut self.active_file_mut().doc_lines_cache, doc)
     }
     pub(super) fn completion_item_inner_width(item: &CompletionItem) -> usize {
         let label_w = fast_str_width(&Self::sanitize_single_line(&item.label));
@@ -1569,68 +1910,27 @@ impl App {
             .unwrap_or(18)
             .clamp(22, 62)
     }
-    pub(super) fn draw_completion_popup(&mut self, frame: &mut Frame, area: Rect, text_area: Rect) {
-        if area.width == 0 || area.height == 0 {
+    pub(super) fn draw_completion_popup(
+        &self,
+        frame: &mut Frame,
+        area: Rect,
+        text_area: Rect,
+        completion_doc: Option<(&crate::text::ReadOnlyText, Rect)>,
+    ) {
+        let Some(popup_rect) = self.completion_popup_rect(area, text_area) else {
             return;
-        }
+        };
         let CompletionUiState::Open(ref completion) = self.active_file().completion else {
             return;
         };
-        if completion.filtered_indices.is_empty() {
-            return;
-        }
         const MAX_VISIBLE: usize = 10;
         let surface_bg = theme::OVERLAY;
         let selected_bg = theme::SELECTION_BG;
         let border_color = theme::BORDER_FOCUS;
         let prefix = self.identifier_prefix_at_cursor();
         let prefix_lower = prefix.to_lowercase();
-
         let visible_count = completion.filtered_indices.len().min(MAX_VISIBLE);
-        let popup_height = u16::try_from(visible_count.saturating_add(2))
-            .unwrap_or(u16::MAX)
-            .min(area.height);
-
-        let max_inner_width = u16::try_from(
-            self.active_file()
-                .completion_popup_inner_width
-                .unwrap_or_else(|| {
-                    completion
-                        .filtered_indices
-                        .iter()
-                        .skip(completion.scroll_offset)
-                        .take(visible_count)
-                        .filter_map(|&idx| completion.all_items.get(idx))
-                        .map(Self::completion_item_inner_width)
-                        .max()
-                        .unwrap_or(18)
-                        .clamp(22, 62)
-                }),
-        )
-        .unwrap_or(u16::MAX);
-        let popup_width = max_inner_width.saturating_add(2).min(area.width);
-        let inner_width = popup_width.saturating_sub(2) as usize;
-
-        let cursor_x = text_area.x.saturating_add(
-            u16::try_from(self.active_viewport().column_number).unwrap_or(u16::MAX),
-        );
-        let cursor_y = text_area
-            .y
-            .saturating_add(u16::try_from(self.active_viewport().row_number).unwrap_or(u16::MAX));
-
-        let area_right = area.x.saturating_add(area.width);
-        let area_bottom = area.y.saturating_add(area.height);
-        let max_x = area_right.saturating_sub(popup_width);
-        let max_y = area_bottom.saturating_sub(popup_height);
-        let x = cursor_x.clamp(area.x, max_x);
-        let raw_y = if cursor_y.saturating_add(1).saturating_add(popup_height) <= area_bottom {
-            cursor_y.saturating_add(1)
-        } else {
-            cursor_y.saturating_sub(popup_height)
-        };
-        let y = raw_y.clamp(area.y, max_y);
-
-        let popup_rect = Rect::new(x, y, popup_width, popup_height);
+        let inner_width = popup_rect.width.saturating_sub(2) as usize;
         let items: Vec<ListItem> = completion
             .filtered_indices
             .iter()
@@ -1775,7 +2075,9 @@ impl App {
         frame.render_widget(Clear, popup_rect);
         frame.render_widget(list, popup_rect);
 
-        self.draw_completion_doc_pane(frame, area, popup_rect);
+        if let Some((doc_text, doc_rect)) = completion_doc {
+            self.draw_completion_doc_pane(frame, doc_rect, doc_text);
+        }
     }
     fn build_completion_doc_buffer_with_formatted(
         item: &CompletionItem,
@@ -1783,7 +2085,7 @@ impl App {
         loading_state: DocLoadingState,
         inner_width: usize,
     ) -> crate::text::ReadOnlyText {
-        use crate::render::decorations::{StyledTextBuilder, documentation_to_read_only};
+        use crate::render::decorations::StyledTextBuilder;
         let mut builder = StyledTextBuilder::new();
         let (badge, badge_color) = Self::completion_kind_badge(item.kind);
         let badge_style = Style::default()
@@ -1837,172 +2139,34 @@ impl App {
     ) -> crate::text::ReadOnlyText {
         Self::build_completion_doc_buffer_with_formatted(item, None, loading_state, inner_width)
     }
+    #[cfg(test)]
     pub(super) fn cached_completion_doc_buffer(
-        &self,
+        &mut self,
         item: &CompletionItem,
         loading_state: DocLoadingState,
         inner_width: usize,
     ) -> Rc<crate::text::ReadOnlyText> {
-        let show_loading = loading_state == DocLoadingState::Loading;
-        let (badge, badge_color) = Self::completion_kind_badge(item.kind);
-        let doc_key = item.documentation.as_ref().map(|doc| match doc {
-            Documentation::String(s) => (s.as_str(), false),
-            Documentation::MarkupContent(mc) => (
-                mc.value.as_str(),
-                mc.kind == gen_lsp_types::MarkupKind::Markdown,
-            ),
-        });
-        let cached = {
-            let cache = self.active_file().completion_doc_cache.borrow();
-            cache.as_ref().and_then(|entry| {
-                let k = &entry.key;
-                let doc_matches = match (&k.doc, doc_key) {
-                    (None, None) => true,
-                    (Some((cached_raw, cached_md)), Some((raw, md))) => {
-                        cached_raw.as_str() == raw && *cached_md == md
-                    }
-                    _ => false,
-                };
-                if k.badge == badge
-                    && k.badge_color == badge_color
-                    && k.label == item.label
-                    && k.detail == item.detail
-                    && doc_matches
-                    && k.show_loading == show_loading
-                    && k.inner_width == inner_width
-                {
-                    Some(Rc::clone(&entry.text))
-                } else {
-                    None
-                }
-            })
-        };
-        if let Some(text) = cached {
-            return text;
-        }
-        let formatted_doc = item
-            .documentation
-            .as_ref()
-            .map(|doc| self.formatted_doc_text_cached(doc));
-        let text = Rc::new(Self::build_completion_doc_buffer_with_formatted(
+        let file = self.active_file_mut();
+        cached_completion_doc_buffer_in(
+            &mut file.doc_lines_cache,
+            &mut file.completion_doc_cache,
             item,
-            formatted_doc.as_deref(),
             loading_state,
             inner_width,
-        ));
-        let entry = file_state::CompletionDocCacheEntry {
-            key: file_state::CompletionDocCacheKey {
-                badge,
-                badge_color,
-                label: item.label.clone(),
-                detail: item.detail.clone(),
-                doc: doc_key.map(|(raw, md)| (raw.to_string(), md)),
-                show_loading,
-                inner_width,
-            },
-            text: Rc::clone(&text),
-        };
-        *self.active_file().completion_doc_cache.borrow_mut() = Some(entry);
-        text
+        )
     }
-    pub(super) fn draw_completion_doc_pane(
-        &mut self,
+    fn draw_completion_doc_pane(
+        &self,
         frame: &mut Frame,
-        area: Rect,
-        popup_rect: Rect,
+        doc_rect: Rect,
+        doc_text: &crate::text::ReadOnlyText,
     ) {
+        let CompletionUiState::Open(ref completion) = self.active_file().completion else {
+            return;
+        };
         let surface_bg = theme::OVERLAY;
         let border_color = theme::BORDER_FOCUS;
-
-        let area_right = area.x + area.width;
-        let area_bottom = area.y + area.height;
-        let space_right = area_right.saturating_sub(popup_rect.x + popup_rect.width);
-        let space_left = popup_rect.x.saturating_sub(area.x);
-        let space_below = area_bottom.saturating_sub(popup_rect.y + popup_rect.height);
-        let space_above = popup_rect.y.saturating_sub(area.y);
-
-        let doc_rect = if space_right >= 28 {
-            let width = space_right.min(54);
-            let height = (area_bottom.saturating_sub(popup_rect.y)).min(18).max(
-                popup_rect
-                    .height
-                    .min(area_bottom.saturating_sub(popup_rect.y)),
-            );
-            Rect::new(popup_rect.x + popup_rect.width, popup_rect.y, width, height)
-        } else if space_left >= 28 {
-            let width = space_left.min(54);
-            let height = (area_bottom.saturating_sub(popup_rect.y)).min(18).max(
-                popup_rect
-                    .height
-                    .min(area_bottom.saturating_sub(popup_rect.y)),
-            );
-            Rect::new(
-                popup_rect.x.saturating_sub(width),
-                popup_rect.y,
-                width,
-                height,
-            )
-        } else if space_below >= 5 {
-            let height = space_below.min(10);
-            Rect::new(
-                popup_rect.x,
-                popup_rect.y + popup_rect.height,
-                popup_rect
-                    .width
-                    .max(36)
-                    .min(area_right.saturating_sub(popup_rect.x)),
-                height,
-            )
-        } else if space_above >= 5 {
-            let height = space_above.min(10);
-            Rect::new(
-                popup_rect.x,
-                popup_rect.y.saturating_sub(height),
-                popup_rect
-                    .width
-                    .max(36)
-                    .min(area_right.saturating_sub(popup_rect.x)),
-                height,
-            )
-        } else {
-            return;
-        };
-
-        let inner_width = doc_rect.width.saturating_sub(2).max(1) as usize;
-        let inner_height = doc_rect.height.saturating_sub(2).max(1) as usize;
-        let doc_text = {
-            let CompletionUiState::Open(ref completion) = self.active_file().completion else {
-                return;
-            };
-            let Some(&item_idx) = completion.filtered_indices.get(completion.selected) else {
-                return;
-            };
-            let Some(item) = completion.all_items.get(item_idx) else {
-                return;
-            };
-            let is_resolving = completion.pending_resolve_idx == Some(item_idx);
-            let show_loading = is_resolving
-                && self
-                    .active_file()
-                    .completion_resolve_started_at
-                    .is_some_and(|started| started.elapsed() >= DOC_LOADING_DELAY);
-            if item.documentation.is_none() && item.detail.is_none() && !show_loading {
-                return;
-            }
-            let loading_state = if show_loading {
-                DocLoadingState::Loading
-            } else {
-                DocLoadingState::Idle
-            };
-            self.cached_completion_doc_buffer(item, loading_state, inner_width)
-        };
-
-        let CompletionUiState::Open(ref mut completion) = self.active_file_mut().completion else {
-            return;
-        };
         let doc_focused = completion.doc_focused;
-        completion.doc_view.resize(inner_width, inner_height);
-        completion.doc_view.ensure_visible(&*doc_text);
         let options = crate::render::TextViewOptions {
             title: Some(if doc_focused {
                 "Docs [RO] (focused)".to_string()
@@ -2030,7 +2194,7 @@ impl App {
             frame,
             doc_rect,
             &completion.doc_view,
-            &*doc_text,
+            doc_text,
             doc_text.styles(),
             &options,
         );
@@ -2659,106 +2823,6 @@ impl App {
 
         Line::from(spans)
     }
-    #[cfg(test)]
-    pub(super) fn get_line_numbers_gutter(&self) -> Vec<Line<'_>> {
-        let mut line_number_display = self
-            .active_viewport()
-            .top_visible_line
-            .hard_line_info
-            .hard_line_no
-            + 1;
-        let mut gutter = Vec::with_capacity(self.active_view().height);
-
-        let active_row = self.active_viewport().row_number;
-        let show_active = !self.explorer.open;
-        let number_width = (self.editor_gutter_width() as usize)
-            .saturating_sub(1)
-            .max(1);
-        let blank_number = spaces(number_width);
-
-        for (visible_idx, line) in self
-            .active_viewport()
-            .render_lines
-            .iter()
-            .skip(
-                self.active_viewport()
-                    .top_visible_line
-                    .pos_into_render_lines,
-            )
-            .take(self.active_view().height)
-            .enumerate()
-        {
-            let is_current = show_active && visible_idx == active_row;
-            let row_bg = if is_current {
-                theme::BG_ACTIVE_GUTTER
-            } else {
-                theme::BG_GUTTER
-            };
-            let diag_style = self
-                .line_diagnostic_severity(line_number_display - 1)
-                .map(|sev| {
-                    Style::default()
-                        .fg(Self::diagnostic_color(sev))
-                        .bg(row_bg)
-                        .add_modifier(Modifier::BOLD)
-                });
-
-            let number_style = diag_style.unwrap_or_else(|| {
-                if is_current {
-                    Style::default()
-                        .fg(theme::ACCENT_BRIGHT)
-                        .bg(row_bg)
-                        .add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default().fg(theme::TEXT_DIM).bg(row_bg)
-                }
-            });
-            let (number_span, next_line) = match line.line_type {
-                LineType::Independent | LineType::Empty => (
-                    Span::styled(
-                        format!("{line_number_display:>number_width$}"),
-                        number_style,
-                    ),
-                    Some(line_number_display + 1),
-                ),
-                LineType::Start => (
-                    Span::styled(
-                        format!("{line_number_display:>number_width$}"),
-                        number_style,
-                    ),
-                    None,
-                ),
-                LineType::Between => (
-                    Span::styled(
-                        blank_number.clone(),
-                        Style::default().bg(row_bg).fg(theme::TEXT_DIM),
-                    ),
-                    None,
-                ),
-                LineType::End => (
-                    Span::styled(
-                        blank_number.clone(),
-                        Style::default().bg(row_bg).fg(theme::TEXT_DIM),
-                    ),
-                    Some(line_number_display + 1),
-                ),
-            };
-            let sep = if is_current { "▌" } else { "│" };
-            let sep_style = if is_current {
-                Style::default()
-                    .fg(theme::ACCENT)
-                    .bg(row_bg)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(theme::BORDER).bg(row_bg)
-            };
-            gutter.push(Line::from(vec![number_span, Span::styled(sep, sep_style)]));
-            if let Some(next) = next_line {
-                line_number_display = next;
-            }
-        }
-        gutter
-    }
     fn editor_decoration_layers(&self) -> crate::render::DecorationLayers {
         let mut layers = crate::render::DecorationLayers::new();
         let visible_start = self.active_document().visible_start_byte();
@@ -2791,27 +2855,6 @@ impl App {
             layers.push(crate::render::visual_selection_spans(range));
         }
         layers
-    }
-
-    #[cfg(test)]
-    pub(super) fn get_display_content(&self) -> Vec<Line<'static>> {
-        let layers = self.editor_decoration_layers();
-        let mut lines =
-            crate::render::viewport_lines(self.active_viewport(), self.active_view(), &layers);
-        if !self.explorer.open {
-            let row = self.active_viewport().row_number;
-            if let Some(line) = lines.get_mut(row) {
-                let width = self.active_view().width;
-                let used = line.width();
-                if used < width {
-                    line.spans.push(Span::styled(
-                        spaces(width - used),
-                        Style::default().bg(theme::BG_ACTIVE_LINE),
-                    ));
-                }
-            }
-        }
-        lines
     }
 }
 
@@ -3197,7 +3240,7 @@ mod tests {
         small
             .draw(|frame| {
                 let area = frame.area();
-                app.draw_completion_popup(frame, area, Rect::new(4, 2, 16, 7));
+                app.draw_completion_popup(frame, area, Rect::new(4, 2, 16, 7), None);
             })
             .unwrap();
     }
@@ -3228,7 +3271,7 @@ mod tests {
 
     #[test]
     fn cached_completion_doc_buffer_reuses_rc_across_frames() {
-        let app = ui_test_app("fn main() {}\n", 80, 24);
+        let mut app = ui_test_app("fn main() {}\n", 80, 24);
         let item = CompletionItem {
             label: "println!".to_string(),
             detail: Some("macro_rules! println".to_string()),
@@ -3257,10 +3300,11 @@ mod tests {
 
             let gutter_rect = Rect::new(0, 0, 3, 2);
             let text_rect = Rect::new(3, 0, 4, 2);
+            let layers = app.editor_decoration_layers();
             let mut terminal = Terminal::new(TestBackend::new(7, 2)).unwrap();
             terminal
                 .draw(|frame| {
-                    app.render_editor_gutter_and_text(frame, gutter_rect, text_rect);
+                    app.render_editor_gutter_and_text(frame, gutter_rect, text_rect, &layers);
                 })
                 .unwrap();
 
@@ -3354,5 +3398,87 @@ mod tests {
                 "zero-width diagnostic on {content:?} should span full UTF-8 char"
             );
         }
+    }
+
+    #[test]
+    fn markdown_docs_are_formatted_into_styled_text() {
+        let doc = Documentation::MarkupContent(MarkupContent::new(
+            MarkupKind::Markdown,
+            "```rust\nfn foo()\n```\n\n# Heading\nUse `foo` now.".to_string(),
+        ));
+        let text = documentation_to_read_only(&doc);
+        assert_eq!(
+            crate::text::TextSource::to_text(&text),
+            "fn foo()\n\nHeading\nUse foo now."
+        );
+        assert!(
+            text.styles()
+                .iter()
+                .any(|span| span.style.fg == Some(theme::DOC_CODE))
+        );
+        assert!(
+            text.styles()
+                .iter()
+                .any(|span| span.style.fg == Some(theme::YELLOW))
+        );
+        assert!(
+            text.styles()
+                .iter()
+                .any(|span| span.style.bg == Some(theme::DOC_INLINE_CODE_BG))
+        );
+    }
+
+    #[test]
+    fn plain_string_docs_preserve_lines() {
+        use crate::text::TextSource;
+
+        let doc = Documentation::String("hello\nworld".to_string());
+        let text = documentation_to_read_only(&doc);
+        assert_eq!(text.line_count(), 2);
+        assert_eq!(text.line_start(1), 6);
+    }
+
+    #[test]
+    fn documentation_to_read_only_preserves_leading_blank_lines() {
+        use crate::text::TextSource;
+
+        let plain = Documentation::String("\n\nhello".to_string());
+        let plain_text = documentation_to_read_only(&plain);
+        assert_eq!(plain_text.to_text(), "\n\nhello");
+        assert_eq!(plain_text.line_count(), 3);
+        assert_eq!(plain_text.line_text(0), "");
+        assert_eq!(plain_text.line_text(1), "");
+        assert_eq!(plain_text.line_text(2), "hello");
+
+        let md = Documentation::MarkupContent(MarkupContent::new(
+            MarkupKind::Markdown,
+            "\n\nhello `world`".to_string(),
+        ));
+        let md_text = documentation_to_read_only(&md);
+        assert_eq!(md_text.to_text(), "\n\nhello world");
+        assert_eq!(md_text.line_count(), 3);
+
+        let fenced = Documentation::MarkupContent(MarkupContent::new(
+            MarkupKind::Markdown,
+            "```rust\n\nfn main() {}\n```".to_string(),
+        ));
+        let fenced_text = documentation_to_read_only(&fenced);
+        assert_eq!(fenced_text.to_text(), "\nfn main() {}");
+        assert_eq!(fenced_text.line_count(), 2);
+    }
+
+    #[test]
+    fn render_seam_is_strictly_immutable_after_prepare_frame() {
+        let mut app = ui_test_app("fn main() {\n    let x = 1;\n}\n", 80, 24);
+        let area = Rect::new(0, 0, 80, 24);
+        let prepared = app.prepare_frame(area);
+        let app_ref: &App = &app;
+        let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+        terminal
+            .draw(|frame| app_ref.render(frame, &prepared))
+            .unwrap();
+        let text = buffer_all_text(terminal.backend().buffer());
+        assert!(text.contains("fn main()"));
+        assert!(text.contains("let x = 1;"));
     }
 }

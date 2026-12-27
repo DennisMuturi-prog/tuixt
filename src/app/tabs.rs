@@ -599,28 +599,30 @@ mod tests {
 
         assert!(app.active_file().syntax.is_some());
 
-        let lines = app.get_display_content();
+        let buf = app.render_to_buffer();
+        let (_, text_rect) = app.rendered_editor_rects(buf.area);
         let assert_token_style =
             |line_idx: usize, needle: &str, expected: ratatui::style::Style| {
-                let actual = lines[line_idx]
-                    .spans
-                    .iter()
-                    .find(|span| span.content.as_ref() == needle)
-                    .unwrap_or_else(|| {
-                        panic!(
-                            "token {needle:?} not found on line {line_idx}: {:?}",
-                            lines[line_idx].spans
-                        )
-                    })
-                    .style;
-                assert_eq!(
-                    actual.fg, expected.fg,
-                    "unexpected fg for {needle:?} on line {line_idx}"
-                );
-                assert_eq!(
-                    actual.add_modifier, expected.add_modifier,
-                    "unexpected modifiers for {needle:?} on line {line_idx}"
-                );
+                let y = text_rect.y + line_idx as u16;
+                let row: String = (text_rect.x..text_rect.right())
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect();
+                let start_col = row.find(needle).unwrap_or_else(|| {
+                    panic!("token {needle:?} not found on line {line_idx}: {row:?}")
+                });
+                let start_x = text_rect.x + row[..start_col].chars().count() as u16;
+                let expected_fg = expected.fg.unwrap_or(theme::TEXT);
+                for offset in 0..needle.chars().count() as u16 {
+                    let cell = &buf[(start_x + offset, y)];
+                    assert_eq!(
+                        cell.fg, expected_fg,
+                        "unexpected fg for {needle:?} on line {line_idx} at col {offset}"
+                    );
+                    assert_eq!(
+                        cell.modifier, expected.add_modifier,
+                        "unexpected modifiers for {needle:?} on line {line_idx} at col {offset}"
+                    );
+                }
             };
 
         assert_token_style(0, "#include", theme::style_for_capture("keyword"));
@@ -646,13 +648,21 @@ mod tests {
         app.open_file_in_tab(&h_path.to_string_lossy(), OpenMode::ExistingOnly)
             .unwrap();
         assert!(app.active_file().syntax.is_some());
-        let header_lines = app.get_display_content();
+        let header_buf = app.render_to_buffer();
+        let (_, header_rect) = app.rendered_editor_rects(header_buf.area);
         let expected_kw = theme::style_for_capture("keyword");
-        assert!(header_lines[0].spans.iter().any(|span| {
-            span.content.as_ref() == "typedef"
-                && span.style.fg == expected_kw.fg
-                && span.style.add_modifier == expected_kw.add_modifier
-        }));
+        let header_row: String = (header_rect.x..header_rect.right())
+            .map(|x| header_buf[(x, header_rect.y)].symbol())
+            .collect();
+        let typedef_col = header_row
+            .find("typedef")
+            .unwrap_or_else(|| panic!("typedef not found in header row: {header_row:?}"));
+        let typedef_x = header_rect.x + header_row[..typedef_col].chars().count() as u16;
+        for offset in 0.."typedef".len() as u16 {
+            let cell = &header_buf[(typedef_x + offset, header_rect.y)];
+            assert_eq!(cell.fg, expected_kw.fg.unwrap_or(theme::TEXT));
+            assert_eq!(cell.modifier, expected_kw.add_modifier);
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -702,7 +712,8 @@ mod tests {
         assert_eq!(app.editor_gutter_width(), 6);
         assert_eq!(app.active_view().width, (app.terminal_width - 6) as usize);
         assert!(!app.active_viewport().render_lines.is_empty());
-        assert!(!app.get_display_content().is_empty());
+        let large_buf = app.render_to_buffer();
+        assert!(large_buf.area.width > 0 && large_buf.area.height > 0);
 
         // >=1000 lines -> <1000 lines with wrap == false (gutter shrinks 6 -> 5).
         app.open_file_in_tab(&small2.to_string_lossy(), OpenMode::ExistingOnly)
@@ -711,7 +722,8 @@ mod tests {
         assert_eq!(app.editor_gutter_width(), 5);
         assert_eq!(app.active_view().width, (app.terminal_width - 5) as usize);
         assert!(!app.active_viewport().render_lines.is_empty());
-        assert!(!app.get_display_content().is_empty());
+        let small_buf = app.render_to_buffer();
+        assert!(small_buf.area.width > 0 && small_buf.area.height > 0);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

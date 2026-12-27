@@ -1,6 +1,5 @@
 use std::{
     borrow::Cow,
-    cell::RefCell,
     cmp::{max, min},
     collections::{HashMap, HashSet, VecDeque},
     error::Error,

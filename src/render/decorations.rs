@@ -1,6 +1,5 @@
 use std::{ops::Range, rc::Rc};
 
-use gen_lsp_types::{Documentation, MarkupKind};
 use ratatui::style::{Color, Modifier, Style};
 
 use crate::text::{ReadOnlyText, TextStyleSpan};
@@ -130,12 +129,6 @@ impl IndexedStyleLayer {
     #[must_use]
     pub fn spans(&self) -> &[TextStyleSpan] {
         &self.spans
-    }
-
-    #[inline]
-    #[must_use]
-    pub fn as_ptr(&self) -> *const TextStyleSpan {
-        self.spans.as_ptr()
     }
 
     /// Invokes `f` for every span overlapping `range` in original insertion order.
@@ -567,14 +560,10 @@ pub fn help_read_only_text() -> ReadOnlyText {
     builder.finish()
 }
 
-/// Convert LSP hover documentation into the visible, styled text that is shown
-/// in the documentation buffer.
+/// Format raw plain-text or Markdown documentation into visible, styled
+/// read-only text.
 #[must_use]
-pub fn documentation_to_read_only(doc: &Documentation) -> ReadOnlyText {
-    let (raw, is_markdown) = match doc {
-        Documentation::String(s) => (s.as_str(), false),
-        Documentation::MarkupContent(mc) => (mc.value.as_str(), mc.kind == MarkupKind::Markdown),
-    };
+pub fn format_doc_to_read_only(raw: &str, is_markdown: bool) -> ReadOnlyText {
     let text_style = doc_text_style();
     let code_line_style = doc_code_line_style();
     let heading_style = doc_heading_style();
@@ -609,33 +598,6 @@ pub fn documentation_to_read_only(doc: &Documentation) -> ReadOnlyText {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::text::TextSource;
-    use gen_lsp_types::{MarkupContent, MarkupKind};
-
-    #[test]
-    fn markdown_docs_are_formatted_into_styled_text() {
-        let doc = Documentation::MarkupContent(MarkupContent::new(
-            MarkupKind::Markdown,
-            "```rust\nfn foo()\n```\n\n# Heading\nUse `foo` now.".to_string(),
-        ));
-        let text = documentation_to_read_only(&doc);
-        assert_eq!(text.to_text(), "fn foo()\n\nHeading\nUse foo now.");
-        assert!(
-            text.styles()
-                .iter()
-                .any(|span| span.style.fg == Some(theme::DOC_CODE))
-        );
-        assert!(
-            text.styles()
-                .iter()
-                .any(|span| span.style.fg == Some(theme::YELLOW))
-        );
-        assert!(
-            text.styles()
-                .iter()
-                .any(|span| span.style.bg == Some(theme::DOC_INLINE_CODE_BG))
-        );
-    }
 
     #[test]
     fn decoration_layers_patch_and_clip() {
@@ -663,14 +625,6 @@ mod tests {
         assert!(help.text().contains("tuixt key reference"));
         assert!(help.text().contains("F2 focuses"));
         assert!(help.styles().len() > 5);
-    }
-
-    #[test]
-    fn plain_string_docs_preserve_lines() {
-        let doc = Documentation::String("hello\nworld".to_string());
-        let text = documentation_to_read_only(&doc);
-        assert_eq!(text.line_count(), 2);
-        assert_eq!(text.line_start(1), 6);
     }
 
     #[test]
@@ -705,32 +659,5 @@ mod tests {
             .expect("expected resolved segment 2..6");
         assert_eq!(seg_overlap.style.fg, Some(Color::Blue));
         assert_eq!(seg_overlap.style.bg, Some(Color::Black));
-    }
-
-    #[test]
-    fn documentation_to_read_only_preserves_leading_blank_lines() {
-        let plain = Documentation::String("\n\nhello".to_string());
-        let plain_text = documentation_to_read_only(&plain);
-        assert_eq!(plain_text.to_text(), "\n\nhello");
-        assert_eq!(plain_text.line_count(), 3);
-        assert_eq!(plain_text.line_text(0), "");
-        assert_eq!(plain_text.line_text(1), "");
-        assert_eq!(plain_text.line_text(2), "hello");
-
-        let md = Documentation::MarkupContent(MarkupContent::new(
-            MarkupKind::Markdown,
-            "\n\nhello `world`".to_string(),
-        ));
-        let md_text = documentation_to_read_only(&md);
-        assert_eq!(md_text.to_text(), "\n\nhello world");
-        assert_eq!(md_text.line_count(), 3);
-
-        let fenced = Documentation::MarkupContent(MarkupContent::new(
-            MarkupKind::Markdown,
-            "```rust\n\nfn main() {}\n```".to_string(),
-        ));
-        let fenced_text = documentation_to_read_only(&fenced);
-        assert_eq!(fenced_text.to_text(), "\nfn main() {}");
-        assert_eq!(fenced_text.line_count(), 2);
     }
 }
