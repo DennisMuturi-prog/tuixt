@@ -18,7 +18,7 @@ use crossterm::{
     terminal::size,
 };
 use tuixt::{
-    app::{App, EDITOR_CHROME_ROWS, MIN_TERMINAL_SIZE, UIEvent},
+    app::{App, MIN_TERMINAL_SIZE, UIEvent},
     lsp::{path_to_uri, start_lsp_for_session},
 };
 
@@ -159,8 +159,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut app = if received_file {
         App::new(
             &file_contents,
-            usize::from(initial_window_width - EDITOR_CHROME_ROWS),
-            usize::from(initial_window_height - EDITOR_CHROME_ROWS),
+            initial_window_width,
+            initial_window_height,
             true,
             file_path,
             ui_event_rx,

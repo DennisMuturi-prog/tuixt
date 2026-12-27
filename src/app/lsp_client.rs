@@ -7,6 +7,8 @@ use gen_lsp_types::{
 };
 use lsp_server::Notification;
 
+use crate::scheduler::{DOC_LOADING_DELAY, SERVER_LOG_TTL};
+
 use super::*;
 
 /// Maximum number of lines scanned when inferring indentation settings for formatting.
@@ -1793,7 +1795,7 @@ mod tests {
     #[test]
     fn transient_status_clears_without_resurfacing_as_stale_log() {
         let (_tx, rx) = mpsc::channel();
-        let mut app = App::new("one\ntwo\n", 80, 24, false, "test.txt".to_string(), rx);
+        let mut app = App::with_viewport("one\ntwo\n", 80, 24, false, "test.txt".to_string(), rx);
         app.active_document_mut().compute_line_starts_with_no_wrap();
         app.set_lsp_status("Saved", MessageType::Info);
         assert!(app.server_logs.is_empty());
@@ -1827,7 +1829,7 @@ mod tests {
         std::fs::write(&second, "second\n").unwrap();
 
         let (_tx, rx) = mpsc::channel();
-        let mut app = App::new(
+        let mut app = App::with_viewport(
             "first\n",
             80,
             24,
@@ -1876,7 +1878,7 @@ mod tests {
     #[test]
     fn lsp_did_open_ignores_mismatched_active_server_command() {
         let (_tx, rx) = mpsc::channel();
-        let mut app = App::new(
+        let mut app = App::with_viewport(
             "int main(void) { return 0; }\n",
             80,
             24,
@@ -1908,7 +1910,7 @@ mod tests {
             "int x = 1;\n",
         );
         let (_tx, rx) = mpsc::channel();
-        let mut app = App::new(source, 80, 24, false, "main.c".to_string(), rx);
+        let mut app = App::with_viewport(source, 80, 24, false, "main.c".to_string(), rx);
 
         app.active_view_mut().cursor.index = source.find("stdio").unwrap() + 1;
         assert!(app.is_cursor_in_comment_or_string());
@@ -1928,7 +1930,7 @@ mod tests {
         let long_line = "word ".repeat(120);
         let content = format!("{long_line}\ntarget_line\n");
         let (_tx, rx) = mpsc::channel();
-        let mut app = App::new(&content, 10, 4, true, "wrap.rs".to_string(), rx);
+        let mut app = App::with_viewport(&content, 10, 4, true, "wrap.rs".to_string(), rx);
         app.active_document_mut().compute_line_starts_with_wrap();
         // Initial wrap is capped by height, so render_lines does not yet cover deep inside line 0.
         let deep_in_line0 = long_line.len() - 5;
@@ -1960,7 +1962,7 @@ mod tests {
     fn jump_to_lsp_position_clamps_out_of_range_line() {
         let content = "line0\nline1\nline2\nline3\nline4\n";
         let (_tx, rx) = mpsc::channel();
-        let mut app = App::new(content, 80, 4, false, "short.rs".to_string(), rx);
+        let mut app = App::with_viewport(content, 80, 4, false, "short.rs".to_string(), rx);
         app.active_document_mut().compute_line_starts_with_no_wrap();
 
         app.jump_to_lsp_position(LspPosition::new(500, 10));
@@ -1980,7 +1982,8 @@ mod tests {
     #[test]
     fn apply_text_edits_preserves_order_for_same_position_inserts() {
         let (_tx, rx) = mpsc::channel();
-        let mut app = App::new("hello world\n", 80, 24, false, "order.rs".to_string(), rx);
+        let mut app =
+            App::with_viewport("hello world\n", 80, 24, false, "order.rs".to_string(), rx);
         app.active_document_mut().compute_line_starts_with_no_wrap();
         app.active_view_mut().cursor.index = 5;
 
@@ -2003,7 +2006,8 @@ mod tests {
     #[test]
     fn apply_text_edits_records_true_new_end_position_in_undo_stack() {
         let (_tx, rx) = mpsc::channel();
-        let mut app = App::new("fn main() {}\n", 80, 24, false, "undo.rs".to_string(), rx);
+        let mut app =
+            App::with_viewport("fn main() {}\n", 80, 24, false, "undo.rs".to_string(), rx);
         app.active_document_mut().compute_line_starts_with_no_wrap();
 
         assert!(app.apply_text_edits(
@@ -2029,7 +2033,7 @@ mod tests {
         use gen_lsp_types::{OptionalVersionedTextDocumentIdentifier, TextDocumentEdit};
 
         let (_tx, rx) = mpsc::channel();
-        let mut app = App::new("hello\n", 80, 24, false, "ws.rs".to_string(), rx);
+        let mut app = App::with_viewport("hello\n", 80, 24, false, "ws.rs".to_string(), rx);
         app.active_document_mut().compute_line_starts_with_no_wrap();
         let doc_uri = file_path_to_uri("/tmp/ws.rs").unwrap();
         let other_uri = file_path_to_uri("/tmp/other.rs").unwrap();
@@ -2147,7 +2151,7 @@ mod tests {
     fn completion_resolve_clears_pending_on_resolved_selection_and_label_mismatch() {
         let (_ui_tx, ui_rx) = mpsc::channel();
         let (lsp_tx, lsp_rx) = mpsc::channel();
-        let mut app = App::new(
+        let mut app = App::with_viewport(
             "fn main() {}\n",
             80,
             24,
@@ -2255,7 +2259,7 @@ mod tests {
             "}\n",
         );
         let (_tx, rx) = mpsc::channel();
-        let app = App::new(source, 80, 24, false, "comment.rs".to_string(), rx);
+        let app = App::with_viewport(source, 80, 24, false, "comment.rs".to_string(), rx);
         let opts = app.detect_formatting_options();
         assert!(opts.insert_spaces);
         assert_eq!(opts.tab_size, 4);
@@ -2267,7 +2271,7 @@ mod tests {
 
         let (_ui_tx, ui_rx) = mpsc::channel();
         let (lsp_tx, lsp_rx) = mpsc::channel();
-        let mut app = App::new("hello\n", 80, 24, false, "sync.rs".to_string(), ui_rx);
+        let mut app = App::with_viewport("hello\n", 80, 24, false, "sync.rs".to_string(), ui_rx);
         app.to_lsp_tx = Some(lsp_tx);
         app.active_file_mut().document_opened = true;
         app.active_file_mut().document_uri = Some(file_path_to_uri("/tmp/sync.rs").unwrap());
@@ -2340,7 +2344,8 @@ mod tests {
         let (_ui_tx, ui_rx) = mpsc::channel();
         let (lsp_tx, lsp_rx) = mpsc::channel();
         drop(lsp_rx);
-        let mut app = App::new("fn main() {}\n", 80, 24, false, "cmd.rs".to_string(), ui_rx);
+        let mut app =
+            App::with_viewport("fn main() {}\n", 80, 24, false, "cmd.rs".to_string(), ui_rx);
         app.to_lsp_tx = Some(lsp_tx);
         app.execute_lsp_command(&Command::new(
             "Run".to_string(),
@@ -2359,7 +2364,7 @@ mod tests {
         let (_ui_tx, ui_rx) = mpsc::channel();
         let (lsp_tx, lsp_rx) = mpsc::channel();
         drop(lsp_rx);
-        let mut app = App::new(
+        let mut app = App::with_viewport(
             "fn main() {}\n",
             80,
             24,
@@ -2524,7 +2529,7 @@ mod tests {
 
         let (_ui_tx, ui_rx) = mpsc::channel();
         let (lsp_tx, lsp_rx) = mpsc::channel();
-        let mut app = App::new("hello\n", 80, 24, false, "save.rs".to_string(), ui_rx);
+        let mut app = App::with_viewport("hello\n", 80, 24, false, "save.rs".to_string(), ui_rx);
         app.to_lsp_tx = Some(lsp_tx);
         let uri = file_path_to_uri("/tmp/other_save.rs").unwrap();
 
@@ -2577,7 +2582,7 @@ mod tests {
 
         let (_ui_tx, ui_rx) = mpsc::channel();
         let (lsp_tx, lsp_rx) = mpsc::channel();
-        let mut app = App::new(
+        let mut app = App::with_viewport(
             "fn one() {}\n",
             80,
             24,
@@ -2640,7 +2645,7 @@ mod tests {
         };
 
         let (_tx, rx) = mpsc::channel();
-        let mut app = App::new("hello\n", 80, 24, false, "snip.rs".to_string(), rx);
+        let mut app = App::with_viewport("hello\n", 80, 24, false, "snip.rs".to_string(), rx);
         app.active_document_mut().compute_line_starts_with_no_wrap();
         let doc_uri = file_path_to_uri("/tmp/snip.rs").unwrap();
         app.active_file_mut().document_uri = Some(doc_uri.clone());

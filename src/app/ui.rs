@@ -15,6 +15,7 @@ use unicode_truncate::UnicodeTruncateStr;
 
 use crate::{
     render::decorations::{SweepScratch, sweep_local_spans},
+    scheduler::DOC_LOADING_DELAY,
     text::{fast_str_width, fast_unicode_truncate, fast_unicode_truncate_start},
 };
 
@@ -2898,7 +2899,7 @@ mod tests {
 
     fn ui_test_app(content: &str, width: usize, height: usize) -> App {
         let (_tx, rx) = mpsc::channel();
-        App::new(content, width, height, true, "src/main.rs".to_string(), rx)
+        App::with_viewport(content, width, height, true, "src/main.rs".to_string(), rx)
     }
 
     fn buffer_all_text(buf: &Buffer) -> String {

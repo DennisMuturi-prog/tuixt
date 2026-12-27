@@ -1512,7 +1512,7 @@ mod tests {
 
     fn app_with(content: &str, width: usize, height: usize, wrap: bool) -> App {
         let (_tx, rx) = mpsc::channel();
-        let mut app = App::new(content, width, height, wrap, "test.txt".to_string(), rx);
+        let mut app = App::with_viewport(content, width, height, wrap, "test.txt".to_string(), rx);
         if wrap {
             app.active_document_mut().compute_line_starts_with_wrap();
         } else {

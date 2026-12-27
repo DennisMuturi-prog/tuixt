@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
     rc::Rc,
     sync::mpsc::{Receiver, RecvTimeoutError, Sender},
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 use crossterm::{
@@ -54,6 +54,7 @@ use crate::{
     fs::{RealFs, WorkspaceFs},
     language::Language,
     lsp::{LspEvent, LspHandle, LspProgressKind, LspRequestKind, ToLspMessage, path_to_uri},
+    scheduler::{DOC_LOADING_DELAY, EventRedrawKind, EventScheduler},
     surface::{FloatingPane, PaneKeyOutcome},
     syntax::SyntaxEdit,
     theme,
@@ -340,26 +341,6 @@ enum Screen {
     Editor,
 }
 
-const LOG_REDRAW_INTERVAL: Duration = Duration::from_millis(50);
-const DOC_LOADING_DELAY: Duration = Duration::from_millis(120);
-const SERVER_LOG_TTL: Duration = Duration::from_secs(5);
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum EventRedrawKind {
-    None,
-    Throttled,
-    Immediate,
-}
-
-impl EventRedrawKind {
-    fn merge(self, other: Self) -> Self {
-        match (self, other) {
-            (Self::Immediate, _) | (_, Self::Immediate) => Self::Immediate,
-            (Self::Throttled, _) | (_, Self::Throttled) => Self::Throttled,
-            (Self::None, Self::None) => Self::None,
-        }
-    }
-}
 enum CodeActionUiState {
     Closed,
     Pending { version: i32, resolving: bool },
@@ -442,27 +423,22 @@ impl App {
     /// runs the application's main loop until the user quits
     pub fn new(
         initial_content: &str,
-        window_width: usize,
-        window_height: usize,
+        terminal_width: u16,
+        terminal_height: u16,
         wrap: bool,
         file_path: String,
         ui_event_rx: Receiver<UIEvent>,
     ) -> Self {
         let buffer = Buffer::editable(file_path.clone(), initial_content);
-        let terminal_width =
-            u16::try_from(window_width.saturating_add(usize::from(EDITOR_CHROME_ROWS)))
-                .unwrap_or(u16::MAX);
-        let terminal_height =
-            u16::try_from(window_height.saturating_add(usize::from(EDITOR_CHROME_ROWS)))
-                .unwrap_or(u16::MAX);
         let line_count = buffer.tree().get_line_feed_count() + 1;
         let gutter_width = Self::gutter_width_for_line_count(line_count);
-        let content_width = terminal_width.saturating_sub(gutter_width).max(1) as usize;
+        let content_width = usize::from(terminal_width.saturating_sub(gutter_width)).max(1);
+        let content_height = usize::from(terminal_height.saturating_sub(EDITOR_CHROME_ROWS)).max(1);
         let document = EditorDocument::new(
             buffer,
             initial_content,
             content_width,
-            window_height,
+            content_height,
             wrap,
             file_path,
         );
@@ -492,6 +468,31 @@ impl App {
             close_tab_confirm: false,
             last_cursor_style: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_viewport(
+        initial_content: &str,
+        viewport_width: usize,
+        viewport_height: usize,
+        wrap: bool,
+        file_path: String,
+        ui_event_rx: Receiver<UIEvent>,
+    ) -> Self {
+        let terminal_width =
+            u16::try_from(viewport_width.saturating_add(usize::from(EDITOR_CHROME_ROWS)))
+                .unwrap_or(u16::MAX);
+        let terminal_height =
+            u16::try_from(viewport_height.saturating_add(usize::from(EDITOR_CHROME_ROWS)))
+                .unwrap_or(u16::MAX);
+        Self::new(
+            initial_content,
+            terminal_width,
+            terminal_height,
+            wrap,
+            file_path,
+            ui_event_rx,
+        )
     }
 
     pub fn new_init(
@@ -550,50 +551,22 @@ impl App {
             self.active_document_mut()
                 .refresh_content_for_current_visible_window();
         }
-        let mut needs_redraw = true;
-        let mut throttled_redraw_at: Option<Instant> = None;
-        let mut last_draw = Instant::now();
+        let mut scheduler = EventScheduler::new(Instant::now());
 
         while !self.exit {
-            let now = Instant::now();
-            if needs_redraw || throttled_redraw_at.is_some_and(|t| now >= t) {
+            if scheduler.should_draw(Instant::now()) {
                 self.draw_synchronized(terminal)?;
-                last_draw = Instant::now();
-                needs_redraw = false;
-                throttled_redraw_at = None;
+                scheduler.mark_drawn(Instant::now());
             }
             let doc_deadline = self.pending_doc_loading_deadline();
             let log_deadline = self.pending_server_log_expiry();
-            let wake_deadline = [throttled_redraw_at, doc_deadline, log_deadline]
-                .into_iter()
-                .flatten()
-                .min();
+            let wake_deadline = scheduler.next_deadline([doc_deadline, log_deadline]);
             let (redraw_kind, timed_out) = self.handle_events_with_deadline(wake_deadline)?;
+            let now = Instant::now();
             if timed_out {
-                let now = Instant::now();
-                if throttled_redraw_at.is_some_and(|t| now >= t)
-                    || doc_deadline.is_some_and(|t| now >= t)
-                    || log_deadline.is_some_and(|t| now >= t)
-                {
-                    needs_redraw = true;
-                    throttled_redraw_at = None;
-                }
+                scheduler.on_timeout(now, [doc_deadline, log_deadline]);
             }
-            match redraw_kind {
-                EventRedrawKind::Immediate => {
-                    needs_redraw = true;
-                    throttled_redraw_at = None;
-                }
-                EventRedrawKind::Throttled => {
-                    if last_draw.elapsed() >= LOG_REDRAW_INTERVAL {
-                        needs_redraw = true;
-                        throttled_redraw_at = None;
-                    } else if throttled_redraw_at.is_none() {
-                        throttled_redraw_at = Some(last_draw + LOG_REDRAW_INTERVAL);
-                    }
-                }
-                EventRedrawKind::None => {}
-            }
+            scheduler.on_events(redraw_kind, now);
         }
         self.shutdown_all_lsp();
         Ok(())
@@ -634,10 +607,6 @@ impl App {
 
     fn process_ui_event(&mut self, event: UIEvent) -> Result<EventRedrawKind, Box<dyn Error>> {
         match event {
-            UIEvent::InputClosed => {
-                self.exit = true;
-                return Ok(EventRedrawKind::None);
-            }
             UIEvent::InputError(err) => {
                 return Err(Box::new(err));
             }
@@ -1254,7 +1223,6 @@ struct UndoRedoState {
 
 #[derive(Debug)]
 pub enum UIEvent {
-    InputClosed,
     InputError(io::Error),
     KeyPressEvent(KeyEvent),
     PasteEvent(String),
@@ -1289,10 +1257,11 @@ mod event_routing_tests {
     use super::init_screen::InitInputMode;
     use super::*;
     use std::sync::mpsc;
+    use std::time::Duration;
 
     fn test_editor_app(content: &str, path: &str) -> App {
         let (_tx, rx) = mpsc::channel();
-        let mut app = App::new(content, 80, 24, true, path.to_string(), rx);
+        let mut app = App::with_viewport(content, 80, 24, true, path.to_string(), rx);
         app.active_document_mut()
             .refresh_content_for_current_visible_window();
         app
@@ -1676,12 +1645,41 @@ mod event_routing_tests {
     }
 
     #[test]
-    fn input_closed_event_sets_exit_true() {
-        let mut app = test_editor_app("hi\n", "exit.rs");
-        assert!(!app.exit);
-        let redraw = app.process_ui_event(UIEvent::InputClosed).unwrap();
-        assert_eq!(redraw, EventRedrawKind::None);
-        assert!(app.exit);
+    fn app_new_derives_content_dimensions_from_raw_terminal_size() {
+        let content = "hello\nworld\n";
+        let (_tx, rx) = mpsc::channel();
+        let app = App::new(content, 80, 24, true, "raw.rs".to_string(), rx);
+        let expected_gutter = App::gutter_width_for_line_count(3);
+        assert_eq!(app.terminal_width, 80);
+        assert_eq!(app.terminal_height, 24);
+        assert_eq!(
+            app.active_view().height,
+            usize::from(24 - EDITOR_CHROME_ROWS)
+        );
+        assert_eq!(app.active_view().width, usize::from(80 - expected_gutter));
+    }
+
+    #[test]
+    fn app_new_clamps_tiny_terminal_dimensions_to_at_least_one() {
+        let (_tx, rx) = mpsc::channel();
+        let app = App::new("hi\n", 1, 2, false, "tiny.rs".to_string(), rx);
+        assert_eq!(app.terminal_width, 1);
+        assert_eq!(app.terminal_height, 2);
+        assert_eq!(app.active_view().width, 1);
+        assert_eq!(app.active_view().height, 1);
+    }
+
+    #[test]
+    fn disconnected_event_channel_returns_error_with_and_without_deadline() {
+        let (tx, rx) = mpsc::channel();
+        let mut app = App::new("hi\n", 80, 24, true, "exit.rs".to_string(), rx);
+        drop(tx);
+
+        assert!(app.handle_events_with_deadline(None).is_err());
+        assert!(
+            app.handle_events_with_deadline(Some(Instant::now() + Duration::from_secs(1)))
+                .is_err()
+        );
     }
 
     #[test]

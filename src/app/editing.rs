@@ -1943,7 +1943,7 @@ mod tests {
 
     fn test_app(content: &str) -> App {
         let (_tx, rx) = mpsc::channel();
-        let mut app = App::new(content, 80, 24, false, "test.txt".to_string(), rx);
+        let mut app = App::with_viewport(content, 80, 24, false, "test.txt".to_string(), rx);
         app.active_document_mut().compute_line_starts_with_no_wrap();
         app
     }
@@ -2058,7 +2058,7 @@ mod tests {
 
         let (lsp_tx, lsp_rx) = mpsc::channel();
         let (_ui_tx, ui_rx) = mpsc::channel();
-        let mut app = App::new(
+        let mut app = App::with_viewport(
             "hello\n",
             80,
             24,
@@ -2187,7 +2187,7 @@ mod tests {
         let content: String = (0..40).map(|i| format!("line-{i:02}-content\n")).collect();
         for wrap in [false, true] {
             let (_tx, rx) = mpsc::channel();
-            let mut app = App::new(&content, 20, 8, wrap, "scrolled.txt".to_string(), rx);
+            let mut app = App::with_viewport(&content, 20, 8, wrap, "scrolled.txt".to_string(), rx);
             app.active_document_mut()
                 .refresh_content_for_current_visible_window();
 
@@ -2253,7 +2253,7 @@ mod tests {
             .map(|i| format!("line-{i:02}-abcdefghijklmno\n"))
             .collect();
         let (_tx, rx) = mpsc::channel();
-        let mut app = App::new(&content, 12, 6, true, "del_scroll.txt".to_string(), rx);
+        let mut app = App::with_viewport(&content, 12, 6, true, "del_scroll.txt".to_string(), rx);
         app.active_document_mut()
             .refresh_content_for_current_visible_window();
 
@@ -2308,7 +2308,7 @@ mod tests {
         std::fs::write(&file1, "tab1 original\n").unwrap();
 
         let (_tx, rx) = mpsc::channel();
-        let mut app = App::new(
+        let mut app = App::with_viewport(
             "tab0 original\n",
             80,
             24,
@@ -2413,7 +2413,7 @@ mod tests {
         symlink(&target_file, &link_file).unwrap();
 
         let (_tx, rx) = mpsc::channel();
-        let mut app = App::new(
+        let mut app = App::with_viewport(
             "old secret\n",
             80,
             24,
@@ -2472,7 +2472,7 @@ mod tests {
     #[test]
     fn reparse_syntax_tree_fallback_forces_fresh_parse_without_stale_ast() {
         let (_tx, rx) = mpsc::channel();
-        let mut app = App::new(
+        let mut app = App::with_viewport(
             "fn alpha() {\n    let x = 1;\n}\n",
             80,
             24,

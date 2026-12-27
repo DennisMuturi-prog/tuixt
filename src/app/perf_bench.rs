@@ -43,7 +43,7 @@ fn bench_op(label: &str, ops: usize, unit: &str, f: impl FnOnce()) {
 
 fn make_rust_app(source: &str, width: usize, height: usize, wrap: bool) -> App {
     let (_tx, rx) = mpsc::channel();
-    let mut app = App::new(source, width, height, wrap, "src/bench.rs".to_string(), rx);
+    let mut app = App::with_viewport(source, width, height, wrap, "src/bench.rs".to_string(), rx);
     if wrap {
         app.active_document_mut().compute_line_starts_with_wrap();
     } else {
@@ -227,7 +227,7 @@ fn run_perf_benchmarks() {
     {
         let long_line = "word ".repeat(20_000);
         let (_tx, rx) = mpsc::channel();
-        let mut app = App::new(&long_line, 80, 30, true, "long.txt".to_string(), rx);
+        let mut app = App::with_viewport(&long_line, 80, 30, true, "long.txt".to_string(), rx);
         let t0 = Instant::now();
         app.active_document_mut().compute_line_starts_with_wrap();
         for _ in 0..50 {

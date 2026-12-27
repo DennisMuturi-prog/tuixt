@@ -5,6 +5,7 @@ pub mod language;
 pub mod lsp;
 pub mod piece_tree;
 pub mod render;
+pub mod scheduler;
 pub mod surface;
 pub mod syntax;
 pub mod text;

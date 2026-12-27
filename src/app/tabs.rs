@@ -319,7 +319,7 @@ mod tests {
     #[test]
     fn c_file_invokes_lsp_starter_with_c_language_id() {
         let (_tx, rx) = mpsc::channel();
-        let mut app = App::new(
+        let mut app = App::with_viewport(
             "int main(void) { return 0; }\n",
             80,
             24,
@@ -459,7 +459,7 @@ mod tests {
     #[test]
     fn stale_lsp_initialized_ignored_and_setup_failure_clears_session() {
         let (_tx, rx) = mpsc::channel();
-        let mut app = App::new(
+        let mut app = App::with_viewport(
             "int main(void) { return 0; }\n",
             80,
             24,
@@ -533,7 +533,7 @@ mod tests {
         std::fs::write(&second, "bbb\n").unwrap();
 
         let (_tx, rx) = mpsc::channel();
-        let mut app = App::new(
+        let mut app = App::with_viewport(
             "aaa\n",
             80,
             24,
@@ -690,7 +690,7 @@ mod tests {
         std::fs::write(&small2, "short a\nshort b\n").unwrap();
 
         let (_tx, rx) = mpsc::channel();
-        let mut app = App::new(
+        let mut app = App::with_viewport(
             small_content,
             80,
             24,
@@ -728,7 +728,7 @@ mod tests {
     #[test]
     fn sync_active_document_size_converges_on_narrow_terminal_and_tracks_explorer() {
         let (_tx, rx) = mpsc::channel();
-        let mut app = App::new(
+        let mut app = App::with_viewport(
             "hello world this is a long line for sizing checks\nsecond line\n",
             95,
             19,
@@ -831,7 +831,7 @@ mod tests {
     #[test]
     fn open_file_in_tab_dot_with_unnamed_tab_rejects_directory() {
         let (_tx, rx) = mpsc::channel();
-        let mut app = App::new("scratch\n", 80, 24, true, String::new(), rx);
+        let mut app = App::with_viewport("scratch\n", 80, 24, true, String::new(), rx);
         let cwd_identity = file_identity(&*app.fs, ".");
         assert_eq!(app.find_tab_by_identity(&cwd_identity), None);
 
