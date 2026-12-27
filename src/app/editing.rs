@@ -8,13 +8,14 @@ use std::{
 use crossterm::{cursor::SetCursorStyle, execute};
 
 use super::*;
-use crate::{text::SearchDirection, view::TextEditorLine};
-use file_state::SyntaxWindow;
+use crate::{
+    syntax::{SyntaxEdit, SyntaxWindow},
+    text::SearchDirection,
+    view::TextEditorLine,
+};
 
 /// Maximum symlink traversal depth when resolving a dangling symlink save target.
 const SYMLINK_MAX_DEPTH: usize = 40;
-/// Maximum lines to scan backward when snapping a syntax window start to a top-level item.
-const SYNTAX_TOP_LEVEL_LOOKBACK_LINES: usize = 80;
 /// Maximum visible rows in completion and code-action popups.
 const POPUP_MAX_VISIBLE: usize = 10;
 /// Display column width of a tab stop.
@@ -1477,226 +1478,43 @@ impl App {
             .min(tree_len);
         Some(sel_start..end)
     }
-    pub(super) fn snapshot(&self, edit: ByteEdit) -> UndoRedoState {
+    pub(super) fn snapshot(&self, edit: SyntaxEdit) -> UndoRedoState {
         UndoRedoState {
             index: self.active_view().cursor.index,
             top_visible_line: self.active_viewport().top_visible_line,
             edit,
         }
     }
-    fn ts_range_for_bytes(tree: &PieceTree, start: usize, end: usize) -> tree_sitter::Range {
-        let len = tree.get_tree_len();
-        let start = start.min(len);
-        let end = end.clamp(start, len);
-        let (s_line, s_line_start) = tree.get_line_and_offset_at(start);
-        let (e_line, e_line_start) = tree.get_line_and_offset_at(end);
-        tree_sitter::Range {
-            start_byte: start,
-            end_byte: end,
-            start_point: Point::new(s_line, start.saturating_sub(s_line_start)),
-            end_point: Point::new(e_line, end.saturating_sub(e_line_start)),
-        }
-    }
-
-    fn compute_syntax_window(
-        tree: &PieceTree,
-        focus_start: usize,
-        focus_end: usize,
-    ) -> (usize, usize) {
-        let total = tree.get_tree_len();
-        let raw_start = focus_start.saturating_sub(file_state::SYNTAX_WINDOW_BACK);
-        let (raw_line, raw_line_start) = tree.get_line_and_offset_at(raw_start);
-        let mut win_start = raw_line_start;
-        if raw_line > 0 {
-            // Walk backward up to SYNTAX_TOP_LEVEL_LOOKBACK_LINES to snap to a
-            // top-level item boundary at column 0 so tree-sitter starts in a clean
-            // top-level grammar state.
-            let min_line = raw_line.saturating_sub(SYNTAX_TOP_LEVEL_LOOKBACK_LINES);
-            let mut line = raw_line;
-            while line > min_line {
-                let off = tree.get_start_offset_of_a_line(line);
-                if let Some(&b) = tree.get_bytes_starting_at(off).first()
-                    && (b.is_ascii_alphabetic() || b == b'#' || b == b'/')
-                {
-                    win_start = off;
-                    break;
-                }
-                line -= 1;
-            }
-            if line == 0 {
-                win_start = 0;
-            }
-        } else {
-            win_start = 0;
-        }
-        let raw_end = focus_end
-            .saturating_add(file_state::SYNTAX_WINDOW_AHEAD)
-            .min(total);
-        let (end_line, _) = tree.get_line_and_offset_at(raw_end);
-        let total_lines = tree.get_line_feed_count() + 1;
-        let win_end = if end_line + 1 < total_lines {
-            tree.get_start_offset_of_a_line(end_line + 1)
-        } else {
-            total
-        };
-        (win_start, win_end.max(win_start))
-    }
 
     pub(super) fn ensure_syntax_window_for_viewport(&mut self) {
         if self.documents.is_empty() {
             return;
         }
-        let syntax_window = self.active_file().syntax_window;
-        let syntax_dirty = self.active_file().syntax_dirty;
-        if syntax_window == SyntaxWindow::FullDocument {
+        if self
+            .active_file()
+            .syntax
+            .as_ref()
+            .is_none_or(|s| s.window() == SyntaxWindow::FullDocument)
+        {
             return;
         }
         let visible_start = self.visible_start_byte();
         let query_range = self.query_range(visible_start);
-        let covering_window = match syntax_window {
-            SyntaxWindow::Window { start, end }
-                if query_range.start >= start && query_range.end <= end =>
-            {
-                Some((start, end))
-            }
-            SyntaxWindow::Window { .. } | SyntaxWindow::Invalidated => None,
-            SyntaxWindow::FullDocument => return,
-        };
-        if covering_window.is_some() && !syntax_dirty {
-            return;
-        }
         let doc = &mut self.documents[self.active_document];
-        let buffer = self.buffers.get(doc.buffer_id).expect("tab buffer");
-        let piece_tree = buffer.tree();
-        let (Some(parser), Some(syntax_tree)) =
-            (doc.file.parser.as_mut(), doc.file.syntax_tree.as_mut())
-        else {
+        let Some(ref mut syntax) = doc.file.syntax else {
             return;
         };
-        if let Some((win_start, win_end)) = covering_window
-            && syntax_dirty
-            && win_end.saturating_sub(win_start) <= file_state::SYNTAX_WINDOW_MAX
-        {
-            let ts_range = Self::ts_range_for_bytes(piece_tree, win_start, win_end);
-            if parser.set_included_ranges(&[ts_range]).is_ok()
-                && let Some(new_tree) = parser.parse_with_options(
-                    &mut |byte_offset: usize, _position: Point| -> &[u8] {
-                        piece_tree.get_bytes_starting_at(byte_offset)
-                    },
-                    Some(&*syntax_tree),
-                    None,
-                )
-            {
-                *syntax_tree = new_tree;
-                doc.file.syntax_dirty = false;
-                doc.file.highlight_generation = doc.file.highlight_generation.wrapping_add(1);
-                return;
-            }
-        }
-        let (new_start, new_end) =
-            Self::compute_syntax_window(piece_tree, query_range.start, query_range.end);
-        let ts_range = Self::ts_range_for_bytes(piece_tree, new_start, new_end);
-        if parser.set_included_ranges(&[ts_range]).is_ok()
-            && let Some(new_tree) = parser.parse_with_options(
-                &mut |byte_offset: usize, _position: Point| -> &[u8] {
-                    piece_tree.get_bytes_starting_at(byte_offset)
-                },
-                None,
-                None,
-            )
-        {
-            *syntax_tree = new_tree;
-            doc.file.syntax_window = SyntaxWindow::Window {
-                start: new_start,
-                end: new_end,
-            };
-            doc.file.syntax_dirty = false;
-            doc.file.highlight_generation = doc.file.highlight_generation.wrapping_add(1);
-        }
+        let buffer = self.buffers.get(doc.buffer_id).expect("tab buffer");
+        syntax.ensure_window_for_range(buffer.text(), query_range);
     }
 
-    pub(super) fn reparse_syntax_tree(&mut self, edit: ByteEdit) {
-        self.active_file_mut().highlight_generation =
-            self.active_file().highlight_generation.wrapping_add(1);
+    pub(super) fn reparse_syntax_tree(&mut self, edit: SyntaxEdit) {
         let doc = &mut self.documents[self.active_document];
-        let buffer_id = doc.buffer_id;
-        let buffer = self.buffers.get(buffer_id).expect("tab buffer");
-        let Document {
-            file:
-                FileState {
-                    parser,
-                    syntax_tree,
-                    syntax_window,
-                    syntax_dirty,
-                    ..
-                },
-            ..
-        } = doc;
-        let piece_tree = buffer.tree();
-        let (Some(parser), Some(syntax_tree)) = (parser.as_mut(), syntax_tree.as_mut()) else {
+        let Some(ref mut syntax) = doc.file.syntax else {
             return;
         };
-        let tree_len = piece_tree.get_tree_len();
-
-        // Small/medium files: full-document incremental parse.
-        if *syntax_window == SyntaxWindow::FullDocument
-            && tree_len <= file_state::FULL_SYNTAX_PARSE_LIMIT
-        {
-            syntax_tree.edit(&InputEdit {
-                start_byte: edit.start_byte,
-                old_end_byte: edit.old_end_byte,
-                new_end_byte: edit.new_end_byte,
-                start_position: edit.start_position,
-                old_end_position: edit.old_end_position,
-                new_end_position: edit.new_end_position,
-            });
-            if let Some(new_tree) = parser.parse_with_options(
-                &mut |byte_offset: usize, _position: Point| -> &[u8] {
-                    piece_tree.get_bytes_starting_at(byte_offset)
-                },
-                Some(&*syntax_tree),
-                None,
-            ) {
-                *syntax_tree = new_tree;
-            }
-            return;
-        }
-
-        // Large files: update `syntax_tree` byte offsets in O(log N) immediately and
-        // defer the windowed tree-sitter parse until the next draw so rapid/batched
-        // edits coalesce into a single windowed reparse.
-        if let SyntaxWindow::Window {
-            start: win_start,
-            end: win_end,
-        } = *syntax_window
-            && edit.start_byte >= win_start
-            && edit.old_end_byte <= win_end
-        {
-            let new_win_end = win_end
-                .saturating_sub(edit.old_end_byte)
-                .saturating_add(edit.new_end_byte)
-                .clamp(win_start, tree_len);
-            syntax_tree.edit(&InputEdit {
-                start_byte: edit.start_byte,
-                old_end_byte: edit.old_end_byte,
-                new_end_byte: edit.new_end_byte,
-                start_position: edit.start_position,
-                old_end_position: edit.old_end_position,
-                new_end_position: edit.new_end_position,
-            });
-            *syntax_window = SyntaxWindow::Window {
-                start: win_start,
-                end: new_win_end,
-            };
-            *syntax_dirty = true;
-            return;
-        }
-
-        // Invalidate the syntax window so `ensure_syntax_window_for_viewport()`
-        // always performs a fresh parse (`old_tree = None`) instead of reusing
-        // a stale un-edited tree.
-        *syntax_window = SyntaxWindow::Invalidated;
-        *syntax_dirty = true;
+        let buffer = self.buffers.get(doc.buffer_id).expect("tab buffer");
+        syntax.apply_edit(buffer.text(), edit);
     }
     pub(super) fn push_undo_state(&mut self, state: UndoRedoState) {
         if self.active_file().undo_states.len() >= crate::piece_tree::MAX_UNDO_HISTORY {
@@ -1773,7 +1591,7 @@ impl App {
                 self.active_buffer_mut().mark_dirty();
             }
             self.restore_undo_redo_viewport(previous.top_visible_line, previous.index);
-            let inverse_edit = ByteEdit {
+            let inverse_edit = SyntaxEdit {
                 start_byte: previous.edit.start_byte,
                 old_end_byte: previous.edit.new_end_byte,
                 new_end_byte: previous.edit.old_end_byte,
@@ -1838,7 +1656,7 @@ impl App {
             };
             (start_pos, end_pos, start_position, old_end_position)
         };
-        let edit = ByteEdit {
+        let edit = SyntaxEdit {
             start_byte: offset,
             old_end_byte: offset + length,
             new_end_byte: offset,
@@ -2010,7 +1828,7 @@ impl App {
                 start_position.column + new_content.len(),
             )
         };
-        let edit = ByteEdit {
+        let edit = SyntaxEdit {
             start_byte: offset,
             old_end_byte: offset,
             new_end_byte: offset + new_content.len(),
@@ -2148,9 +1966,6 @@ impl App {
         if let Some(close) = Self::matching_closing_pair(value) {
             let (before, at) = self.char_before_and_at_cursor();
             let in_comment_or_string = if value == '"' && before != Some('\\') {
-                if self.active_file().syntax_dirty {
-                    self.ensure_syntax_window_for_viewport();
-                }
                 self.is_cursor_in_comment_or_string()
             } else {
                 false
@@ -2310,17 +2125,7 @@ mod tests {
 
     fn test_app(content: &str) -> App {
         let (_tx, rx) = mpsc::channel();
-        let mut app = App::new(
-            content,
-            80,
-            24,
-            false,
-            None,
-            "test.txt".to_string(),
-            None,
-            None,
-            rx,
-        );
+        let mut app = App::new(content, 80, 24, false, "test.txt".to_string(), rx);
         app.compute_line_starts_with_no_wrap();
         app
     }
@@ -2435,10 +2240,7 @@ mod tests {
             80,
             24,
             false,
-            None,
             file_path.to_string_lossy().to_string(),
-            None,
-            None,
             ui_rx,
         );
         app.to_lsp_tx = Some(lsp_tx);
@@ -2563,17 +2365,7 @@ mod tests {
         let content: String = (0..40).map(|i| format!("line-{i:02}-content\n")).collect();
         for wrap in [false, true] {
             let (_tx, rx) = mpsc::channel();
-            let mut app = App::new(
-                &content,
-                20,
-                8,
-                wrap,
-                None,
-                "scrolled.txt".to_string(),
-                None,
-                None,
-                rx,
-            );
+            let mut app = App::new(&content, 20, 8, wrap, "scrolled.txt".to_string(), rx);
             app.refresh_content_for_current_visible_window();
 
             // Scroll well past the initial viewport so top_visible_line.pos_into_render_lines > 0.
@@ -2637,17 +2429,7 @@ mod tests {
             .map(|i| format!("line-{i:02}-abcdefghijklmno\n"))
             .collect();
         let (_tx, rx) = mpsc::channel();
-        let mut app = App::new(
-            &content,
-            12,
-            6,
-            true,
-            None,
-            "del_scroll.txt".to_string(),
-            None,
-            None,
-            rx,
-        );
+        let mut app = App::new(&content, 12, 6, true, "del_scroll.txt".to_string(), rx);
         app.refresh_content_for_current_visible_window();
 
         // Scroll down while buffer_start_index remains 0, so
@@ -2704,10 +2486,7 @@ mod tests {
             80,
             24,
             false,
-            None,
             file0.to_string_lossy().to_string(),
-            None,
-            None,
             rx,
         );
         app.compute_line_starts_with_no_wrap();
@@ -2812,10 +2591,7 @@ mod tests {
             80,
             24,
             false,
-            None,
             secret.to_string_lossy().to_string(),
-            None,
-            None,
             rx,
         );
         app.compute_line_starts_with_no_wrap();
@@ -2868,59 +2644,54 @@ mod tests {
 
     #[test]
     fn reparse_syntax_tree_fallback_forces_fresh_parse_without_stale_ast() {
-        let (parser, query, styles) =
-            syntax_highlighting_setup_for_language(Language::Rust).expect("rust syntax setup");
         let (_tx, rx) = mpsc::channel();
         let mut app = App::new(
             "fn alpha() {\n    let x = 1;\n}\n",
             80,
             24,
             false,
-            Some(parser),
             "grow.rs".to_string(),
-            Some(query),
-            Some(styles),
             rx,
         );
         app.compute_line_starts_with_no_wrap();
-        assert_eq!(app.active_file().syntax_window, SyntaxWindow::FullDocument);
+        assert_eq!(
+            app.active_file().syntax.as_ref().unwrap().window(),
+            SyntaxWindow::FullDocument
+        );
 
         // Grow the file past FULL_SYNTAX_PARSE_LIMIT in a single edit.
         let mut big_chunk = String::new();
-        while big_chunk.len() <= file_state::FULL_SYNTAX_PARSE_LIMIT {
+        while big_chunk.len() <= crate::syntax::FULL_SYNTAX_PARSE_LIMIT {
             big_chunk.push_str("fn filler() { let count = 42; }\n");
         }
         let end = app.active_buffer().tree().get_tree_len();
         app.insert(end, &big_chunk);
 
         // Fallback must invalidate the window rather than reuse un-edited old_tree.
-        assert_eq!(app.active_file().syntax_window, SyntaxWindow::Invalidated);
-        assert!(app.active_file().syntax_dirty);
+        let syntax = app.active_file().syntax.as_ref().unwrap();
+        assert_eq!(syntax.window(), SyntaxWindow::Invalidated);
+        assert!(syntax.is_dirty());
 
         // Jump back to line 0 and verify next viewport refresh performs a fresh parse
         // (`old_tree = None`) with valid highlights.
         app.jump_to_document_line(0);
         app.ensure_syntax_window_for_viewport();
-        assert!(!app.active_file().syntax_dirty);
+        let syntax = app.active_file().syntax.as_ref().unwrap();
+        assert!(!syntax.is_dirty());
         let SyntaxWindow::Window {
             start: w_start,
             end: w_end,
-        } = app.active_file().syntax_window
+        } = syntax.window()
         else {
             panic!("expected syntax window after reparsing large file");
         };
         assert!(w_end > w_start);
         assert!(
-            !app.active_file()
-                .syntax_tree
-                .as_ref()
-                .unwrap()
-                .root_node()
-                .has_error(),
+            !syntax.has_parse_error(),
             "freshly parsed syntax tree after growth fallback should have no parse errors"
         );
         let lines = app.get_display_content();
-        let expected_kw = style_for_capture("keyword");
+        let expected_kw = theme::style_for_capture("keyword");
         assert!(lines[0].spans.iter().any(|span| {
             span.content.as_ref() == "fn"
                 && span.style.fg == expected_kw.fg
@@ -2931,8 +2702,9 @@ mod tests {
         let far_offset = app.active_buffer().tree().get_tree_len();
         assert!(far_offset > w_end);
         app.insert(far_offset, "fn tail_fn() -> usize { 99 }\n");
-        assert_eq!(app.active_file().syntax_window, SyntaxWindow::Invalidated);
-        assert!(app.active_file().syntax_dirty);
+        let syntax = app.active_file().syntax.as_ref().unwrap();
+        assert_eq!(syntax.window(), SyntaxWindow::Invalidated);
+        assert!(syntax.is_dirty());
 
         let last_line = app
             .active_buffer()
@@ -2941,14 +2713,10 @@ mod tests {
             .saturating_sub(1);
         app.jump_to_document_line(last_line);
         app.ensure_syntax_window_for_viewport();
-        assert!(!app.active_file().syntax_dirty);
+        let syntax = app.active_file().syntax.as_ref().unwrap();
+        assert!(!syntax.is_dirty());
         assert!(
-            !app.active_file()
-                .syntax_tree
-                .as_ref()
-                .unwrap()
-                .root_node()
-                .has_error(),
+            !syntax.has_parse_error(),
             "freshly parsed syntax tree after out-of-window edit should have no parse errors"
         );
         let tail_lines = app.get_display_content();

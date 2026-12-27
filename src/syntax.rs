@@ -1,0 +1,566 @@
+//! Self-contained tree-sitter syntax highlighting over any [`TextSource`].
+//!
+//! [`SyntaxHighlighter`] owns the parser, syntax tree, windowed-parse state,
+//! capture styles, query cursor, and highlight cache so callers cannot query a
+//! stale windowed tree on large files.
+
+use std::{cell::RefCell, ops::Range, path::Path, rc::Rc};
+
+use ratatui::style::Style;
+use tree_sitter::{
+    InputEdit, Node as TSNode, Parser, Point, Query, QueryCursor, StreamingIterator, Tree,
+};
+
+use crate::{
+    language::Language,
+    render::IndexedStyleLayer,
+    text::{TextSource, TextStyleSpan},
+    theme::{DEFAULT_SYNTAX_STYLE, build_capture_styles},
+};
+
+/// Documents at or below this byte length are parsed in full incrementally.
+pub const FULL_SYNTAX_PARSE_LIMIT: usize = 48 * 1024;
+const SYNTAX_WINDOW_BACK: usize = 1536;
+const SYNTAX_WINDOW_AHEAD: usize = 3072;
+const SYNTAX_WINDOW_MAX: usize = 16 * 1024;
+const SYNTAX_TOP_LEVEL_LOOKBACK_LINES: usize = 80;
+
+/// Byte and point description of a single text edit for incremental reparsing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SyntaxEdit {
+    pub start_byte: usize,
+    pub old_end_byte: usize,
+    pub new_end_byte: usize,
+    pub start_position: Point,
+    pub old_end_position: Point,
+    pub new_end_position: Point,
+}
+
+impl SyntaxEdit {
+    fn to_input_edit(self) -> InputEdit {
+        InputEdit {
+            start_byte: self.start_byte,
+            old_end_byte: self.old_end_byte,
+            new_end_byte: self.new_end_byte,
+            start_position: self.start_position,
+            old_end_position: self.old_end_position,
+            new_end_position: self.new_end_position,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyntaxWindow {
+    FullDocument,
+    Window { start: usize, end: usize },
+    Invalidated,
+}
+
+#[derive(Default)]
+struct HighlightCache {
+    generation: u64,
+    start: usize,
+    end: usize,
+    ranges: Rc<IndexedStyleLayer>,
+}
+
+struct SourceChunkIter<'a> {
+    text: &'a dyn TextSource,
+    current_pos: usize,
+    end: usize,
+}
+
+impl<'a> Iterator for SourceChunkIter<'a> {
+    type Item = &'a [u8];
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.current_pos >= self.end {
+            return None;
+        }
+        let chunk = self.text.chunk_at(self.current_pos);
+        if chunk.is_empty() {
+            return None;
+        }
+        let take = (self.end - self.current_pos).min(chunk.len());
+        self.current_pos += take;
+        Some(&chunk[..take])
+    }
+}
+
+/// Incremental, windowed syntax highlighter owning its parser, tree, and cache.
+pub struct SyntaxHighlighter {
+    language: Language,
+    parser: Parser,
+    tree: Tree,
+    window: SyntaxWindow,
+    dirty: bool,
+    query: Query,
+    styles: Vec<Style>,
+    query_cursor: RefCell<QueryCursor>,
+    generation: u64,
+    cache: RefCell<HighlightCache>,
+}
+
+impl SyntaxHighlighter {
+    /// Creates a highlighter for `language` and parses `initial_content`.
+    ///
+    /// Returns `None` if `language` has no bundled tree-sitter grammar or parsing fails.
+    #[must_use]
+    pub fn new(language: Language, initial_content: &str) -> Option<Self> {
+        let (ts_lang, highlights_query_source) = language.tree_sitter_grammar()?;
+        let mut parser = Parser::new();
+        parser.set_language(&ts_lang).ok()?;
+        let query = Query::new(&ts_lang, highlights_query_source).ok()?;
+        let styles = build_capture_styles(query.capture_names());
+        let (tree, window) = parse_initial(&mut parser, initial_content)?;
+        Some(Self {
+            language,
+            parser,
+            tree,
+            window,
+            dirty: false,
+            query,
+            styles,
+            query_cursor: RefCell::new(QueryCursor::new()),
+            generation: 1,
+            cache: RefCell::new(HighlightCache::default()),
+        })
+    }
+
+    /// Creates a highlighter inferred from `path`'s extension, if supported.
+    #[must_use]
+    pub fn for_path(path: impl AsRef<Path>, initial_content: &str) -> Option<Self> {
+        Self::new(Language::from_path(path)?, initial_content)
+    }
+
+    /// Current byte coverage of the underlying syntax tree.
+    #[must_use]
+    pub fn window(&self) -> SyntaxWindow {
+        self.window
+    }
+
+    /// Returns true when edits have deferred a windowed reparse.
+    #[must_use]
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    /// Returns true if the syntax tree currently reports any parse errors.
+    #[must_use]
+    pub fn has_parse_error(&self) -> bool {
+        self.tree.root_node().has_error()
+    }
+
+    /// Ensures the syntax tree cleanly covers `range` before querying.
+    pub fn ensure_window_for_range(&mut self, text: &dyn TextSource, range: Range<usize>) {
+        if self.window == SyntaxWindow::FullDocument {
+            return;
+        }
+        let covering_window = match self.window {
+            SyntaxWindow::Window { start, end } if range.start >= start && range.end <= end => {
+                Some((start, end))
+            }
+            SyntaxWindow::Window { .. } | SyntaxWindow::Invalidated => None,
+            SyntaxWindow::FullDocument => return,
+        };
+        if covering_window.is_some() && !self.dirty {
+            return;
+        }
+        if let Some((win_start, win_end)) = covering_window
+            && self.dirty
+            && win_end.saturating_sub(win_start) <= SYNTAX_WINDOW_MAX
+        {
+            let ts_range = ts_range_for_bytes(text, win_start, win_end);
+            if self.parser.set_included_ranges(&[ts_range]).is_ok()
+                && let Some(new_tree) = self.parser.parse_with_options(
+                    &mut |byte_offset: usize, _position: Point| -> &[u8] {
+                        text.chunk_at(byte_offset)
+                    },
+                    Some(&self.tree),
+                    None,
+                )
+            {
+                self.tree = new_tree;
+                self.dirty = false;
+                self.generation = self.generation.wrapping_add(1);
+                return;
+            }
+        }
+        let (new_start, new_end) = compute_syntax_window(text, range.start, range.end);
+        let ts_range = ts_range_for_bytes(text, new_start, new_end);
+        if self.parser.set_included_ranges(&[ts_range]).is_ok()
+            && let Some(new_tree) = self.parser.parse_with_options(
+                &mut |byte_offset: usize, _position: Point| -> &[u8] { text.chunk_at(byte_offset) },
+                None,
+                None,
+            )
+        {
+            self.tree = new_tree;
+            self.window = SyntaxWindow::Window {
+                start: new_start,
+                end: new_end,
+            };
+            self.dirty = false;
+            self.generation = self.generation.wrapping_add(1);
+        }
+    }
+
+    /// Applies an edit to the tree, reparsing small files immediately and deferring large windows.
+    pub fn apply_edit(&mut self, text: &dyn TextSource, edit: SyntaxEdit) {
+        self.generation = self.generation.wrapping_add(1);
+        let len = text.len();
+
+        if self.window == SyntaxWindow::FullDocument && len <= FULL_SYNTAX_PARSE_LIMIT {
+            self.tree.edit(&edit.to_input_edit());
+            if let Some(new_tree) = self.parser.parse_with_options(
+                &mut |byte_offset: usize, _position: Point| -> &[u8] { text.chunk_at(byte_offset) },
+                Some(&self.tree),
+                None,
+            ) {
+                self.tree = new_tree;
+            }
+            return;
+        }
+
+        if let SyntaxWindow::Window {
+            start: win_start,
+            end: win_end,
+        } = self.window
+            && edit.start_byte >= win_start
+            && edit.old_end_byte <= win_end
+        {
+            let new_win_end = win_end
+                .saturating_sub(edit.old_end_byte)
+                .saturating_add(edit.new_end_byte)
+                .clamp(win_start, len);
+            self.tree.edit(&edit.to_input_edit());
+            self.window = SyntaxWindow::Window {
+                start: win_start,
+                end: new_win_end,
+            };
+            self.dirty = true;
+            return;
+        }
+
+        // Invalidate the syntax window so `ensure_window_for_range` performs a
+        // fresh parse (`old_tree = None`) instead of reusing a stale tree.
+        self.window = SyntaxWindow::Invalidated;
+        self.dirty = true;
+    }
+
+    /// Returns cached syntax highlight spans covering `query_range`.
+    #[must_use]
+    pub fn highlight_range(
+        &self,
+        text: &dyn TextSource,
+        query_range: Range<usize>,
+    ) -> Rc<IndexedStyleLayer> {
+        {
+            let cache = self.cache.borrow();
+            if cache.generation == self.generation
+                && cache.start == query_range.start
+                && cache.end == query_range.end
+            {
+                return Rc::clone(&cache.ranges);
+            }
+        }
+        let layer = self.compute_highlight_layer(text, query_range.clone());
+        *self.cache.borrow_mut() = HighlightCache {
+            generation: self.generation,
+            start: query_range.start,
+            end: query_range.end,
+            ranges: Rc::clone(&layer),
+        };
+        layer
+    }
+
+    /// Returns true if the byte immediately before `byte_offset` lies in a comment or string.
+    ///
+    /// Refreshes a dirty or out-of-window parse before querying so callers on
+    /// large files can never observe a stale tree.
+    pub fn is_in_comment_or_string(&mut self, text: &dyn TextSource, byte_offset: usize) -> bool {
+        let probe = byte_offset.saturating_sub(1);
+        let ensure_end = byte_offset.max(probe.saturating_add(1)).min(text.len());
+        self.ensure_window_for_range(text, probe..ensure_end);
+        let Some(mut node) = self
+            .tree
+            .root_node()
+            .descendant_for_byte_range(probe, probe)
+        else {
+            return false;
+        };
+        let kinds = self.language.comment_and_string_node_kinds();
+        loop {
+            if kinds.contains(&node.kind()) {
+                return true;
+            }
+            match node.parent() {
+                Some(parent) => node = parent,
+                None => return false,
+            }
+        }
+    }
+
+    fn compute_highlight_layer(
+        &self,
+        text: &dyn TextSource,
+        query_range: Range<usize>,
+    ) -> Rc<IndexedStyleLayer> {
+        let mut cursor = self.query_cursor.borrow_mut();
+        cursor.set_byte_range(query_range.clone());
+        let mut chunk_provider = |node: TSNode<'_>| -> SourceChunkIter<'_> {
+            let byte_range = node.byte_range();
+            SourceChunkIter {
+                text,
+                current_pos: byte_range.start,
+                end: byte_range.end,
+            }
+        };
+        let mut captures = cursor.captures(&self.query, self.tree.root_node(), &mut chunk_provider);
+        let capacity = query_range.len() / 5;
+        let mut spans = Vec::with_capacity(capacity);
+        while let Some((mat, capture_index)) = captures.next() {
+            let capture = mat.captures()[*capture_index];
+            let byte_range = capture.node.byte_range();
+            if byte_range.start < byte_range.end {
+                let style = self
+                    .styles
+                    .get(capture.index as usize)
+                    .copied()
+                    .unwrap_or(DEFAULT_SYNTAX_STYLE);
+                spans.push(TextStyleSpan::new(byte_range, style));
+            }
+        }
+        spans.sort_by(|a, b| {
+            a.range
+                .start
+                .cmp(&b.range.start)
+                .then_with(|| b.range.end.cmp(&a.range.end))
+        });
+        Rc::new(IndexedStyleLayer::from_spans(spans))
+    }
+}
+
+fn parse_initial(parser: &mut Parser, initial_content: &str) -> Option<(Tree, SyntaxWindow)> {
+    if initial_content.len() <= FULL_SYNTAX_PARSE_LIMIT {
+        let _ = parser.set_included_ranges(&[]);
+        return Some((
+            parser.parse(initial_content, None)?,
+            SyntaxWindow::FullDocument,
+        ));
+    }
+    let raw_end = initial_content
+        .ceil_char_boundary((SYNTAX_WINDOW_AHEAD + SYNTAX_WINDOW_BACK).min(initial_content.len()));
+    let win_end = initial_content[raw_end..]
+        .find('\n')
+        .map(|rel| raw_end + rel + 1)
+        .unwrap_or(initial_content.len());
+    let end_row = initial_content[..win_end]
+        .bytes()
+        .filter(|&b| b == b'\n')
+        .count();
+    let end_col = initial_content[..win_end]
+        .rfind('\n')
+        .map(|nl| win_end - nl - 1)
+        .unwrap_or(win_end);
+    let ts_range = tree_sitter::Range {
+        start_byte: 0,
+        end_byte: win_end,
+        start_point: Point::new(0, 0),
+        end_point: Point::new(end_row, end_col),
+    };
+    if parser.set_included_ranges(&[ts_range]).is_ok() {
+        Some((
+            parser.parse(initial_content, None)?,
+            SyntaxWindow::Window {
+                start: 0,
+                end: win_end,
+            },
+        ))
+    } else {
+        let _ = parser.set_included_ranges(&[]);
+        Some((
+            parser.parse(initial_content, None)?,
+            SyntaxWindow::FullDocument,
+        ))
+    }
+}
+
+fn ts_range_for_bytes(text: &dyn TextSource, start: usize, end: usize) -> tree_sitter::Range {
+    let len = text.len();
+    let start = start.min(len);
+    let end = end.clamp(start, len);
+    let (s_line, s_line_start) = text.line_and_offset_at(start);
+    let (e_line, e_line_start) = text.line_and_offset_at(end);
+    tree_sitter::Range {
+        start_byte: start,
+        end_byte: end,
+        start_point: Point::new(s_line, start.saturating_sub(s_line_start)),
+        end_point: Point::new(e_line, end.saturating_sub(e_line_start)),
+    }
+}
+
+fn compute_syntax_window(
+    text: &dyn TextSource,
+    focus_start: usize,
+    focus_end: usize,
+) -> (usize, usize) {
+    let total = text.len();
+    let raw_start = focus_start.saturating_sub(SYNTAX_WINDOW_BACK);
+    let (raw_line, raw_line_start) = text.line_and_offset_at(raw_start);
+    let mut win_start = raw_line_start;
+    if raw_line > 0 {
+        let min_line = raw_line.saturating_sub(SYNTAX_TOP_LEVEL_LOOKBACK_LINES);
+        let mut line = raw_line;
+        while line > min_line {
+            let off = text.line_start(line);
+            if let Some(&b) = text.chunk_at(off).first()
+                && (b.is_ascii_alphabetic() || b == b'#' || b == b'/')
+            {
+                win_start = off;
+                break;
+            }
+            line -= 1;
+        }
+        if line == 0 {
+            win_start = 0;
+        }
+    } else {
+        win_start = 0;
+    }
+    let raw_end = focus_end.saturating_add(SYNTAX_WINDOW_AHEAD).min(total);
+    let (end_line, _) = text.line_and_offset_at(raw_end);
+    let total_lines = text.line_count();
+    let win_end = if end_line + 1 < total_lines {
+        text.line_start(end_line + 1)
+    } else {
+        total
+    };
+    (win_start, win_end.max(win_start))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{piece_tree::PieceTree, text::ReadOnlyText, theme::style_for_capture};
+
+    #[test]
+    fn large_file_syntax_window_aligns_multibyte_char_straddling_raw_end() {
+        let raw_target = SYNTAX_WINDOW_AHEAD + SYNTAX_WINDOW_BACK;
+        let mut content = String::from("// ");
+        content.push_str(&"a".repeat(raw_target - content.len() - 2));
+        content.push_str("🦀\n");
+        let expected_win_end = content.len();
+        while content.len() <= FULL_SYNTAX_PARSE_LIMIT {
+            content.push_str("fn sample() { let value = 42; }\n");
+        }
+
+        assert!(content.len() > FULL_SYNTAX_PARSE_LIMIT);
+        assert!(!content.is_char_boundary(raw_target));
+
+        let hl = SyntaxHighlighter::for_path("large_utf8.rs", &content).unwrap();
+        let SyntaxWindow::Window {
+            start: win_start,
+            end: win_end,
+        } = hl.window()
+        else {
+            panic!("large file should initialize a syntax window");
+        };
+        assert_eq!(win_start, 0);
+        assert_eq!(win_end, expected_win_end);
+        assert!(content.is_char_boundary(win_end));
+    }
+
+    #[test]
+    fn large_file_syntax_window_multibyte_without_trailing_newline() {
+        let raw_target = SYNTAX_WINDOW_AHEAD + SYNTAX_WINDOW_BACK;
+        let mut content = String::from("// ");
+        content.push_str(&"a".repeat(raw_target - content.len() - 1));
+        content.push('é');
+        content.push_str(&"b".repeat(FULL_SYNTAX_PARSE_LIMIT));
+
+        let hl = SyntaxHighlighter::new(Language::Rust, &content).unwrap();
+        let SyntaxWindow::Window {
+            start: win_start,
+            end: win_end,
+        } = hl.window()
+        else {
+            panic!("large file should initialize a syntax window");
+        };
+        assert_eq!(win_start, 0);
+        assert_eq!(win_end, content.len());
+    }
+
+    #[test]
+    fn is_in_comment_or_string_refreshes_dirty_large_window_automatically() {
+        let mut content = String::from("fn main() {\n    let x = 1;\n}\n");
+        while content.len() <= FULL_SYNTAX_PARSE_LIMIT {
+            content.push_str("fn filler() { let count = 42; }\n");
+        }
+        let mut tree = PieceTree::new(&content);
+        let mut hl = SyntaxHighlighter::new(Language::Rust, &content).unwrap();
+        assert!(matches!(hl.window(), SyntaxWindow::Window { .. }));
+        assert!(!hl.is_in_comment_or_string(&tree, 16));
+
+        // Insert `// ` at start of line 1 so byte 16 is now inside a comment.
+        let insert_at = "fn main() {\n".len();
+        tree.insert("// ", insert_at);
+        hl.apply_edit(
+            &tree,
+            SyntaxEdit {
+                start_byte: insert_at,
+                old_end_byte: insert_at,
+                new_end_byte: insert_at + 3,
+                start_position: Point::new(1, 0),
+                old_end_position: Point::new(1, 0),
+                new_end_position: Point::new(1, 3),
+            },
+        );
+        assert!(hl.is_dirty());
+        // Querying directly without calling ensure_window_for_range must still see the comment.
+        assert!(hl.is_in_comment_or_string(&tree, insert_at + 6));
+        assert!(!hl.is_dirty());
+    }
+
+    #[test]
+    fn highlight_range_caches_until_edit_and_styles_keywords() {
+        let source = "fn main() { let x = 1; }\n";
+        let mut tree = PieceTree::new(source);
+        let mut hl = SyntaxHighlighter::for_path("demo.rs", source).unwrap();
+
+        let first = hl.highlight_range(&tree, 0..source.len());
+        let second = hl.highlight_range(&tree, 0..source.len());
+        assert!(Rc::ptr_eq(&first, &second));
+
+        let kw_style = style_for_capture("keyword");
+        let mut has_kw = false;
+        first.for_each_overlapping(0..2, |span| {
+            has_kw |= span.style.fg == kw_style.fg;
+        });
+        assert!(has_kw);
+
+        tree.insert("// comment\n", 0);
+        hl.apply_edit(
+            &tree,
+            SyntaxEdit {
+                start_byte: 0,
+                old_end_byte: 0,
+                new_end_byte: 11,
+                start_position: Point::new(0, 0),
+                old_end_position: Point::new(0, 0),
+                new_end_position: Point::new(1, 0),
+            },
+        );
+        let after = hl.highlight_range(&tree, 0..tree.len());
+        assert!(!Rc::ptr_eq(&first, &after));
+    }
+
+    #[test]
+    fn c_highlighter_styles_preprocessor_and_detects_system_strings() {
+        let source = "#include <stdio.h>\nint x = 1;\n";
+        let text = ReadOnlyText::new(source);
+        let mut hl = SyntaxHighlighter::for_path("main.c", source).unwrap();
+        assert!(hl.is_in_comment_or_string(&text, 12));
+        assert!(!hl.is_in_comment_or_string(&text, 22));
+    }
+}

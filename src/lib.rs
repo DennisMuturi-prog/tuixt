@@ -5,6 +5,7 @@ pub mod lsp;
 pub mod piece_tree;
 pub mod render;
 pub mod surface;
+pub mod syntax;
 pub mod text;
 pub mod theme;
 pub mod view;

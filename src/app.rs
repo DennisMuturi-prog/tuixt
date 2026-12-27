@@ -35,9 +35,9 @@ use lsp_server::{RequestId, Response};
 use ratatui::{
     DefaultTerminal,
     crossterm::event::{self, KeyCode, KeyModifiers},
-    style::{Color, Modifier, Style},
+    style::Color,
 };
-use tree_sitter::{InputEdit, Node as TSNode, Parser, Point, Query, StreamingIterator, Tree};
+use tree_sitter::Point;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_truncate::UnicodeTruncateStr;
 use url::Url;
@@ -51,8 +51,8 @@ use crate::{
     buffer::{BufferId, BufferStore},
     language::Language,
     lsp::{LspEvent, LspHandle, LspProgressKind, LspRequestKind, ToLspMessage, path_to_uri},
-    piece_tree::PieceTree,
     surface::{FloatingPane, PaneKeyOutcome},
+    syntax::SyntaxEdit,
     theme,
     view::{
         BufferView, HardLineInfo, LineType, Motion, NormalAction, NormalKeyParser, SearchInput,
@@ -339,14 +339,6 @@ impl CompletionState {
     }
 }
 
-#[derive(Default)]
-struct HighlightCache {
-    generation: u64,
-    start: usize,
-    end: usize,
-    ranges: Rc<crate::render::IndexedStyleLayer>,
-}
-
 struct DocLinesCache {
     raw: String,
     is_markdown: bool,
@@ -354,10 +346,6 @@ struct DocLinesCache {
 }
 
 impl Document {
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal Document constructor collects buffer, viewport, and syntax initialization inputs"
-    )]
     fn new(
         buffer_id: BufferId,
         text: &dyn crate::text::TextSource,
@@ -365,23 +353,14 @@ impl Document {
         window_width: usize,
         window_height: usize,
         wrap: bool,
-        parser: Option<Parser>,
         file_path: String,
-        highlights_query: Option<Query>,
-        highlight_styles: Option<Vec<Style>>,
     ) -> Self {
         let window_width = window_width.max(1);
         let window_height = window_height.max(1);
         let mut viewport = Viewport::default();
         viewport.window_text.reserve(window_height * window_width);
         text.copy_lines(0, window_height, &mut viewport.window_text);
-        let file = FileState::new(
-            initial_content,
-            parser,
-            file_path,
-            highlights_query,
-            highlight_styles,
-        );
+        let file = FileState::new(initial_content, file_path);
         Self {
             buffer_id,
             viewport,
@@ -403,19 +382,12 @@ impl Document {
 
 impl App {
     /// runs the application's main loop until the user quits
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "App constructor mirrors Document startup parameters plus UI event channel"
-    )]
     pub fn new(
         initial_content: &str,
         window_width: usize,
         window_height: usize,
         wrap: bool,
-        parser: Option<Parser>,
         file_path: String,
-        highlights_query: Option<Query>,
-        highlight_styles: Option<Vec<Style>>,
         ui_event_rx: Receiver<UIEvent>,
     ) -> Self {
         let mut buffers = BufferStore::new();
@@ -440,10 +412,7 @@ impl App {
             content_width,
             window_height,
             wrap,
-            parser,
             file_path,
-            highlights_query,
-            highlight_styles,
         );
         Self {
             exit: false,
@@ -1200,112 +1169,10 @@ enum Mode {
     Exiting,
 }
 
-#[derive(Clone, Copy)]
-struct ByteEdit {
-    start_byte: usize,
-    old_end_byte: usize,
-    new_end_byte: usize,
-    start_position: Point,
-    old_end_position: Point,
-    new_end_position: Point,
-}
-
 struct UndoRedoState {
     top_visible_line: TopVisibleLine,
     index: usize,
-    edit: ByteEdit,
-}
-struct CursorTextIter<'a> {
-    piece_tree: &'a PieceTree,
-    current_pos: usize,
-    end: usize,
-}
-impl<'a> Iterator for CursorTextIter<'a> {
-    type Item = &'a [u8];
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.current_pos < self.end {
-            let piece_bytes = self.piece_tree.get_bytes_starting_at(self.current_pos);
-            if piece_bytes.is_empty() {
-                return None;
-            }
-            let distance_to_end = self.end - self.current_pos;
-            let distance_taken = min(distance_to_end, piece_bytes.len());
-            self.current_pos += distance_taken;
-            Some(&piece_bytes[..distance_taken])
-        } else {
-            None
-        }
-    }
-}
-
-pub const DEFAULT_STYLE: Style = Style::new().fg(Color::Rgb(0xCD, 0xD6, 0xF4));
-
-pub fn style_for_capture(name: &str) -> Style {
-    match name {
-        "comment" => Style::new()
-            .fg(Color::Rgb(0x6C, 0x70, 0x86))
-            .add_modifier(Modifier::ITALIC),
-        "comment.documentation" => Style::new()
-            .fg(Color::Rgb(0xA6, 0xAD, 0xC8))
-            .add_modifier(Modifier::ITALIC),
-        "keyword" => Style::new()
-            .fg(Color::Rgb(0xCB, 0xA6, 0xF7))
-            .add_modifier(Modifier::BOLD),
-        "function" | "function.method" => Style::new().fg(Color::Rgb(0x89, 0xB4, 0xFA)),
-        "function.builtin" => Style::new().fg(Color::Rgb(0x74, 0xC7, 0xEC)),
-        "function.macro" | "function.special" => Style::new().fg(Color::Rgb(0x94, 0xE2, 0xD5)),
-        "type" | "type.builtin" => Style::new().fg(Color::Rgb(0xF9, 0xE2, 0xAF)),
-        "constructor" | "variable.builtin" => Style::new().fg(Color::Rgb(0xF3, 0x8B, 0xA8)),
-        "constant" | "constant.builtin" | "number" => Style::new().fg(Color::Rgb(0xFA, 0xB3, 0x87)),
-        "string" => Style::new().fg(Color::Rgb(0xA6, 0xE3, 0xA1)),
-        "escape" | "attribute" | "punctuation.special" => {
-            Style::new().fg(Color::Rgb(0xF5, 0xC2, 0xE7))
-        }
-        "property" => Style::new().fg(Color::Rgb(0xB4, 0xBE, 0xFE)),
-        "variable.parameter" => Style::new()
-            .fg(Color::Rgb(0xEB, 0xA0, 0xAC))
-            .add_modifier(Modifier::ITALIC),
-        "label" => Style::new()
-            .fg(Color::Rgb(0xF2, 0xCD, 0xCD))
-            .add_modifier(Modifier::ITALIC),
-        "operator" => Style::new().fg(Color::Rgb(0x89, 0xDC, 0xEB)),
-        "delimiter" | "punctuation.bracket" | "punctuation.delimiter" => {
-            Style::new().fg(Color::Rgb(0x93, 0x99, 0xB2))
-        }
-        _ => match name.split('.').next() {
-            Some(base) if base != name => style_for_capture(base),
-            _ => DEFAULT_STYLE,
-        },
-    }
-}
-
-pub fn build_capture_styles(query: &Query) -> Vec<Style> {
-    query
-        .capture_names()
-        .iter()
-        .map(|name| style_for_capture(name))
-        .collect()
-}
-
-/// Temporary syntax setup bridge (replaced by `SyntaxHighlighter` in the next commit).
-pub fn syntax_highlighting_setup_for_language(
-    language: Language,
-) -> Option<(Parser, Query, Vec<Style>)> {
-    let (ts_lang, highlights_query_source) = language.tree_sitter_grammar()?;
-    let mut parser = Parser::new();
-    parser.set_language(&ts_lang).ok()?;
-    let highlights_query = Query::new(&ts_lang, highlights_query_source).ok()?;
-    let highlights_styles = build_capture_styles(&highlights_query);
-    Some((parser, highlights_query, highlights_styles))
-}
-
-pub fn rust_syntax_highlighting_setup() -> Option<(Parser, Query, Vec<Style>)> {
-    syntax_highlighting_setup_for_language(Language::Rust)
-}
-
-pub fn c_syntax_highlighting_setup() -> Option<(Parser, Query, Vec<Style>)> {
-    syntax_highlighting_setup_for_language(Language::C)
+    edit: SyntaxEdit,
 }
 
 #[derive(Debug)]
@@ -1346,17 +1213,7 @@ mod event_routing_tests {
 
     fn test_editor_app(content: &str, path: &str) -> App {
         let (_tx, rx) = mpsc::channel();
-        let mut app = App::new(
-            content,
-            80,
-            24,
-            true,
-            None,
-            path.to_string(),
-            None,
-            None,
-            rx,
-        );
+        let mut app = App::new(content, 80, 24, true, path.to_string(), rx);
         app.refresh_content_for_current_visible_window();
         app
     }

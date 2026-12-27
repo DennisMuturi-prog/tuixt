@@ -227,12 +227,6 @@ impl App {
             Err(err) => return Err(err),
         };
 
-        let (parser, highlights_query, highlight_styles) = Language::from_path(path)
-            .and_then(syntax_highlighting_setup_for_language)
-            .map_or((None, None, None), |(parser, query, styles)| {
-                (Some(parser), Some(query), Some(styles))
-            });
-
         let wrap = self
             .documents
             .get(self.active_document)
@@ -252,10 +246,7 @@ impl App {
                 self.content_window_width_for_gutter(gutter_width),
                 self.content_window_height(),
                 wrap,
-                parser,
                 path.to_string(),
-                highlights_query,
-                highlight_styles,
             )
         };
 
@@ -344,10 +335,7 @@ mod tests {
             80,
             24,
             false,
-            None,
             "main.c".to_string(),
-            None,
-            None,
             rx,
         );
         let started = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(Language, u64)>::new()));
@@ -487,10 +475,7 @@ mod tests {
             80,
             24,
             false,
-            None,
             "main.c".to_string(),
-            None,
-            None,
             rx,
         );
         app.set_lsp_starter(Box::new(|_language, _root_path, session_id| {
@@ -564,10 +549,7 @@ mod tests {
             80,
             24,
             false,
-            None,
             first.to_string_lossy().to_string(),
-            None,
-            None,
             rx,
         );
         app.compute_line_starts_with_no_wrap();
@@ -624,55 +606,57 @@ mod tests {
         app.open_file_in_tab(&c_path.to_string_lossy(), OpenMode::ExistingOnly)
             .unwrap();
 
-        assert!(app.active_file().parser.is_some());
-        assert!(app.active_file().syntax_tree.is_some());
-        assert!(app.active_file().highlights_query.is_some());
-        assert!(app.active_file().highlight_styles.is_some());
+        assert!(app.active_file().syntax.is_some());
 
         let lines = app.get_display_content();
-        let assert_token_style = |line_idx: usize, needle: &str, expected: Style| {
-            let actual = lines[line_idx]
-                .spans
-                .iter()
-                .find(|span| span.content.as_ref() == needle)
-                .unwrap_or_else(|| {
-                    panic!(
-                        "token {needle:?} not found on line {line_idx}: {:?}",
-                        lines[line_idx].spans
-                    )
-                })
-                .style;
-            assert_eq!(
-                actual.fg, expected.fg,
-                "unexpected fg for {needle:?} on line {line_idx}"
-            );
-            assert_eq!(
-                actual.add_modifier, expected.add_modifier,
-                "unexpected modifiers for {needle:?} on line {line_idx}"
-            );
-        };
+        let assert_token_style =
+            |line_idx: usize, needle: &str, expected: ratatui::style::Style| {
+                let actual = lines[line_idx]
+                    .spans
+                    .iter()
+                    .find(|span| span.content.as_ref() == needle)
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "token {needle:?} not found on line {line_idx}: {:?}",
+                            lines[line_idx].spans
+                        )
+                    })
+                    .style;
+                assert_eq!(
+                    actual.fg, expected.fg,
+                    "unexpected fg for {needle:?} on line {line_idx}"
+                );
+                assert_eq!(
+                    actual.add_modifier, expected.add_modifier,
+                    "unexpected modifiers for {needle:?} on line {line_idx}"
+                );
+            };
 
-        assert_token_style(0, "#include", style_for_capture("keyword"));
-        assert_token_style(0, "<stdio.h>", style_for_capture("string"));
-        assert_token_style(1, "#define", style_for_capture("keyword"));
-        assert_token_style(1, "MAX_LEN", style_for_capture("constant"));
-        assert_token_style(2, "SQR", style_for_capture("function.special"));
-        assert_token_style(3, "// greeting comment", style_for_capture("comment"));
-        assert_token_style(4, "int", style_for_capture("type"));
-        assert_token_style(4, "main", style_for_capture("function"));
-        assert_token_style(5, "count", DEFAULT_STYLE);
-        assert_token_style(5, "MAX_LEN", style_for_capture("constant"));
-        assert_token_style(5, "42", style_for_capture("number"));
-        assert_token_style(5, ";", style_for_capture("delimiter"));
-        assert_token_style(6, "\"hi\\n\"", style_for_capture("string"));
-        assert_token_style(7, "return", style_for_capture("keyword"));
-        assert_token_style(7, "+", style_for_capture("operator"));
+        assert_token_style(0, "#include", theme::style_for_capture("keyword"));
+        assert_token_style(0, "<stdio.h>", theme::style_for_capture("string"));
+        assert_token_style(1, "#define", theme::style_for_capture("keyword"));
+        assert_token_style(1, "MAX_LEN", theme::style_for_capture("constant"));
+        assert_token_style(2, "SQR", theme::style_for_capture("function.special"));
+        assert_token_style(
+            3,
+            "// greeting comment",
+            theme::style_for_capture("comment"),
+        );
+        assert_token_style(4, "int", theme::style_for_capture("type"));
+        assert_token_style(4, "main", theme::style_for_capture("function"));
+        assert_token_style(5, "count", theme::DEFAULT_SYNTAX_STYLE);
+        assert_token_style(5, "MAX_LEN", theme::style_for_capture("constant"));
+        assert_token_style(5, "42", theme::style_for_capture("number"));
+        assert_token_style(5, ";", theme::style_for_capture("delimiter"));
+        assert_token_style(6, "\"hi\\n\"", theme::style_for_capture("string"));
+        assert_token_style(7, "return", theme::style_for_capture("keyword"));
+        assert_token_style(7, "+", theme::style_for_capture("operator"));
 
         app.open_file_in_tab(&h_path.to_string_lossy(), OpenMode::ExistingOnly)
             .unwrap();
-        assert!(app.active_file().syntax_tree.is_some());
+        assert!(app.active_file().syntax.is_some());
         let header_lines = app.get_display_content();
-        let expected_kw = style_for_capture("keyword");
+        let expected_kw = theme::style_for_capture("keyword");
         assert!(header_lines[0].spans.iter().any(|span| {
             span.content.as_ref() == "typedef"
                 && span.style.fg == expected_kw.fg
@@ -713,10 +697,7 @@ mod tests {
             80,
             24,
             false,
-            None,
             small1.to_string_lossy().to_string(),
-            None,
-            None,
             rx,
         );
         app.compute_line_starts_with_no_wrap();
@@ -752,10 +733,7 @@ mod tests {
             95,
             19,
             true,
-            None,
             "sizing.txt".to_string(),
-            None,
-            None,
             rx,
         );
         app.refresh_content_for_current_visible_window();
@@ -852,17 +830,7 @@ mod tests {
     #[test]
     fn open_file_in_tab_dot_with_unnamed_tab_rejects_directory() {
         let (_tx, rx) = mpsc::channel();
-        let mut app = App::new(
-            "scratch\n",
-            80,
-            24,
-            true,
-            None,
-            String::new(),
-            None,
-            None,
-            rx,
-        );
+        let mut app = App::new("scratch\n", 80, 24, true, String::new(), rx);
         let cwd_identity = file_identity(".");
         assert_eq!(app.find_tab_by_identity(&cwd_identity), None);
 

@@ -7,9 +7,9 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{Terminal, backend::TestBackend};
 
 use super::*;
-use crate::app::rust_syntax_highlighting_setup;
+use crate::piece_tree::PieceTree;
+use crate::syntax::SyntaxWindow;
 use crate::text::SearchDirection;
-use file_state::SyntaxWindow;
 
 fn generate_rust_source(num_functions: usize) -> String {
     let mut s = String::with_capacity(num_functions * 220);
@@ -43,18 +43,7 @@ fn bench_op(label: &str, ops: usize, unit: &str, f: impl FnOnce()) {
 
 fn make_rust_app(source: &str, width: usize, height: usize, wrap: bool) -> App {
     let (_tx, rx) = mpsc::channel();
-    let (parser, query, styles) = rust_syntax_highlighting_setup().unwrap();
-    let mut app = App::new(
-        source,
-        width,
-        height,
-        wrap,
-        Some(parser),
-        "src/bench.rs".to_string(),
-        Some(query),
-        Some(styles),
-        rx,
-    );
+    let mut app = App::new(source, width, height, wrap, "src/bench.rs".to_string(), rx);
     if wrap {
         app.compute_line_starts_with_wrap();
     } else {
@@ -238,17 +227,7 @@ fn run_perf_benchmarks() {
     {
         let long_line = "word ".repeat(20_000);
         let (_tx, rx) = mpsc::channel();
-        let mut app = App::new(
-            &long_line,
-            80,
-            30,
-            true,
-            None,
-            "long.txt".to_string(),
-            None,
-            None,
-            rx,
-        );
+        let mut app = App::new(&long_line, 80, 30, true, "long.txt".to_string(), rx);
         let t0 = Instant::now();
         app.compute_line_starts_with_wrap();
         for _ in 0..50 {
@@ -333,9 +312,9 @@ fn run_perf_benchmarks() {
         }
         let ins_valid = t0.elapsed();
 
-        // Measure insert WITHOUT syntax_tree (just piece_tree + viewport refresh)
+        // Measure insert WITHOUT syntax highlighter (just piece_tree + viewport refresh)
         let mut app3 = make_rust_app(&source, 120, 45, true);
-        app3.active_file_mut().syntax_tree = None;
+        app3.active_file_mut().syntax = None;
         app3.active_document_mut().mode = Mode::Insert;
         let t0 = Instant::now();
         for i in 0..20 {
@@ -448,7 +427,7 @@ fn windowed_syntax_highlighting_and_direct_draw_work_on_large_files() {
     assert!(source.len() > 48 * 1024);
     let mut app = make_rust_app(&source, 100, 30, true);
     assert!(matches!(
-        app.active_file().syntax_window,
+        app.active_file().syntax.as_ref().unwrap().window(),
         SyntaxWindow::Window { .. }
     ));
 
@@ -461,7 +440,7 @@ fn windowed_syntax_highlighting_and_direct_draw_work_on_large_files() {
     let SyntaxWindow::Window {
         start: win_start,
         end: win_end,
-    } = app.active_file().syntax_window
+    } = app.active_file().syntax.as_ref().unwrap().window()
     else {
         panic!("expected windowed syntax state after jumping deep into large file");
     };
@@ -475,7 +454,7 @@ fn windowed_syntax_highlighting_and_direct_draw_work_on_large_files() {
     // Edit inside the large file and redraw
     app.active_document_mut().mode = Mode::Insert;
     app.handle_insert_char('x');
-    assert!(app.active_file().syntax_dirty);
+    assert!(app.active_file().syntax.as_ref().unwrap().is_dirty());
     terminal.draw(|f| app.draw(f)).unwrap();
-    assert!(!app.active_file().syntax_dirty);
+    assert!(!app.active_file().syntax.as_ref().unwrap().is_dirty());
 }

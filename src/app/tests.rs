@@ -6,17 +6,7 @@ use super::*;
 
 fn test_app() -> App {
     let (_tx, rx) = mpsc::channel();
-    App::new(
-        "",
-        80,
-        24,
-        false,
-        None,
-        "main.rs".to_string(),
-        None,
-        None,
-        rx,
-    )
+    App::new("", 80, 24, false, "main.rs".to_string(), rx)
 }
 
 #[test]
@@ -63,17 +53,7 @@ fn lsp_progress_lifecycle_updates_and_clears() {
 fn utf16_position_roundtrip() {
     let (_tx, rx) = mpsc::channel();
     let content = "let a = 1;\nlet s = \"🦀\";\nlet b = 2;";
-    let app = App::new(
-        content,
-        80,
-        24,
-        false,
-        None,
-        "main.rs".to_string(),
-        None,
-        None,
-        rx,
-    );
+    let app = App::new(content, 80, 24, false, "main.rs".to_string(), rx);
 
     // Byte offset right after the crab emoji on line 1 (🦀 is 4 UTF-8 bytes, 2 UTF-16 units)
     let after_crab = content.find("🦀").unwrap() + "🦀".len();
@@ -113,10 +93,7 @@ fn lsp_document_lifecycle_and_completion_insertion() {
         80,
         24,
         false,
-        None,
         "src/main.rs".to_string(),
-        None,
-        None,
         ui_rx,
     );
     app.compute_line_starts_with_no_wrap();
@@ -208,10 +185,7 @@ fn completion_state_machine_filters_locally_and_handles_incomplete() {
         80,
         24,
         false,
-        None,
         "src/main.rs".to_string(),
-        None,
-        None,
         ui_rx,
     );
     app.compute_line_starts_with_no_wrap();
@@ -303,17 +277,7 @@ fn completion_state_machine_filters_locally_and_handles_incomplete() {
 
 fn make_test_app(content: &str) -> App {
     let (_ui_tx, ui_rx) = std::sync::mpsc::channel();
-    let mut app = App::new(
-        content,
-        80,
-        24,
-        false,
-        None,
-        "src/main.rs".to_string(),
-        None,
-        None,
-        ui_rx,
-    );
+    let mut app = App::new(content, 80, 24, false, "src/main.rs".to_string(), ui_rx);
     app.compute_line_starts_with_no_wrap();
     app
 }
@@ -576,7 +540,9 @@ fn lsp_diagnostics_navigation_and_rendering() {
     // Display content underlines the diagnostic span
     let display = app.get_display_content();
     let has_underlined_red = display[1].spans.iter().any(|s| {
-        s.style.add_modifier.contains(Modifier::UNDERLINED)
+        s.style
+            .add_modifier
+            .contains(ratatui::style::Modifier::UNDERLINED)
             && s.style.underline_color == Some(Color::Red)
     });
     assert!(has_underlined_red);
@@ -596,10 +562,7 @@ fn leader_key_triggers_code_actions_and_formatting_and_cancels() {
         80,
         24,
         false,
-        None,
         "src/main.rs".to_string(),
-        None,
-        None,
         ui_rx,
     );
     app.compute_line_starts_with_no_wrap();
@@ -732,10 +695,7 @@ fn code_actions_popup_navigation_apply_resolve_and_command() {
         80,
         24,
         false,
-        None,
         "src/main.rs".to_string(),
-        None,
-        None,
         ui_rx,
     );
     app.compute_line_starts_with_no_wrap();
@@ -924,10 +884,7 @@ fn visual_mode_code_actions_sends_selection_range() {
         80,
         24,
         false,
-        None,
         "src/main.rs".to_string(),
-        None,
-        None,
         ui_rx,
     );
     app.compute_line_starts_with_no_wrap();
@@ -961,17 +918,7 @@ fn formatting_applies_edits_preserves_cursor_undoes_and_discards_stale() {
     let (lsp_tx, lsp_rx) = mpsc::channel();
     let original = "fn main(){let x=1;}\n";
     let formatted = "fn main() {\n    let x = 1;\n}\n";
-    let mut app = App::new(
-        original,
-        80,
-        24,
-        false,
-        None,
-        "src/main.rs".to_string(),
-        None,
-        None,
-        ui_rx,
-    );
+    let mut app = App::new(original, 80, 24, false, "src/main.rs".to_string(), ui_rx);
     app.compute_line_starts_with_no_wrap();
     app.to_lsp_tx = Some(lsp_tx);
     app.lsp_did_open();
@@ -1072,10 +1019,7 @@ fn code_actions_empty_while_indexing_shows_indexing_status() {
         80,
         24,
         true,
-        None,
         "src/main.rs".to_string(),
-        None,
-        None,
         ui_rx,
     );
     app.active_file_mut().document_opened = true;
@@ -1113,10 +1057,7 @@ fn completion_resolve_merges_docs_and_caches_result() {
         80,
         24,
         true,
-        None,
         "src/main.rs".to_string(),
-        None,
-        None,
         ui_rx,
     );
     app.active_file_mut().document_opened = true;
@@ -1199,10 +1140,7 @@ fn draw_renders_loading_code_actions_and_completion_docs_panes() {
         100,
         30,
         true,
-        None,
         "src/main.rs".to_string(),
-        None,
-        None,
         ui_rx,
     );
     app.compute_line_starts_with_wrap();
@@ -1265,17 +1203,7 @@ fn draw_renders_loading_code_actions_and_completion_docs_panes() {
 fn accepting_completion_applies_additional_text_edits_atomically() {
     let source = "use std::fs;\n\nfn main() {\n    read\n}\n";
     let (_ui_tx, ui_rx) = mpsc::channel();
-    let mut app = App::new(
-        source,
-        80,
-        24,
-        false,
-        None,
-        "src/main.rs".to_string(),
-        None,
-        None,
-        ui_rx,
-    );
+    let mut app = App::new(source, 80, 24, false, "src/main.rs".to_string(), ui_rx);
     app.compute_line_starts_with_no_wrap();
     let read_start = source.find("    read").unwrap() + 4;
     app.active_view_mut().cursor.index = read_start + 4;
@@ -1330,10 +1258,7 @@ fn selecting_cached_completion_clears_stale_pending_resolve() {
         80,
         24,
         true,
-        None,
         "src/main.rs".to_string(),
-        None,
-        None,
         ui_rx,
     );
     app.to_lsp_tx = Some(lsp_tx);
@@ -1393,17 +1318,7 @@ fn selecting_cached_completion_clears_stale_pending_resolve() {
 #[test]
 fn handle_resize_on_trailing_newline_does_not_loop_or_pad_empty_lines() {
     let (_tx, rx) = mpsc::channel();
-    let mut app = App::new(
-        "hello\n",
-        20,
-        5,
-        true,
-        None,
-        "test.txt".to_string(),
-        None,
-        None,
-        rx,
-    );
+    let mut app = App::new("hello\n", 20, 5, true, "test.txt".to_string(), rx);
     app.active_view_mut().cursor.index = app.active_buffer().tree().get_tree_len();
     app.handle_resize(15, 30);
     // "hello\n" has exactly 1 content line + 1 trailing empty line.
@@ -1413,17 +1328,7 @@ fn handle_resize_on_trailing_newline_does_not_loop_or_pad_empty_lines() {
 #[test]
 fn insert_left_from_after_empty_line_does_not_panic() {
     let (_tx, rx) = mpsc::channel();
-    let mut app = App::new(
-        "\nabc",
-        20,
-        10,
-        false,
-        None,
-        "test.txt".to_string(),
-        None,
-        None,
-        rx,
-    );
+    let mut app = App::new("\nabc", 20, 10, false, "test.txt".to_string(), rx);
     app.compute_line_starts_with_no_wrap();
     app.active_document_mut().mode = Mode::Insert;
     app.active_viewport_mut().row_number = 1;
@@ -1438,17 +1343,7 @@ fn insert_left_from_after_empty_line_does_not_panic() {
 #[test]
 fn zero_width_diagnostic_on_multibyte_char_snaps_to_char_boundary() {
     let (_tx, rx) = mpsc::channel();
-    let mut app = App::new(
-        "🦀ok",
-        20,
-        10,
-        false,
-        None,
-        "test.rs".to_string(),
-        None,
-        None,
-        rx,
-    );
+    let mut app = App::new("🦀ok", 20, 10, false, "test.rs".to_string(), rx);
     let uri = app.active_file().document_uri.clone().unwrap();
     app.handle_lsp_diagnostics(
         uri,
@@ -1474,17 +1369,7 @@ fn zero_width_diagnostic_on_multibyte_char_snaps_to_char_boundary() {
 fn move_down_scrolled_near_eof_does_not_panic() {
     let content: String = (0..25).map(|i| format!("line{i}\n")).collect();
     let (_tx, rx) = mpsc::channel();
-    let mut app = App::new(
-        &content,
-        40,
-        10,
-        false,
-        None,
-        "test.txt".to_string(),
-        None,
-        None,
-        rx,
-    );
+    let mut app = App::new(&content, 40, 10, false, "test.txt".to_string(), rx);
     // Simulate scrolled viewport where remaining render_lines < window_height.
     while app.active_viewport().render_lines.len() < 25 && app.has_more_hard_lines() {
         app.request_more_lines();
@@ -1515,7 +1400,7 @@ fn noop_insert_and_delete_do_not_desync_undo_states() {
 #[test]
 fn save_file_empty_path_errors_and_exiting_does_not_quit() {
     let (_tx, rx) = mpsc::channel();
-    let mut app = App::new("hi", 40, 10, false, None, String::new(), None, None, rx);
+    let mut app = App::new("hi", 40, 10, false, String::new(), rx);
     assert!(app.save_file().is_err());
 
     app.active_document_mut().mode = Mode::Exiting;
@@ -1535,17 +1420,7 @@ fn save_file_empty_path_errors_and_exiting_does_not_quit() {
 fn single_segment_wrap_marks_line_independent() {
     let (_tx, rx) = mpsc::channel();
     // 2-column wide char with window_width = 1 produces a single wrapped segment.
-    let mut app = App::new(
-        "🦀",
-        1,
-        10,
-        true,
-        None,
-        "test.txt".to_string(),
-        None,
-        None,
-        rx,
-    );
+    let mut app = App::new("🦀", 1, 10, true, "test.txt".to_string(), rx);
     app.compute_line_starts_with_wrap();
     assert_eq!(app.active_viewport().render_lines.len(), 1);
     assert!(matches!(
@@ -1562,10 +1437,7 @@ fn stale_lsp_completion_and_failure_events_are_ignored() {
         80,
         24,
         false,
-        None,
         "src/main.rs".to_string(),
-        None,
-        None,
         ui_rx,
     );
     app.compute_line_starts_with_no_wrap();
@@ -1636,10 +1508,7 @@ fn completion_refresh_preserves_selection_and_does_not_mix_resolved_items() {
         80,
         24,
         false,
-        None,
         "src/main.rs".to_string(),
-        None,
-        None,
         ui_rx,
     );
     app.active_document_mut().mode = Mode::Insert;
@@ -1723,10 +1592,7 @@ fn horizontal_scrolling_clamps_visible_column_and_handles_short_lines() {
         10,
         10,
         false,
-        None,
         "test.txt".to_string(),
-        None,
-        None,
         rx,
     );
     app.compute_line_starts_with_no_wrap();
@@ -1752,10 +1618,7 @@ fn horizontal_scrolling_clamps_visible_column_and_handles_short_lines() {
         5,
         10,
         true,
-        None,
         "test.txt".to_string(),
-        None,
-        None,
         rx2,
     );
     wrap_app.compute_line_starts_with_wrap();
@@ -1767,24 +1630,19 @@ fn horizontal_scrolling_clamps_visible_column_and_handles_short_lines() {
 #[test]
 fn syntax_reparse_uses_real_edit_points() {
     let (_tx, rx) = mpsc::channel();
-    let (parser, query, styles) = rust_syntax_highlighting_setup().expect("rust parser setup");
     let mut app = App::new(
         "fn main() {\n}\n",
         80,
         24,
         false,
-        Some(parser),
         "src/main.rs".to_string(),
-        Some(query),
-        Some(styles),
         rx,
     );
     app.compute_line_starts_with_no_wrap();
     let insert_at = "fn main() {\n".len();
     app.insert(insert_at, "    let x = 1;\n");
-    let tree = app.active_file().syntax_tree.as_ref().unwrap();
     assert!(
-        !tree.root_node().has_error(),
+        !app.active_file().syntax.as_ref().unwrap().has_parse_error(),
         "tree-sitter edit points should keep the tree valid"
     );
 }
@@ -1792,17 +1650,7 @@ fn syntax_reparse_uses_real_edit_points() {
 #[test]
 fn grapheme_movement_wide_chars_and_crlf_backspace() {
     let (_tx, rx) = mpsc::channel();
-    let mut app = App::new(
-        "e\u{301}x",
-        20,
-        10,
-        false,
-        None,
-        "test.txt".to_string(),
-        None,
-        None,
-        rx,
-    );
+    let mut app = App::new("e\u{301}x", 20, 10, false, "test.txt".to_string(), rx);
     app.compute_line_starts_with_no_wrap();
     app.active_document_mut().mode = Mode::Insert;
     app.active_view_mut().cursor.index = 3; // after "e\u{301}", before "x"
@@ -1815,17 +1663,7 @@ fn grapheme_movement_wide_chars_and_crlf_backspace() {
     assert_eq!(app.active_viewport().line_column, 1);
 
     let (_tx2, rx2) = mpsc::channel();
-    let mut wide = App::new(
-        "🦀",
-        20,
-        10,
-        false,
-        None,
-        "test.txt".to_string(),
-        None,
-        None,
-        rx2,
-    );
+    let mut wide = App::new("🦀", 20, 10, false, "test.txt".to_string(), rx2);
     wide.compute_line_starts_with_no_wrap();
     wide.handle_key_event(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE))
         .unwrap();
@@ -1833,17 +1671,7 @@ fn grapheme_movement_wide_chars_and_crlf_backspace() {
     assert_eq!(wide.active_viewport().line_column, 0);
 
     let (_tx3, rx3) = mpsc::channel();
-    let mut crlf = App::new(
-        "a\r\nb",
-        20,
-        10,
-        false,
-        None,
-        "test.txt".to_string(),
-        None,
-        None,
-        rx3,
-    );
+    let mut crlf = App::new("a\r\nb", 20, 10, false, "test.txt".to_string(), rx3);
     crlf.compute_line_starts_with_no_wrap();
     crlf.active_document_mut().mode = Mode::Insert;
     crlf.active_view_mut().cursor.index = 3; // start of line "b"
@@ -1857,17 +1685,7 @@ fn grapheme_movement_wide_chars_and_crlf_backspace() {
 #[test]
 fn vim_paste_visual_delete_and_repeat_keys() {
     let (_tx, rx) = mpsc::channel();
-    let mut app = App::new(
-        "ab",
-        20,
-        10,
-        false,
-        None,
-        "test.txt".to_string(),
-        None,
-        None,
-        rx,
-    );
+    let mut app = App::new("ab", 20, 10, false, "test.txt".to_string(), rx);
     app.compute_line_starts_with_no_wrap();
     app.active_document_mut().yank_buffer = "X".to_string();
     app.active_document_mut().yank_is_linewise = false;
@@ -1878,7 +1696,7 @@ fn vim_paste_visual_delete_and_repeat_keys() {
 
     // Visual delete yanks the selection and leaves Normal cursor on a valid grapheme.
     let (_tx2, rx2) = mpsc::channel();
-    let mut visual = App::new("ab", 20, 10, false, None, String::new(), None, None, rx2);
+    let mut visual = App::new("ab", 20, 10, false, String::new(), rx2);
     visual.compute_line_starts_with_no_wrap();
     visual.active_view_mut().cursor.index = 1;
     visual.active_view_mut().visual_anchor = Some(1);
@@ -1897,10 +1715,7 @@ fn vim_paste_visual_delete_and_repeat_keys() {
         20,
         10,
         false,
-        None,
         "test.txt".to_string(),
-        None,
-        None,
         rx3,
     );
     linewise.compute_line_starts_with_no_wrap();
@@ -1913,17 +1728,7 @@ fn vim_paste_visual_delete_and_repeat_keys() {
 
     // dd on the last line removes it and clamps the Normal cursor.
     let (_tx4, rx4) = mpsc::channel();
-    let mut last = App::new(
-        "a\nb",
-        20,
-        10,
-        false,
-        None,
-        "test.txt".to_string(),
-        None,
-        None,
-        rx4,
-    );
+    let mut last = App::new("a\nb", 20, 10, false, "test.txt".to_string(), rx4);
     last.compute_line_starts_with_no_wrap();
     last.active_view_mut().cursor.index = 2;
     last.compute_position_from_index_due_to_insertion();
@@ -1936,17 +1741,7 @@ fn vim_paste_visual_delete_and_repeat_keys() {
 
     // Repeat key events are processed in Insert mode.
     let (_tx5, rx5) = mpsc::channel();
-    let mut repeat = App::new(
-        "",
-        20,
-        10,
-        false,
-        None,
-        "test.txt".to_string(),
-        None,
-        None,
-        rx5,
-    );
+    let mut repeat = App::new("", 20, 10, false, "test.txt".to_string(), rx5);
     repeat.compute_line_starts_with_no_wrap();
     repeat.active_document_mut().mode = Mode::Insert;
     let mut evt = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE);
@@ -1966,10 +1761,7 @@ fn server_logs_are_capped_close_completion_cancels_and_formatting_detects_indent
         80,
         24,
         false,
-        None,
         "src/main.rs".to_string(),
-        None,
-        None,
         ui_rx,
     );
     app.compute_line_starts_with_no_wrap();
@@ -1996,17 +1788,7 @@ fn server_logs_are_capped_close_completion_cancels_and_formatting_detects_indent
     assert!(!options.insert_spaces);
 
     let (_t, rx_file) = mpsc::channel();
-    let mut unsaved = App::new(
-        "  fn main() {}\n",
-        80,
-        24,
-        false,
-        None,
-        String::new(),
-        None,
-        None,
-        rx_file,
-    );
+    let mut unsaved = App::new("  fn main() {}\n", 80, 24, false, String::new(), rx_file);
     let space_options = unsaved.detect_formatting_options();
     assert!(space_options.insert_spaces);
     assert_eq!(space_options.tab_size, 2);
@@ -2020,17 +1802,7 @@ fn server_logs_are_capped_close_completion_cancels_and_formatting_detects_indent
 fn wrap_refresh_caps_render_lines_and_resumes_when_scrolling() {
     let content = "word ".repeat(400);
     let (_tx, rx) = mpsc::channel();
-    let mut app = App::new(
-        &content,
-        8,
-        4,
-        true,
-        None,
-        "test.txt".to_string(),
-        None,
-        None,
-        rx,
-    );
+    let mut app = App::new(&content, 8, 4, true, "test.txt".to_string(), rx);
     app.compute_line_starts_with_wrap();
     let full_render_lines = app.active_viewport().render_lines.len();
     assert!(full_render_lines > 100);
@@ -2075,40 +1847,47 @@ fn wrap_refresh_caps_render_lines_and_resumes_when_scrolling() {
 #[test]
 fn highlight_markdown_and_completion_filter_caches_reuse_and_invalidate() {
     let (_tx, rx) = mpsc::channel();
-    let (parser, query, styles) = rust_syntax_highlighting_setup().expect("rust parser setup");
     let mut app = App::new(
         "fn main() {\n    let x = 1;\n}\n",
         80,
         24,
         false,
-        Some(parser),
         "src/main.rs".to_string(),
-        Some(query),
-        Some(styles),
         rx,
     );
     app.compute_line_starts_with_no_wrap();
+    let query_range = app.query_range(app.visible_start_byte());
+    let first_layer = app
+        .active_file()
+        .syntax
+        .as_ref()
+        .unwrap()
+        .highlight_range(app.active_buffer().text(), query_range.clone());
     let lines = app.get_display_content();
     assert!(!lines.is_empty());
-    assert_eq!(
-        app.active_file().highlight_cache.borrow().generation,
-        app.active_file().highlight_generation
-    );
-    let ranges_ptr = app.active_file().highlight_cache.borrow().ranges.as_ptr();
-    let _ = app.get_display_content();
-    assert_eq!(
-        app.active_file().highlight_cache.borrow().ranges.as_ptr(),
-        ranges_ptr,
+    let second_layer = app
+        .active_file()
+        .syntax
+        .as_ref()
+        .unwrap()
+        .highlight_range(app.active_buffer().text(), query_range);
+    assert!(
+        std::rc::Rc::ptr_eq(&first_layer, &second_layer),
         "unchanged viewport should reuse cached highlight ranges"
     );
 
-    let generation = app.active_file().highlight_generation;
     app.insert(0, "// comment\n");
-    assert_ne!(app.active_file().highlight_generation, generation);
     let _ = app.get_display_content();
-    assert_eq!(
-        app.active_file().highlight_cache.borrow().generation,
-        app.active_file().highlight_generation
+    let after_edit_range = app.query_range(app.visible_start_byte());
+    let after_edit_layer = app
+        .active_file()
+        .syntax
+        .as_ref()
+        .unwrap()
+        .highlight_range(app.active_buffer().text(), after_edit_range);
+    assert!(
+        !std::rc::Rc::ptr_eq(&first_layer, &after_edit_layer),
+        "edit should invalidate cached highlight ranges"
     );
 
     let doc = Documentation::MarkupContent(gen_lsp_types::MarkupContent {
@@ -2161,7 +1940,7 @@ fn highlight_markdown_and_completion_filter_caches_reuse_and_invalidate() {
 #[test]
 fn undo_state_history_is_capped_like_piece_tree() {
     let mut app = test_app();
-    let edit = ByteEdit {
+    let edit = SyntaxEdit {
         start_byte: 0,
         old_end_byte: 0,
         new_end_byte: 1,
@@ -2196,10 +1975,7 @@ fn save_file_reports_write_failure_and_keeps_dirty_flag() {
         40,
         10,
         false,
-        None,
         path.to_string_lossy().to_string(),
-        None,
-        None,
         rx,
     );
     app.active_buffer_mut().mark_dirty();
@@ -2211,17 +1987,7 @@ fn save_file_reports_write_failure_and_keeps_dirty_flag() {
 fn insert_right_across_wrapped_lines_reaches_logical_end() {
     let content = "abcdefghij";
     let (_tx, rx) = mpsc::channel();
-    let mut app = App::new(
-        content,
-        4,
-        10,
-        true,
-        None,
-        "test.txt".to_string(),
-        None,
-        None,
-        rx,
-    );
+    let mut app = App::new(content, 4, 10, true, "test.txt".to_string(), rx);
     app.compute_line_starts_with_wrap();
     app.active_document_mut().mode = Mode::Insert;
     app.active_view_mut().cursor.index = 0;
@@ -2303,10 +2069,7 @@ fn explorer_opens_files_in_tabs_and_tabs_can_switch_and_close() {
         80,
         24,
         false,
-        None,
         first.to_string_lossy().to_string(),
-        None,
-        None,
         rx,
     );
     app.compute_line_starts_with_no_wrap();
@@ -2376,10 +2139,7 @@ fn closing_dirty_tab_prompts_and_can_be_cancelled_or_discarded() {
         80,
         24,
         false,
-        None,
         first.to_string_lossy().to_string(),
-        None,
-        None,
         rx,
     );
     app.compute_line_starts_with_no_wrap();
@@ -2460,17 +2220,7 @@ fn goto_definition_and_hover_requests_and_handlers() {
     let (_ui_tx, ui_rx) = mpsc::channel();
     let (lsp_tx, lsp_rx) = mpsc::channel();
     let content = "fn foo() {}\nfn main() {\n    foo();\n}\n";
-    let mut app = App::new(
-        content,
-        80,
-        24,
-        false,
-        None,
-        "src/main.rs".to_string(),
-        None,
-        None,
-        ui_rx,
-    );
+    let mut app = App::new(content, 80, 24, false, "src/main.rs".to_string(), ui_rx);
     app.compute_line_starts_with_no_wrap();
     app.to_lsp_tx = Some(lsp_tx);
     app.lsp_did_open();
@@ -2636,10 +2386,7 @@ fn goto_definition_opens_other_file_in_tab_and_jumps() {
         80,
         24,
         false,
-        None,
         first.to_string_lossy().to_string(),
-        None,
-        None,
         ui_rx,
     );
     app.compute_line_starts_with_no_wrap();
@@ -2749,17 +2496,7 @@ fn gutter_expands_for_large_line_numbers_without_truncating() {
         let _ = writeln!(content, "line {line}");
     }
     let (_tx, rx) = mpsc::channel();
-    let mut app = App::new(
-        &content,
-        80,
-        24,
-        false,
-        None,
-        "big.txt".to_string(),
-        None,
-        None,
-        rx,
-    );
+    let mut app = App::new(&content, 80, 24, false, "big.txt".to_string(), rx);
     app.compute_line_starts_with_no_wrap();
 
     assert_eq!(app.editor_gutter_width(), 7);

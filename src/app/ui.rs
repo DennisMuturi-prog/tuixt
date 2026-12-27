@@ -2769,51 +2769,6 @@ impl App {
         }
         gutter
     }
-    fn compute_highlight_layer(
-        &self,
-        query_range: Range<usize>,
-    ) -> Rc<crate::render::IndexedStyleLayer> {
-        let (Some(highlights_query), Some(syntax_tree), Some(highlight_styles)) = (
-            self.active_file().highlights_query.as_ref(),
-            self.active_file().syntax_tree.as_ref(),
-            self.active_file().highlight_styles.as_ref(),
-        ) else {
-            return Rc::new(crate::render::IndexedStyleLayer::default());
-        };
-        let mut query_cursor = self.active_file().query_cursor.borrow_mut();
-        query_cursor.set_byte_range(query_range);
-        let mut binding = |node: TSNode<'_>| -> CursorTextIter {
-            let range_of_node = node.byte_range();
-            CursorTextIter {
-                piece_tree: self.active_buffer().tree(),
-                current_pos: range_of_node.start,
-                end: range_of_node.end,
-            }
-        };
-        let mut captures =
-            query_cursor.captures(highlights_query, syntax_tree.root_node(), &mut binding);
-        let mut spans =
-            Vec::with_capacity((self.active_view().height * self.active_view().width) / 5);
-
-        while let Some((mat, capture_index)) = captures.next() {
-            let capture = mat.captures()[*capture_index];
-            let byte_range = capture.node.byte_range();
-            if byte_range.start < byte_range.end {
-                let highlight_style = highlight_styles
-                    .get(capture.index as usize)
-                    .copied()
-                    .unwrap_or(DEFAULT_STYLE);
-                spans.push(crate::text::TextStyleSpan::new(byte_range, highlight_style));
-            }
-        }
-        spans.sort_by(|a, b| {
-            a.range
-                .start
-                .cmp(&b.range.start)
-                .then_with(|| b.range.end.cmp(&a.range.end))
-        });
-        Rc::new(crate::render::IndexedStyleLayer::from_spans(spans))
-    }
     fn editor_decoration_layers(&self) -> crate::render::DecorationLayers {
         let mut layers = crate::render::DecorationLayers::new();
         let visible_start = self.visible_start_byte();
@@ -2831,35 +2786,8 @@ impl App {
             }
         }
         let query_range = self.query_range(visible_start);
-        let highlights_available = self.active_file().highlights_query.is_some()
-            && self.active_file().syntax_tree.is_some()
-            && self.active_file().highlight_styles.is_some();
-        if highlights_available {
-            let cached_layer = {
-                let cache = self.active_file().highlight_cache.borrow();
-                if cache.generation == self.active_file().highlight_generation
-                    && cache.start == query_range.start
-                    && cache.end == query_range.end
-                {
-                    Some(Rc::clone(&cache.ranges))
-                } else {
-                    None
-                }
-            };
-            let layer = match cached_layer {
-                Some(layer) => layer,
-                None => {
-                    let layer = self.compute_highlight_layer(query_range.clone());
-                    *self.active_file().highlight_cache.borrow_mut() = HighlightCache {
-                        generation: self.active_file().highlight_generation,
-                        start: query_range.start,
-                        end: query_range.end,
-                        ranges: Rc::clone(&layer),
-                    };
-                    layer
-                }
-            };
-            layers.push_shared(layer);
+        if let Some(ref syntax) = self.active_file().syntax {
+            layers.push_shared(syntax.highlight_range(self.active_buffer().text(), query_range));
         }
         if !self.active_file().diagnostics.is_empty() {
             let diagnostics: Vec<(Color, Range<usize>)> = self
@@ -2911,17 +2839,7 @@ mod tests {
 
     fn ui_test_app(content: &str, width: usize, height: usize) -> App {
         let (_tx, rx) = mpsc::channel();
-        App::new(
-            content,
-            width,
-            height,
-            true,
-            None,
-            "src/main.rs".to_string(),
-            None,
-            None,
-            rx,
-        )
+        App::new(content, width, height, true, "src/main.rs".to_string(), rx)
     }
 
     fn buffer_all_text(buf: &Buffer) -> String {
@@ -2969,10 +2887,7 @@ mod tests {
                 75,
                 19,
                 true,
-                None,
                 "src/other.rs".to_string(),
-                None,
-                None,
             )
         };
         app.documents.push(doc2);

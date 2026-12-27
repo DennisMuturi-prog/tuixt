@@ -420,14 +420,16 @@ impl App {
             return;
         }
         let prefix = self.identifier_prefix_at_cursor();
-        let (request_closed, request_incomplete, should_refilter) = match &self
-            .active_file()
-            .completion
+        let (is_closed, request_incomplete, should_refilter) = match &self.active_file().completion
         {
-            CompletionUiState::Closed => (!self.is_cursor_in_comment_or_string(), false, false),
+            CompletionUiState::Closed => (true, false, false),
             CompletionUiState::Pending { .. } => (false, false, false),
             CompletionUiState::Open(state) => (false, state.is_incomplete, !state.is_incomplete),
         };
+        let request_closed = is_closed
+            && self.to_lsp_tx.is_some()
+            && self.active_file().document_opened
+            && !self.is_cursor_in_comment_or_string();
         if request_closed {
             self.request_completions(CompletionTriggerKind::Invoked, None);
         } else if request_incomplete {
@@ -577,34 +579,14 @@ impl App {
         state.resolved_indices.insert(item_idx);
         changed
     }
-    pub(super) fn is_cursor_in_comment_or_string(&self) -> bool {
-        let Some(ref tree) = self.active_file().syntax_tree else {
+    pub(super) fn is_cursor_in_comment_or_string(&mut self) -> bool {
+        let doc = &mut self.documents[self.active_document];
+        let Some(ref mut syntax) = doc.file.syntax else {
             return false;
         };
-        let probe = self.active_view().cursor.index.saturating_sub(1);
-        let Some(mut node) = tree.root_node().descendant_for_byte_range(probe, probe) else {
-            return false;
-        };
-        loop {
-            if matches!(
-                node.kind(),
-                "comment"
-                    | "line_comment"
-                    | "block_comment"
-                    | "string_literal"
-                    | "system_lib_string"
-                    | "raw_string_literal"
-                    | "char_literal"
-                    | "byte_string_literal"
-                    | "raw_byte_string_literal"
-            ) {
-                return true;
-            }
-            match node.parent() {
-                Some(parent) => node = parent,
-                None => return false,
-            }
-        }
+        let buffer = self.buffers.get(doc.buffer_id).expect("tab buffer");
+        let cursor_index = doc.view.cursor.index;
+        syntax.is_in_comment_or_string(buffer.text(), cursor_index)
     }
     pub(super) fn completion_item_matches(
         item: &CompletionItem,
@@ -1366,7 +1348,7 @@ impl App {
                 .max(min_start_i128),
         )
         .unwrap_or(usize::MAX);
-        let mut batch_byte_edit = ByteEdit {
+        let mut batch_byte_edit = SyntaxEdit {
             start_byte: min_start,
             old_end_byte: max_old_end,
             new_end_byte: max_new_end,
@@ -1863,17 +1845,7 @@ mod tests {
     #[test]
     fn transient_status_clears_without_resurfacing_as_stale_log() {
         let (_tx, rx) = mpsc::channel();
-        let mut app = App::new(
-            "one\ntwo\n",
-            80,
-            24,
-            false,
-            None,
-            "test.txt".to_string(),
-            None,
-            None,
-            rx,
-        );
+        let mut app = App::new("one\ntwo\n", 80, 24, false, "test.txt".to_string(), rx);
         app.compute_line_starts_with_no_wrap();
         app.set_lsp_status("Saved", MessageType::Info);
         assert!(app.server_logs.is_empty());
@@ -1914,10 +1886,7 @@ mod tests {
             80,
             24,
             false,
-            None,
             first.to_string_lossy().to_string(),
-            None,
-            None,
             rx,
         );
         app.compute_line_starts_with_no_wrap();
@@ -1966,10 +1935,7 @@ mod tests {
             80,
             24,
             false,
-            None,
             "main.c".to_string(),
-            None,
-            None,
             rx,
         );
         let handle = LspHandle::noop(1);
@@ -1995,19 +1961,8 @@ mod tests {
             "/* block comment */\n",
             "int x = 1;\n",
         );
-        let (parser, query, styles) = c_syntax_highlighting_setup().expect("c syntax setup");
         let (_tx, rx) = mpsc::channel();
-        let mut app = App::new(
-            source,
-            80,
-            24,
-            false,
-            Some(parser),
-            "main.c".to_string(),
-            Some(query),
-            Some(styles),
-            rx,
-        );
+        let mut app = App::new(source, 80, 24, false, "main.c".to_string(), rx);
 
         app.active_view_mut().cursor.index = source.find("stdio").unwrap() + 1;
         assert!(app.is_cursor_in_comment_or_string());
@@ -2027,17 +1982,7 @@ mod tests {
         let long_line = "word ".repeat(120);
         let content = format!("{long_line}\ntarget_line\n");
         let (_tx, rx) = mpsc::channel();
-        let mut app = App::new(
-            &content,
-            10,
-            4,
-            true,
-            None,
-            "wrap.rs".to_string(),
-            None,
-            None,
-            rx,
-        );
+        let mut app = App::new(&content, 10, 4, true, "wrap.rs".to_string(), rx);
         app.compute_line_starts_with_wrap();
         // Initial wrap is capped by height, so render_lines does not yet cover deep inside line 0.
         let deep_in_line0 = long_line.len() - 5;
@@ -2069,17 +2014,7 @@ mod tests {
     fn jump_to_lsp_position_clamps_out_of_range_line() {
         let content = "line0\nline1\nline2\nline3\nline4\n";
         let (_tx, rx) = mpsc::channel();
-        let mut app = App::new(
-            content,
-            80,
-            4,
-            false,
-            None,
-            "short.rs".to_string(),
-            None,
-            None,
-            rx,
-        );
+        let mut app = App::new(content, 80, 4, false, "short.rs".to_string(), rx);
         app.compute_line_starts_with_no_wrap();
 
         app.jump_to_lsp_position(LspPosition::new(500, 10));
@@ -2099,17 +2034,7 @@ mod tests {
     #[test]
     fn apply_text_edits_preserves_order_for_same_position_inserts() {
         let (_tx, rx) = mpsc::channel();
-        let mut app = App::new(
-            "hello world\n",
-            80,
-            24,
-            false,
-            None,
-            "order.rs".to_string(),
-            None,
-            None,
-            rx,
-        );
+        let mut app = App::new("hello world\n", 80, 24, false, "order.rs".to_string(), rx);
         app.compute_line_starts_with_no_wrap();
         app.active_view_mut().cursor.index = 5;
 
@@ -2132,17 +2057,7 @@ mod tests {
     #[test]
     fn apply_text_edits_records_true_new_end_position_in_undo_stack() {
         let (_tx, rx) = mpsc::channel();
-        let mut app = App::new(
-            "fn main() {}\n",
-            80,
-            24,
-            false,
-            None,
-            "undo.rs".to_string(),
-            None,
-            None,
-            rx,
-        );
+        let mut app = App::new("fn main() {}\n", 80, 24, false, "undo.rs".to_string(), rx);
         app.compute_line_starts_with_no_wrap();
 
         assert!(app.apply_text_edits(
@@ -2168,17 +2083,7 @@ mod tests {
         use gen_lsp_types::{OptionalVersionedTextDocumentIdentifier, TextDocumentEdit};
 
         let (_tx, rx) = mpsc::channel();
-        let mut app = App::new(
-            "hello\n",
-            80,
-            24,
-            false,
-            None,
-            "ws.rs".to_string(),
-            None,
-            None,
-            rx,
-        );
+        let mut app = App::new("hello\n", 80, 24, false, "ws.rs".to_string(), rx);
         app.compute_line_starts_with_no_wrap();
         let doc_uri = file_path_to_uri("/tmp/ws.rs").unwrap();
         let other_uri = file_path_to_uri("/tmp/other.rs").unwrap();
@@ -2301,10 +2206,7 @@ mod tests {
             80,
             24,
             false,
-            None,
             "resolve.rs".to_string(),
-            None,
-            None,
             ui_rx,
         );
         app.to_lsp_tx = Some(lsp_tx);
@@ -2407,17 +2309,7 @@ mod tests {
             "}\n",
         );
         let (_tx, rx) = mpsc::channel();
-        let app = App::new(
-            source,
-            80,
-            24,
-            false,
-            None,
-            "comment.rs".to_string(),
-            None,
-            None,
-            rx,
-        );
+        let app = App::new(source, 80, 24, false, "comment.rs".to_string(), rx);
         let opts = app.detect_formatting_options();
         assert!(opts.insert_spaces);
         assert_eq!(opts.tab_size, 4);
@@ -2429,17 +2321,7 @@ mod tests {
 
         let (_ui_tx, ui_rx) = mpsc::channel();
         let (lsp_tx, lsp_rx) = mpsc::channel();
-        let mut app = App::new(
-            "hello\n",
-            80,
-            24,
-            false,
-            None,
-            "sync.rs".to_string(),
-            None,
-            None,
-            ui_rx,
-        );
+        let mut app = App::new("hello\n", 80, 24, false, "sync.rs".to_string(), ui_rx);
         app.to_lsp_tx = Some(lsp_tx);
         app.active_file_mut().document_opened = true;
         app.active_file_mut().document_uri = Some(file_path_to_uri("/tmp/sync.rs").unwrap());
@@ -2512,17 +2394,7 @@ mod tests {
         let (_ui_tx, ui_rx) = mpsc::channel();
         let (lsp_tx, lsp_rx) = mpsc::channel();
         drop(lsp_rx);
-        let mut app = App::new(
-            "fn main() {}\n",
-            80,
-            24,
-            false,
-            None,
-            "cmd.rs".to_string(),
-            None,
-            None,
-            ui_rx,
-        );
+        let mut app = App::new("fn main() {}\n", 80, 24, false, "cmd.rs".to_string(), ui_rx);
         app.to_lsp_tx = Some(lsp_tx);
         app.execute_lsp_command(&Command::new(
             "Run".to_string(),
@@ -2546,10 +2418,7 @@ mod tests {
             80,
             24,
             false,
-            None,
             "closed.rs".to_string(),
-            None,
-            None,
             ui_rx,
         );
         app.to_lsp_tx = Some(lsp_tx);
@@ -2709,17 +2578,7 @@ mod tests {
 
         let (_ui_tx, ui_rx) = mpsc::channel();
         let (lsp_tx, lsp_rx) = mpsc::channel();
-        let mut app = App::new(
-            "hello\n",
-            80,
-            24,
-            false,
-            None,
-            "save.rs".to_string(),
-            None,
-            None,
-            ui_rx,
-        );
+        let mut app = App::new("hello\n", 80, 24, false, "save.rs".to_string(), ui_rx);
         app.to_lsp_tx = Some(lsp_tx);
         let uri = file_path_to_uri("/tmp/other_save.rs").unwrap();
 
@@ -2777,10 +2636,7 @@ mod tests {
             80,
             24,
             false,
-            None,
             dir.join("first.rs").to_string_lossy().to_string(),
-            None,
-            None,
             ui_rx,
         );
         app.to_lsp_tx = Some(lsp_tx);
@@ -2838,17 +2694,7 @@ mod tests {
         };
 
         let (_tx, rx) = mpsc::channel();
-        let mut app = App::new(
-            "hello\n",
-            80,
-            24,
-            false,
-            None,
-            "snip.rs".to_string(),
-            None,
-            None,
-            rx,
-        );
+        let mut app = App::new("hello\n", 80, 24, false, "snip.rs".to_string(), rx);
         app.compute_line_starts_with_no_wrap();
         let doc_uri = file_path_to_uri("/tmp/snip.rs").unwrap();
         app.active_file_mut().document_uri = Some(doc_uri.clone());

@@ -18,10 +18,7 @@ use crossterm::{
     terminal::size,
 };
 use tuixt::{
-    app::{
-        App, EDITOR_CHROME_ROWS, MIN_TERMINAL_SIZE, UIEvent, syntax_highlighting_setup_for_language,
-    },
-    language::Language,
+    app::{App, EDITOR_CHROME_ROWS, MIN_TERMINAL_SIZE, UIEvent},
     lsp::{path_to_uri, start_lsp_for_session},
 };
 
@@ -158,11 +155,6 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
 
     let (ui_event_tx, ui_event_rx) = mpsc::channel::<UIEvent>();
-    let (parser, highlights_query, highlights_styles) = Language::from_path(&file_path)
-        .and_then(syntax_highlighting_setup_for_language)
-        .map_or((None, None, None), |(parser, query, styles)| {
-            (Some(parser), Some(query), Some(styles))
-        });
     let term_ui_event_tx = ui_event_tx.clone();
     let mut app = if received_file {
         App::new(
@@ -170,10 +162,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             usize::from(initial_window_width - EDITOR_CHROME_ROWS),
             usize::from(initial_window_height - EDITOR_CHROME_ROWS),
             true,
-            parser,
             file_path,
-            highlights_query,
-            highlights_styles,
             ui_event_rx,
         )
     } else {
