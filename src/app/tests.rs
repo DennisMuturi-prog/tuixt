@@ -553,19 +553,19 @@ fn lsp_diagnostics_navigation_and_rendering() {
     );
 
     // Jump forward (]d) from start -> err 1 -> warn 2 -> wraps to err 1
-    app.jump_to_diagnostic(true);
+    app.jump_to_diagnostic(DiagnosticDirection::Next);
     let err1_off = app.lsp_position_to_byte_offset(LspPosition::new(1, 12));
     let warn2_off = app.lsp_position_to_byte_offset(LspPosition::new(2, 12));
     assert_eq!(app.active_view().cursor.index, err1_off);
 
-    app.jump_to_diagnostic(true);
+    app.jump_to_diagnostic(DiagnosticDirection::Next);
     assert_eq!(app.active_view().cursor.index, warn2_off);
 
-    app.jump_to_diagnostic(true);
+    app.jump_to_diagnostic(DiagnosticDirection::Next);
     assert_eq!(app.active_view().cursor.index, err1_off);
 
     // Jump backward ([d) wraps to warn 2
-    app.jump_to_diagnostic(false);
+    app.jump_to_diagnostic(DiagnosticDirection::Prev);
     assert_eq!(app.active_view().cursor.index, warn2_off);
 
     // Gutter colors line 1 red and line 2 yellow
@@ -1057,7 +1057,7 @@ fn formatting_applies_edits_preserves_cursor_undoes_and_discards_stale() {
                 "bbb".to_string(),
             ),
         ],
-        false,
+        CursorPlacement::TrackByteOffset,
     ));
     text.clear();
     app.active_buffer().tree().get_text(&mut text);
@@ -1583,7 +1583,7 @@ fn stale_lsp_completion_and_failure_events_are_ignored() {
     }];
     app.process_ui_event(UIEvent::LspCompletions {
         token: 9,
-        items: stale_items.clone(),
+        items: stale_items,
         is_incomplete: false,
     })
     .unwrap();
@@ -1693,8 +1693,8 @@ fn completion_refresh_preserves_selection_and_does_not_mix_resolved_items() {
                 label: "alpha".to_string(),
                 ..Default::default()
             },
-            overloaded_b.clone(),
-            overloaded_a.clone(),
+            overloaded_b,
+            overloaded_a,
         ],
         is_incomplete: false,
     })
@@ -1879,17 +1879,7 @@ fn vim_paste_visual_delete_and_repeat_keys() {
 
     // Visual delete yanks the selection and leaves Normal cursor on a valid grapheme.
     let (_tx2, rx2) = mpsc::channel();
-    let mut visual = App::new(
-        "ab",
-        20,
-        10,
-        false,
-        None,
-        String::new(),
-        None,
-        None,
-        rx2,
-    );
+    let mut visual = App::new("ab", 20, 10, false, None, String::new(), None, None, rx2);
     visual.compute_line_starts_with_no_wrap();
     visual.active_view_mut().cursor.index = 1;
     visual.active_view_mut().visual_anchor = Some(1);
@@ -2395,7 +2385,7 @@ fn closing_dirty_tab_prompts_and_can_be_cancelled_or_discarded() {
         rx,
     );
     app.compute_line_starts_with_no_wrap();
-    app.open_file_in_tab(&second.to_string_lossy(), false)
+    app.open_file_in_tab(&second.to_string_lossy(), OpenMode::ExistingOnly)
         .unwrap();
     assert_eq!(app.documents.len(), 2);
     app.active_buffer_mut().mark_dirty();
@@ -2518,7 +2508,7 @@ fn goto_definition_and_hover_requests_and_handlers() {
     // A same-file definition moves the cursor to the target range start.
     let doc_uri = app.active_file().document_uri.clone().unwrap();
     app.handle_lsp_definition(vec![Location::new(
-        doc_uri.clone(),
+        doc_uri,
         LspRange::new(LspPosition::new(0, 3), LspPosition::new(0, 6)),
     )]);
     assert_eq!(app.active_view().cursor.index, 3);
@@ -2757,7 +2747,8 @@ fn gutter_expands_for_large_line_numbers_without_truncating() {
 
     let mut content = String::new();
     for line in 1..=10_005 {
-        content.push_str(&format!("line {line}\n"));
+        use std::fmt::Write as _;
+        let _ = writeln!(content, "line {line}");
     }
     let (_tx, rx) = mpsc::channel();
     let mut app = App::new(
@@ -2809,29 +2800,31 @@ fn opening_large_file_keeps_layout_highlighting_and_line_jumps_consistent() {
     let path = dir.join("big.rs");
     let mut content = String::new();
     for line in 1..=1200 {
+        use std::fmt::Write as _;
         if line <= 19 {
             // Long opening lines cross the gutter-width threshold and wrap,
             // exercising the resize path when opening from the start screen.
-            content.push_str(&format!("// {}\n", "x".repeat(300)));
+            let _ = writeln!(content, "// {}", "x".repeat(300));
         } else if line % 10 == 0 {
-            content.push_str(&format!(
-                "fn function_{line}() {{ let value_{line} = {line}; }}\n"
-            ));
+            let _ = writeln!(
+                content,
+                "fn function_{line}() {{ let value_{line} = {line}; }}"
+            );
         } else {
-            content.push_str(&format!("// comment line {line}\n"));
+            let _ = writeln!(content, "// comment line {line}");
         }
     }
     std::fs::write(&path, &content).unwrap();
 
     let (_tx, rx) = mpsc::channel();
     let mut app = App::new_init(100, 24, rx);
-    app.open_file_in_tab(&path.to_string_lossy(), false)
+    app.open_file_in_tab(&path.to_string_lossy(), OpenMode::ExistingOnly)
         .unwrap();
 
     // Recomputing line starts must be idempotent; the gutter resize performed
     // while opening must not leave a duplicated wrapped layout behind.
     let render_lines = app.active_viewport().render_lines.len();
-    app.compute_line_starts_with_wrap();
+    app.refresh_content_for_current_visible_window();
     assert_eq!(app.active_viewport().render_lines.len(), render_lines);
 
     for _ in 0..1000 {

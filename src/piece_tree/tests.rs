@@ -1,4 +1,4 @@
-use crate::piece_tree::PieceTree;
+use crate::{piece_tree::PieceTree, text::SearchDirection};
 
 // ------------------------------------------------------------
 // Test helpers
@@ -2464,4 +2464,507 @@ fn batch_edit_is_single_undo_step_when_history_is_at_cap() {
     tree.undo();
     assert_eq!(text(&tree), "base");
     assert!(tree.check_invariants().is_empty());
+}
+
+// ============================================================
+// utf16_col_to_byte_offset & utf16_len_in_range regressions
+// ============================================================
+
+#[test]
+fn utf16_col_to_byte_offset_surrogate_followed_by_ascii_separate_piece() {
+    // Piece 1: "🦀" (4 bytes, 2 UTF-16 units); Piece 2: "abc" (3 bytes, ASCII)
+    let mut tree = PieceTree::new("abc");
+    tree.insert("🦀", 0);
+    assert!(tree.as_contiguous_str().is_none());
+    assert_eq!(text(&tree), "🦀abc");
+
+    // Mid-surrogate target_utf16 = 1 must not underflow when transitioning to ASCII piece.
+    assert_eq!(tree.utf16_col_to_byte_offset(0, 0), 0);
+    assert_eq!(tree.utf16_col_to_byte_offset(0, 1), 4);
+    assert_eq!(tree.utf16_col_to_byte_offset(0, 2), 4);
+    assert_eq!(tree.utf16_col_to_byte_offset(0, 3), 5);
+    assert_eq!(tree.utf16_col_to_byte_offset(0, 4), 6);
+    assert_eq!(tree.utf16_col_to_byte_offset(0, 5), 7);
+    assert_eq!(tree.utf16_col_to_byte_offset(0, 100), 7);
+
+    // Compare against single-piece equivalent across all columns.
+    let single = PieceTree::new("🦀abc");
+    for col in 0..=10 {
+        assert_eq!(
+            tree.utf16_col_to_byte_offset(0, col),
+            single.utf16_col_to_byte_offset(0, col),
+            "col={col}"
+        );
+    }
+
+    // Multiple non-ASCII pieces with surrogate pairs and ASCII interleaved.
+    let mut multi = PieceTree::new("z");
+    multi.insert("🦀", 0);
+    multi.insert("🚀", 4);
+    multi.insert("xy", 8);
+    assert_eq!(text(&multi), "🦀🚀xyz");
+    assert_eq!(multi.utf16_col_to_byte_offset(0, 1), 4);
+    assert_eq!(multi.utf16_col_to_byte_offset(0, 2), 4);
+    assert_eq!(multi.utf16_col_to_byte_offset(0, 3), 8);
+    assert_eq!(multi.utf16_col_to_byte_offset(0, 4), 8);
+    assert_eq!(multi.utf16_col_to_byte_offset(0, 5), 9);
+    assert_eq!(multi.utf16_col_to_byte_offset(0, 7), 11);
+}
+
+#[test]
+fn utf16_col_to_byte_offset_standalone_cr_and_crlf_and_oob() {
+    // Standalone trailing '\r' (without '\n') is ordinary line content, not a line terminator.
+    let standalone_cr = PieceTree::new("abc\r");
+    assert_eq!(line_text(&standalone_cr, 0), "abc\r");
+    assert_eq!(standalone_cr.utf16_len_in_range(0, 4), 4);
+    assert_eq!(standalone_cr.utf16_col_to_byte_offset(0, 3), 3);
+    assert_eq!(standalone_cr.utf16_col_to_byte_offset(0, 4), 4);
+    assert_eq!(standalone_cr.utf16_col_to_byte_offset(0, 10), 4);
+
+    // Standalone '\r' in the middle of a line before '\n' is also ordinary content; '\r\n' ends the line.
+    let crlf_and_cr = PieceTree::new("a\rb\r\nc\r");
+    assert_eq!(line_text(&crlf_and_cr, 0), "a\rb\r\n");
+    assert_eq!(line_text(&crlf_and_cr, 1), "c\r");
+    // Line 0 content is "a\rb" (3 bytes, offsets 0..3)
+    assert_eq!(crlf_and_cr.utf16_col_to_byte_offset(0, 0), 0);
+    assert_eq!(crlf_and_cr.utf16_col_to_byte_offset(0, 1), 1);
+    assert_eq!(crlf_and_cr.utf16_col_to_byte_offset(0, 2), 2);
+    assert_eq!(crlf_and_cr.utf16_col_to_byte_offset(0, 3), 3);
+    assert_eq!(crlf_and_cr.utf16_col_to_byte_offset(0, 99), 3);
+    // Line 1 content is "c\r" (offsets 5..7)
+    assert_eq!(crlf_and_cr.utf16_col_to_byte_offset(1, 0), 5);
+    assert_eq!(crlf_and_cr.utf16_col_to_byte_offset(1, 1), 6);
+    assert_eq!(crlf_and_cr.utf16_col_to_byte_offset(1, 2), 7);
+    assert_eq!(crlf_and_cr.utf16_col_to_byte_offset(1, 99), 7);
+    // Out-of-range line returns document length.
+    assert_eq!(crlf_and_cr.utf16_col_to_byte_offset(2, 0), 7);
+    assert_eq!(crlf_and_cr.utf16_col_to_byte_offset(99, 5), 7);
+
+    // Empty tree.
+    let empty = PieceTree::new("");
+    assert_eq!(empty.utf16_col_to_byte_offset(0, 0), 0);
+    assert_eq!(empty.utf16_col_to_byte_offset(0, 5), 0);
+    assert_eq!(empty.utf16_col_to_byte_offset(3, 5), 0);
+}
+
+#[test]
+fn utf16_len_in_range_multi_piece_and_mid_char_bounds() {
+    let mut tree = PieceTree::new("abc");
+    tree.insert("🦀", 0); // bytes 0..4 (2 utf-16 units)
+    tree.insert("🚀", 4); // bytes 4..8 (2 utf-16 units)
+    tree.insert("é", 8); // bytes 8..10 (1 utf-16 unit)
+    // Document: "🦀🚀éabc" (13 bytes total: 2 + 2 + 1 + 3 = 8 utf-16 units)
+    assert_eq!(text(&tree), "🦀🚀éabc");
+    assert_eq!(tree.utf16_len_in_range(0, 13), 8);
+    assert_eq!(tree.utf16_len_in_range(0, 8), 4);
+    assert_eq!(tree.utf16_len_in_range(4, 13), 6);
+
+    // Mid-char start inside "🦀" (bytes 1, 2, 3) skips continuation bytes and counts the rest.
+    assert_eq!(tree.utf16_len_in_range(1, 13), 6); // "🚀éabc"
+    assert_eq!(tree.utf16_len_in_range(2, 13), 6);
+    assert_eq!(tree.utf16_len_in_range(3, 13), 6);
+
+    // Mid-char start inside a single piece containing "🦀xyz" must still count "xyz".
+    let single = PieceTree::new("🦀xyz");
+    assert_eq!(single.utf16_len_in_range(1, 7), 3);
+    assert_eq!(single.utf16_len_in_range(2, 7), 3);
+    assert_eq!(single.utf16_len_in_range(3, 7), 3);
+    assert_eq!(single.utf16_len_in_range(1, 3), 0); // both inside "🦀"
+
+    // Mid-char end stops cleanly without dropping preceding valid text.
+    assert_eq!(tree.utf16_len_in_range(0, 6), 2); // "🦀" + half of "🚀"
+    assert_eq!(tree.utf16_len_in_range(0, 9), 4); // "🦀🚀" + half of "é"
+    assert_eq!(single.utf16_len_in_range(0, 2), 0);
+
+    // Both mid-char start and mid-char end across valid content.
+    let sandwiched = PieceTree::new("🦀ab🚀");
+    // "🦀" = 0..4, "ab" = 4..6, "🚀" = 6..10
+    assert_eq!(sandwiched.utf16_len_in_range(1, 8), 2);
+
+    // start > end and out-of-bounds.
+    assert_eq!(tree.utf16_len_in_range(10, 4), 0);
+    assert_eq!(tree.utf16_len_in_range(100, 50), 0);
+    assert_eq!(tree.utf16_len_in_range(0, 100), 8);
+}
+
+// ============================================================
+// batch_edit atomicity, history preservation, nesting & panic safety
+// ============================================================
+
+#[test]
+fn batch_edit_empty_to_empty_does_not_leak_undo_or_clobber_redo() {
+    let mut tree = PieceTree::new("");
+    tree.insert("future", 0);
+    tree.undo(); // root is None, undo_stack is empty, redo_stack has [Some("future")]
+    assert_eq!(text(&tree), "");
+    assert_eq!(tree.undo_stack.len(), 0);
+    assert_eq!(tree.redo_stack.len(), 1);
+
+    tree.batch_edit(|t| {
+        t.insert("temp", 0);
+        t.delete(0, 4);
+    });
+
+    assert_eq!(text(&tree), "");
+    assert!(tree.root.is_none());
+    assert_eq!(
+        tree.undo_stack.len(),
+        0,
+        "intermediate states leaked onto undo_stack"
+    );
+    assert_eq!(tree.redo_stack.len(), 1, "redo_stack should be preserved");
+    assert_eq!(tree.batch_edit_depth, 0);
+    assert!(tree.batch_undo_journal.is_empty());
+    assert!(tree.batch_redo_journal.is_empty());
+
+    tree.redo();
+    assert_eq!(text(&tree), "future");
+    assert!(tree.check_invariants().is_empty());
+}
+
+#[test]
+fn batch_edit_at_max_history_preserves_oldest_entry_and_redo_when_root_unchanged() {
+    let mut tree = PieceTree::new("oldest");
+    let oldest_root = tree.root.clone();
+    tree.insert("base", 6); // undo_stack = [Some("oldest")]
+    let base_root = tree.root.clone();
+    tree.insert("redo_target", 10);
+    tree.undo(); // back to "oldestbase", redo_stack = [Some("oldestbaseredo_target")]
+    assert_eq!(text(&tree), "oldestbase");
+
+    // Fill undo_stack up to MAX_UNDO_HISTORY while keeping oldest_root at index 0.
+    while tree.undo_stack.len() < crate::piece_tree::MAX_UNDO_HISTORY {
+        tree.undo_stack.push_back(base_root.clone());
+    }
+    assert_eq!(tree.undo_stack.len(), crate::piece_tree::MAX_UNDO_HISTORY);
+    assert_eq!(tree.redo_stack.len(), 1);
+
+    // Mutate and undo back to the exact same Rc root (root_changed == false).
+    tree.batch_edit(|t| {
+        t.insert("transient", 0);
+        t.undo();
+    });
+
+    assert_eq!(text(&tree), "oldestbase");
+    assert_eq!(tree.undo_stack.len(), crate::piece_tree::MAX_UNDO_HISTORY);
+    assert!(
+        std::rc::Rc::ptr_eq(
+            tree.undo_stack.front().unwrap().as_ref().unwrap(),
+            oldest_root.as_ref().unwrap()
+        ),
+        "oldest evicted undo entry must be restored when root is unchanged"
+    );
+    assert_eq!(tree.redo_stack.len(), 1, "redo_stack must be preserved");
+    assert!(tree.batch_undo_journal.is_empty());
+    assert!(tree.batch_redo_journal.is_empty());
+
+    tree.redo();
+    assert_eq!(text(&tree), "oldestbaseredo_target");
+    assert!(tree.check_invariants().is_empty());
+}
+
+#[test]
+fn batch_edit_noop_and_nested_preserve_history_and_collapse_correctly() {
+    let mut tree = PieceTree::new("init");
+    tree.insert("1", 4);
+    tree.insert("2", 5);
+    tree.undo(); // "init1", redo = ["init12"]
+
+    // No-op batch preserves undo and redo stacks.
+    tree.batch_edit(|_| {});
+    assert_eq!(text(&tree), "init1");
+    assert_eq!(tree.undo_stack.len(), 1);
+    assert_eq!(tree.redo_stack.len(), 1);
+
+    // Nested batch where inner commits but outer cancels back to same Rc root.
+    tree.batch_edit(|t| {
+        t.batch_edit(|inner| {
+            inner.insert("X", 0);
+            inner.insert("Y", 1);
+        });
+        assert_eq!(text(t), "XYinit1");
+        t.undo();
+    });
+    assert_eq!(text(&tree), "init1");
+    assert_eq!(tree.undo_stack.len(), 1);
+    assert_eq!(tree.redo_stack.len(), 1);
+    assert_eq!(tree.batch_edit_depth, 0);
+    assert!(tree.batch_undo_journal.is_empty());
+    assert!(tree.batch_redo_journal.is_empty());
+
+    // Redo still works after self-canceling nested batch.
+    tree.redo();
+    assert_eq!(text(&tree), "init12");
+
+    // Nested batch that commits collapses all nested edits into a single undo step.
+    tree.batch_edit(|t| {
+        t.insert("A", 0);
+        t.batch_edit(|inner| {
+            inner.insert("B", 1);
+            inner.insert("C", 2);
+        });
+        t.insert("D", 3);
+    });
+    assert_eq!(text(&tree), "ABCDinit12");
+    assert_eq!(tree.batch_edit_depth, 0);
+    assert!(tree.batch_undo_journal.is_empty());
+    assert!(tree.batch_redo_journal.is_empty());
+    assert!(tree.redo_stack.is_empty());
+
+    tree.undo();
+    assert_eq!(text(&tree), "init12");
+    assert!(tree.check_invariants().is_empty());
+}
+
+#[test]
+fn batch_edit_panic_unwind_restores_depth_journals_and_state() {
+    let mut tree = PieceTree::new("start");
+    tree.insert("_next", 5);
+    tree.undo(); // text = "start", undo = [], redo = ["start_next"]
+    assert_eq!(text(&tree), "start");
+    assert_eq!(tree.undo_stack.len(), 0);
+    assert_eq!(tree.redo_stack.len(), 1);
+
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        tree.batch_edit(|t| {
+            t.insert("partial1", 0);
+            t.batch_edit(|inner| {
+                inner.insert("partial2", 0);
+                panic!("simulated panic inside nested batch_edit");
+            });
+        });
+    }));
+    assert!(res.is_err());
+
+    assert_eq!(
+        tree.batch_edit_depth, 0,
+        "batch_edit_depth must reset to 0 on unwind"
+    );
+    assert!(tree.batch_undo_journal.is_empty());
+    assert!(tree.batch_redo_journal.is_empty());
+    assert_eq!(
+        text(&tree),
+        "start",
+        "panicking batch_edit must roll back partial edits"
+    );
+    assert_eq!(tree.undo_stack.len(), 0);
+    assert_eq!(tree.redo_stack.len(), 1);
+    assert!(tree.check_invariants().is_empty());
+
+    // Redo and subsequent edits + automatic compaction still work normally.
+    tree.redo();
+    assert_eq!(text(&tree), "start_next");
+    tree.force_compact_add_threshold(8);
+    tree.insert("_more_text", tree.get_tree_len());
+    assert_eq!(text(&tree), "start_next_more_text");
+    assert!(tree.check_invariants().is_empty());
+}
+
+// ============================================================
+// Direct tests for get_line_and_offset_at, get_bytes_ending_at,
+// as_contiguous_str, and find_wrapped
+// ============================================================
+
+#[test]
+fn get_line_and_offset_at_single_and_multi_piece() {
+    let empty = PieceTree::new("");
+    assert_eq!(empty.get_line_and_offset_at(0), (0, 0));
+    assert_eq!(empty.get_line_and_offset_at(10), (0, 0));
+
+    // Build a multi-piece document with mixed LF, CRLF, and multibyte chars.
+    let mut tree = PieceTree::new("alpha\nbeta\r\n");
+    tree.insert("🦀-", 6); // inside line 1 -> "alpha\n🦀-beta\r\n"
+    tree.insert("gamma\n", tree.get_tree_len());
+    tree.insert("tail", tree.get_tree_len());
+    let doc = text(&tree);
+    assert_eq!(doc, "alpha\n🦀-beta\r\ngamma\ntail");
+    assert!(tree.as_contiguous_str().is_none());
+
+    // Check every byte offset including out-of-bounds against reference lines.
+    for offset in 0..=doc.len() + 5 {
+        let clamped = offset.min(doc.len());
+        let expected_line = doc.as_bytes()[..clamped]
+            .iter()
+            .filter(|&&b| b == b'\n')
+            .count();
+        let expected_line_start = tree.get_start_offset_of_a_line(expected_line);
+        assert_eq!(
+            tree.get_line_and_offset_at(offset),
+            (expected_line, expected_line_start),
+            "mismatch at offset {offset}"
+        );
+    }
+}
+
+#[test]
+fn get_bytes_ending_at_walks_multi_piece_document_backward() {
+    let empty = PieceTree::new("");
+    assert_eq!(empty.get_bytes_ending_at(0), b"");
+    assert_eq!(empty.get_bytes_ending_at(5), b"");
+
+    let mut tree = PieceTree::new("hello world");
+    tree.insert("🦀", 5);
+    tree.insert("!", 0);
+    let doc = text(&tree);
+    assert_eq!(doc, "!hello🦀 world");
+    assert!(tree.as_contiguous_str().is_none());
+
+    assert_eq!(tree.get_bytes_ending_at(0), b"");
+    // Out-of-bounds clamps to document length.
+    assert_eq!(
+        tree.get_bytes_ending_at(doc.len() + 50),
+        tree.get_bytes_ending_at(doc.len())
+    );
+
+    // Reconstruct the entire document backward using get_bytes_ending_at.
+    let mut pos = doc.len();
+    let mut chunks = Vec::new();
+    while pos > 0 {
+        let slice = tree.get_bytes_ending_at(pos);
+        assert!(!slice.is_empty());
+        assert_eq!(slice, &doc.as_bytes()[pos - slice.len()..pos]);
+        chunks.push(slice.to_vec());
+        pos -= slice.len();
+    }
+    chunks.reverse();
+    let rebuilt: Vec<u8> = chunks.into_iter().flatten().collect();
+    assert_eq!(rebuilt, doc.as_bytes());
+}
+
+#[test]
+fn as_contiguous_str_reflects_piece_count() {
+    let empty = PieceTree::new("");
+    assert_eq!(empty.as_contiguous_str(), Some(""));
+
+    let mut tree = PieceTree::new("hello world");
+    assert_eq!(tree.as_contiguous_str(), Some("hello world"));
+
+    // Splitting into multiple pieces yields None.
+    tree.insert("!", 5);
+    assert_eq!(tree.as_contiguous_str(), None);
+
+    // Undo restores single piece.
+    tree.undo();
+    assert_eq!(tree.as_contiguous_str(), Some("hello world"));
+
+    // Deleting everything returns Some("") again.
+    tree.delete(0, 11);
+    assert_eq!(tree.as_contiguous_str(), Some(""));
+    tree.insert("single", 0);
+    assert_eq!(tree.as_contiguous_str(), Some("single"));
+}
+
+#[test]
+fn find_wrapped_multi_piece_utf8_wrap_and_backward() {
+    let empty = PieceTree::new("");
+    assert_eq!(empty.find_wrapped("a", 0, SearchDirection::Forward), None);
+    assert_eq!(empty.find_wrapped("a", 0, SearchDirection::Backward), None);
+
+    // Single-piece checks (including empty query and mid-char cursor offset).
+    let single = PieceTree::new("🦀世界🦀世界");
+    assert_eq!(single.find_wrapped("", 0, SearchDirection::Forward), None);
+    assert_eq!(
+        single.find_wrapped("missing", 0, SearchDirection::Forward),
+        None
+    );
+    // "🦀世界" is 4 + 3 + 3 = 10 bytes.
+    assert_eq!(
+        single.find_wrapped("🦀世界", 0, SearchDirection::Forward),
+        Some(10)
+    );
+    assert_eq!(
+        single.find_wrapped("🦀世界", 10, SearchDirection::Forward),
+        Some(0)
+    );
+    assert_eq!(
+        single.find_wrapped("🦀世界", 1, SearchDirection::Forward),
+        Some(10)
+    ); // mid-char cursor
+    assert_eq!(
+        single.find_wrapped("🦀世界", 10, SearchDirection::Backward),
+        Some(0)
+    );
+    assert_eq!(
+        single.find_wrapped("🦀世界", 0, SearchDirection::Backward),
+        Some(10)
+    );
+    assert_eq!(
+        single.find_wrapped("🦀世界", 11, SearchDirection::Backward),
+        Some(0)
+    ); // mid-char cursor
+
+    // Multi-piece document where UTF-8 needle "🦀世界" is split across 3 pieces!
+    let mut tree = PieceTree::new("xx🦀");
+    tree.insert("世", tree.get_tree_len());
+    tree.insert("界yy", tree.get_tree_len());
+    // Split again so needle appears a second time across pieces too.
+    tree.insert("🦀", tree.get_tree_len());
+    tree.insert("世界zz", tree.get_tree_len());
+    let doc = text(&tree);
+    assert_eq!(doc, "xx🦀世界yy🦀世界zz");
+    assert!(tree.as_contiguous_str().is_none());
+
+    let first = doc.find("🦀世界").unwrap(); // 2
+    let second = doc.rfind("🦀世界").unwrap(); // 2 + 10 + 2 = 14
+    assert_eq!(first, 2);
+    assert_eq!(second, 14);
+
+    // Forward search across piece boundaries.
+    assert_eq!(
+        tree.find_wrapped("🦀世界", 0, SearchDirection::Forward),
+        Some(first)
+    );
+    assert_eq!(
+        tree.find_wrapped("🦀世界", first, SearchDirection::Forward),
+        Some(second)
+    );
+    // Wrap-around from past the last occurrence back to `first`.
+    assert_eq!(
+        tree.find_wrapped("🦀世界", second, SearchDirection::Forward),
+        Some(first)
+    );
+
+    // Forward wrap-around when the ONLY match straddles `from`!
+    let mut straddle = PieceTree::new("ab");
+    straddle.insert("🦀", 2);
+    straddle.insert("cd", 6);
+    assert!(straddle.as_contiguous_str().is_none());
+    assert_eq!(text(&straddle), "ab🦀cd");
+    // Cursor at byte 2 (start of "🦀"), so `from` snaps to byte 6 (start of "cd").
+    // The match "b🦀c" starts at byte 1 and ends at byte 7, straddling `from`!
+    assert_eq!(
+        straddle.find_wrapped("b🦀c", 2, SearchDirection::Forward),
+        Some(1)
+    );
+    assert_eq!(
+        straddle.find_wrapped("b🦀c", 3, SearchDirection::Forward),
+        Some(1)
+    ); // mid-char cursor
+
+    // Backward search across piece boundaries and wrap-around.
+    assert_eq!(
+        tree.find_wrapped("🦀世界", doc.len(), SearchDirection::Backward),
+        Some(second)
+    );
+    assert_eq!(
+        tree.find_wrapped("🦀世界", second, SearchDirection::Backward),
+        Some(first)
+    );
+    assert_eq!(
+        tree.find_wrapped("🦀世界", first, SearchDirection::Backward),
+        Some(second)
+    );
+    assert_eq!(
+        tree.find_wrapped("🦀世界", 0, SearchDirection::Backward),
+        Some(second)
+    );
+    // Mid-char cursor backward snaps cleanly.
+    assert_eq!(
+        tree.find_wrapped("🦀世界", second + 1, SearchDirection::Backward),
+        Some(first)
+    );
+    assert_eq!(
+        tree.find_wrapped("not_here", 5, SearchDirection::Backward),
+        None
+    );
 }

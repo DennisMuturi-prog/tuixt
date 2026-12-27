@@ -45,30 +45,42 @@ pub const PINK: Color = Color::Rgb(243, 139, 168);
 // Selection / highlights
 pub const SELECTION_BG: Color = Color::Rgb(42, 61, 102);
 pub const SELECTION_BG_SOFT: Color = Color::Rgb(32, 45, 78);
+pub const VISUAL_SELECTION_BG: Color = Color::Rgb(46, 76, 132);
 pub const TAB_ACTIVE_BG: Color = Color::Rgb(35, 48, 82);
 pub const BADGE_BG: Color = Color::Rgb(35, 44, 72);
 
+// Documentation surfaces
+pub const DOC_TEXT: Color = Color::Rgb(208, 216, 244);
+pub const DOC_CODE: Color = Color::Rgb(158, 207, 255);
+pub const DOC_INLINE_CODE_BG: Color = Color::Rgb(34, 43, 68);
+
+#[must_use]
 pub fn base_bg() -> Style {
     Style::default().bg(BG)
 }
 
+#[must_use]
 pub fn surface_style() -> Style {
     Style::default().bg(SURFACE).fg(TEXT)
 }
 
+#[must_use]
 pub fn overlay_style() -> Style {
     Style::default().bg(OVERLAY).fg(TEXT)
 }
 
+#[must_use]
 pub fn muted_style() -> Style {
     Style::default().fg(TEXT_MUTED)
 }
 
+#[must_use]
 pub fn accent_style() -> Style {
     Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
 }
 
 /// A small "keycap" style used in hints and confirmation dialogs.
+#[must_use]
 pub fn key_style(accent: Color) -> Style {
     Style::default()
         .fg(accent)

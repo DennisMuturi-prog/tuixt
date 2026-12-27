@@ -1797,6 +1797,7 @@ version = "0.1.0"
 dependencies = [
  "crossterm",
  "gen-lsp-types",
+ "libc",
  "lsp-server",
  "ratatui",
  "serde_json",

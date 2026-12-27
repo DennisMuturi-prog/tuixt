@@ -1,3 +1,5 @@
+use std::fmt::Write as _;
+use std::hint::black_box;
 use std::sync::mpsc;
 use std::time::Instant;
 
@@ -6,11 +8,14 @@ use ratatui::{Terminal, backend::TestBackend};
 
 use super::*;
 use crate::rust_ide_features_setup::rust_syntax_highlighting_setup;
+use crate::text::SearchDirection;
+use file_state::SyntaxWindow;
 
 fn generate_rust_source(num_functions: usize) -> String {
     let mut s = String::with_capacity(num_functions * 220);
     for i in 0..num_functions {
-        s.push_str(&format!(
+        writeln!(
+            s,
             "/// Documentation comment for function_{i}\n\
              pub fn function_{i}(alpha: usize, beta: &str) -> usize {{\n\
                  let mut total = alpha + {i};\n\
@@ -18,10 +23,22 @@ fn generate_rust_source(num_functions: usize) -> String {
                      total = total.wrapping_add(idx * 3);\n\
                  }}\n\
                  total\n\
-             }}\n\n"
-        ));
+             }}\n"
+        )
+        .expect("writing to String cannot fail");
     }
     s
+}
+
+fn bench_op(label: &str, ops: usize, unit: &str, f: impl FnOnce()) {
+    let t0 = Instant::now();
+    f();
+    let elapsed = t0.elapsed();
+    let per_op_us = elapsed.as_secs_f64() * 1_000_000.0 / ops.max(1) as f64;
+    println!(
+        "{label:<33}{:>10.3} ms ({per_op_us:.2} us/{unit})",
+        elapsed.as_secs_f64() * 1000.0,
+    );
 }
 
 fn make_rust_app(source: &str, width: usize, height: usize, wrap: bool) -> App {
@@ -51,7 +68,7 @@ fn key(code: KeyCode) -> KeyEvent {
 }
 
 #[test]
-#[ignore]
+#[ignore = "manual performance benchmark; run with `cargo test --release -- --ignored --nocapture`"]
 fn run_perf_benchmarks() {
     // 2,000 functions = ~18,000 lines, ~440 KB of Rust code
     let source = generate_rust_source(2_000);
@@ -65,79 +82,63 @@ fn run_perf_benchmarks() {
     {
         let mut app = make_rust_app(&source, 100, 40, true);
         let iters = 20;
-        let t0 = Instant::now();
-        for _ in 0..iters {
-            app.handle_key_event(key(KeyCode::Char('w'))).unwrap();
-        }
-        for _ in 0..iters {
-            app.handle_key_event(key(KeyCode::Char('b'))).unwrap();
-        }
-        let elapsed = t0.elapsed();
-        println!(
-            "word_motion (40x w/b):           {:>10.3} ms ({:.2} us/op)",
-            elapsed.as_secs_f64() * 1000.0,
-            elapsed.as_secs_f64() * 1_000_000.0 / (iters * 2) as f64
-        );
+        bench_op("word_motion (40x w/b):", iters * 2, "op", || {
+            for _ in 0..iters {
+                app.handle_key_event(key(KeyCode::Char('w'))).unwrap();
+            }
+            for _ in 0..iters {
+                app.handle_key_event(key(KeyCode::Char('b'))).unwrap();
+            }
+            black_box(app.active_view().cursor.index);
+        });
     }
 
     // 2. Find char ('f') on current line in a large file
     {
         let mut app = make_rust_app(&source, 100, 40, true);
         let iters = 20;
-        let t0 = Instant::now();
-        for _ in 0..iters {
-            app.apply_editor_motion(
-                Motion::FindChar {
-                    ch: 'f',
-                    forward: true,
-                    till: false,
-                },
-                1,
-            );
-            app.apply_editor_motion(Motion::LineStart, 1);
-        }
-        let elapsed = t0.elapsed();
-        println!(
-            "find_char (20x f+0):             {:>10.3} ms ({:.2} us/op)",
-            elapsed.as_secs_f64() * 1000.0,
-            elapsed.as_secs_f64() * 1_000_000.0 / iters as f64
-        );
+        bench_op("find_char (20x f+0):", iters, "op", || {
+            for _ in 0..iters {
+                app.apply_editor_motion(
+                    Motion::FindChar {
+                        ch: 'f',
+                        forward: true,
+                        till: false,
+                    },
+                    1,
+                );
+                app.apply_editor_motion(Motion::LineStart, 1);
+            }
+            black_box(app.active_view().cursor.index);
+        });
     }
 
     // 3. Paragraph motion ('}' / '{') in a large file
     {
         let mut app = make_rust_app(&source, 100, 40, true);
         let iters = 20;
-        let t0 = Instant::now();
-        for _ in 0..iters {
-            app.handle_key_event(key(KeyCode::Char('}'))).unwrap();
-        }
-        for _ in 0..iters {
-            app.handle_key_event(key(KeyCode::Char('{'))).unwrap();
-        }
-        let elapsed = t0.elapsed();
-        println!(
-            "paragraph_motion (40x }}/ {{):    {:>10.3} ms ({:.2} us/op)",
-            elapsed.as_secs_f64() * 1000.0,
-            elapsed.as_secs_f64() * 1_000_000.0 / (iters * 2) as f64
-        );
+        bench_op("paragraph_motion (40x }/{):", iters * 2, "op", || {
+            for _ in 0..iters {
+                app.handle_key_event(key(KeyCode::Char('}'))).unwrap();
+            }
+            for _ in 0..iters {
+                app.handle_key_event(key(KeyCode::Char('{'))).unwrap();
+            }
+            black_box(app.active_view().cursor.index);
+        });
     }
 
     // 4. Search ('/function_1500') in a large file
     {
         let mut app = make_rust_app(&source, 100, 40, true);
         let iters = 10;
-        let t0 = Instant::now();
-        for _ in 0..iters {
-            app.run_editor_search("function_1500", true);
-            app.run_editor_search("function_10", false);
-        }
-        let elapsed = t0.elapsed();
-        println!(
-            "search (20x fwd/bwd):            {:>10.3} ms ({:.2} us/op)",
-            elapsed.as_secs_f64() * 1000.0,
-            elapsed.as_secs_f64() * 1_000_000.0 / (iters * 2) as f64
-        );
+        bench_op("search (20x fwd/bwd):", iters * 2, "op", || {
+            for _ in 0..iters {
+                app.run_editor_search("function_1500", SearchDirection::Forward);
+                app.run_editor_search("function_10", SearchDirection::Backward);
+            }
+            black_box(app.active_view().cursor.index);
+        });
     }
 
     // 5. Full frame draw (with syntax highlighting + gutter + chrome)
@@ -147,16 +148,12 @@ fn run_perf_benchmarks() {
         // Warm cache once
         terminal.draw(|f| app.draw(f)).unwrap();
         let iters = 200;
-        let t0 = Instant::now();
-        for _ in 0..iters {
-            terminal.draw(|f| app.draw(f)).unwrap();
-        }
-        let elapsed = t0.elapsed();
-        println!(
-            "draw_frame cached (200x):        {:>10.3} ms ({:.2} us/frame)",
-            elapsed.as_secs_f64() * 1000.0,
-            elapsed.as_secs_f64() * 1_000_000.0 / iters as f64
-        );
+        bench_op("draw_frame cached (200x):", iters, "frame", || {
+            for _ in 0..iters {
+                terminal.draw(|f| app.draw(f)).unwrap();
+            }
+            black_box(terminal.backend().buffer());
+        });
     }
 
     // 6. Scroll down + draw frame (uncached syntax highlight query)
@@ -164,17 +161,13 @@ fn run_perf_benchmarks() {
         let mut app = make_rust_app(&source, 120, 45, true);
         let mut terminal = Terminal::new(TestBackend::new(125, 50)).unwrap();
         let iters = 100;
-        let t0 = Instant::now();
-        for _ in 0..iters {
-            app.handle_key_event(key(KeyCode::Char('j'))).unwrap();
-            terminal.draw(|f| app.draw(f)).unwrap();
-        }
-        let elapsed = t0.elapsed();
-        println!(
-            "scroll_down+draw (100x j+draw):  {:>10.3} ms ({:.2} us/frame)",
-            elapsed.as_secs_f64() * 1000.0,
-            elapsed.as_secs_f64() * 1_000_000.0 / iters as f64
-        );
+        bench_op("scroll_down+draw (100x j+draw):", iters, "frame", || {
+            for _ in 0..iters {
+                app.handle_key_event(key(KeyCode::Char('j'))).unwrap();
+                terminal.draw(|f| app.draw(f)).unwrap();
+            }
+            black_box(terminal.backend().buffer());
+        });
     }
 
     // 7. PageUp / PageDown scrolling
@@ -182,19 +175,15 @@ fn run_perf_benchmarks() {
         let mut app = make_rust_app(&source, 120, 45, true);
         app.jump_to_document_line(5000);
         let iters = 30;
-        let t0 = Instant::now();
-        for _ in 0..iters {
-            app.apply_editor_motion(Motion::PageUp, 1);
-        }
-        for _ in 0..iters {
-            app.apply_editor_motion(Motion::PageDown, 1);
-        }
-        let elapsed = t0.elapsed();
-        println!(
-            "page_scroll (60x PgUp/PgDn):     {:>10.3} ms ({:.2} us/op)",
-            elapsed.as_secs_f64() * 1000.0,
-            elapsed.as_secs_f64() * 1_000_000.0 / (iters * 2) as f64
-        );
+        bench_op("page_scroll (60x PgUp/PgDn):", iters * 2, "op", || {
+            for _ in 0..iters {
+                app.apply_editor_motion(Motion::PageUp, 1);
+            }
+            for _ in 0..iters {
+                app.apply_editor_motion(Motion::PageDown, 1);
+            }
+            black_box(app.active_view().cursor.index);
+        });
     }
 
     // 8. Typing characters in insert mode (with tree-sitter reparse + viewport refresh + draw)
@@ -203,37 +192,29 @@ fn run_perf_benchmarks() {
         let mut terminal = Terminal::new(TestBackend::new(125, 50)).unwrap();
         app.active_document_mut().mode = Mode::Insert;
         let iters = 100;
-        let t0 = Instant::now();
-        for i in 0..iters {
-            let ch = (b'a' + (i % 26) as u8) as char;
-            app.handle_insert_char(ch);
-            terminal.draw(|f| app.draw(f)).unwrap();
-        }
-        let elapsed = t0.elapsed();
-        println!(
-            "insert_char+draw (100x):         {:>10.3} ms ({:.2} us/key)",
-            elapsed.as_secs_f64() * 1000.0,
-            elapsed.as_secs_f64() * 1_000_000.0 / iters as f64
-        );
+        bench_op("insert_char+draw (100x):", iters, "key", || {
+            for i in 0..iters {
+                let ch = (b'a' + (i % 26) as u8) as char;
+                app.handle_insert_char(ch);
+                terminal.draw(|f| app.draw(f)).unwrap();
+            }
+            black_box(terminal.backend().buffer());
+        });
     }
 
     // 9. Horizontal cursor movement ('l' / 'h')
     {
         let mut app = make_rust_app(&source, 120, 45, false);
         let iters = 500;
-        let t0 = Instant::now();
-        for _ in 0..iters {
-            app.apply_editor_motion(Motion::Right, 1);
-        }
-        for _ in 0..iters {
-            app.apply_editor_motion(Motion::Left, 1);
-        }
-        let elapsed = t0.elapsed();
-        println!(
-            "horiz_move (1000x l/h):          {:>10.3} ms ({:.2} us/op)",
-            elapsed.as_secs_f64() * 1000.0,
-            elapsed.as_secs_f64() * 1_000_000.0 / (iters * 2) as f64
-        );
+        bench_op("horiz_move (1000x l/h):", iters * 2, "op", || {
+            for _ in 0..iters {
+                app.apply_editor_motion(Motion::Right, 1);
+            }
+            for _ in 0..iters {
+                app.apply_editor_motion(Motion::Left, 1);
+            }
+            black_box(app.active_view().cursor.index);
+        });
     }
 
     // 10. byte_offset_to_lsp_position / byte_offset_to_ts_point
@@ -241,21 +222,16 @@ fn run_perf_benchmarks() {
         let app = make_rust_app(&source, 120, 45, false);
         let len = app.active_buffer().tree().get_tree_len();
         let iters = 5_000;
-        let t0 = Instant::now();
-        let mut acc = 0usize;
-        for i in 0..iters {
-            let off = (i * 997) % len;
-            let p = app.byte_offset_to_lsp_position(off);
-            let pt = app.byte_offset_to_ts_point(off);
-            acc += p.line as usize + p.character as usize + pt.row + pt.column;
-        }
-        let elapsed = t0.elapsed();
-        std::hint::black_box(acc);
-        println!(
-            "offset_to_pos (5000x lsp+ts):    {:>10.3} ms ({:.2} us/pair)",
-            elapsed.as_secs_f64() * 1000.0,
-            elapsed.as_secs_f64() * 1_000_000.0 / iters as f64
-        );
+        bench_op("offset_to_pos (5000x lsp+ts):", iters, "pair", || {
+            let mut acc = 0usize;
+            for i in 0..iters {
+                let off = (i * 997) % len;
+                let p = app.byte_offset_to_lsp_position(off);
+                let pt = app.byte_offset_to_ts_point(off);
+                acc += p.line as usize + p.character as usize + pt.row + pt.column;
+            }
+            black_box(acc);
+        });
     }
 
     // 11. Scrolling a single very long wrapped line (100 KB single line)
@@ -278,6 +254,7 @@ fn run_perf_benchmarks() {
         for _ in 0..50 {
             app.move_down();
         }
+        black_box(app.active_view().cursor.index);
         let elapsed = t0.elapsed();
         println!(
             "long_wrapped_line (100KB+50j):   {:>10.3} ms",
@@ -300,6 +277,7 @@ fn run_perf_benchmarks() {
                 t.delete(pos, 1);
             });
         }
+        black_box(tree.get_tree_len());
         let elapsed = t0.elapsed();
         println!(
             "piece_tree (2000 ins + 50 batch):{:>10.3} ms",
@@ -342,7 +320,10 @@ fn run_perf_benchmarks() {
 
         let mut app2 = make_rust_app(&source, 120, 45, true);
         let inside_pos = source.find("let mut total").unwrap() + 10;
-        let (inside_line, _) = app2.active_buffer().tree().get_line_and_offset_at(inside_pos);
+        let (inside_line, _) = app2
+            .active_buffer()
+            .tree()
+            .get_line_and_offset_at(inside_pos);
         app2.jump_to_byte_offset(inside_line, inside_pos);
         app2.active_document_mut().mode = Mode::Insert;
         let t0 = Instant::now();
@@ -364,12 +345,30 @@ fn run_perf_benchmarks() {
         let ins_no_ts = t0.elapsed();
 
         println!("\n--- Breakdown ---");
-        println!("get_display_content (cached):    {:>10.2} us/frame", disp.as_secs_f64() * 1e6 / 200.0);
-        println!("get_line_numbers_gutter:         {:>10.2} us/frame", gutter.as_secs_f64() * 1e6 / 200.0);
-        println!("terminal.draw(app.draw):         {:>10.2} us/frame", full_draw.as_secs_f64() * 1e6 / 200.0);
-        println!("handle_insert_char @ byte 0:     {:>10.2} us/key", ins_at_0.as_secs_f64() * 1e6 / 20.0);
-        println!("handle_insert_char @ valid stmt: {:>10.2} us/key", ins_valid.as_secs_f64() * 1e6 / 20.0);
-        println!("handle_insert_char (no ts):      {:>10.2} us/key", ins_no_ts.as_secs_f64() * 1e6 / 20.0);
+        println!(
+            "get_display_content (cached):    {:>10.2} us/frame",
+            disp.as_secs_f64() * 1e6 / 200.0
+        );
+        println!(
+            "get_line_numbers_gutter:         {:>10.2} us/frame",
+            gutter.as_secs_f64() * 1e6 / 200.0
+        );
+        println!(
+            "terminal.draw(app.draw):         {:>10.2} us/frame",
+            full_draw.as_secs_f64() * 1e6 / 200.0
+        );
+        println!(
+            "handle_insert_char @ byte 0:     {:>10.2} us/key",
+            ins_at_0.as_secs_f64() * 1e6 / 20.0
+        );
+        println!(
+            "handle_insert_char @ valid stmt: {:>10.2} us/key",
+            ins_valid.as_secs_f64() * 1e6 / 20.0
+        );
+        println!(
+            "handle_insert_char (no ts):      {:>10.2} us/key",
+            ins_no_ts.as_secs_f64() * 1e6 / 20.0
+        );
     }
 }
 
@@ -416,20 +415,30 @@ fn piece_tree_fast_paths_match_reference_across_multi_piece_unicode() {
     // Verify cross-piece find_wrapped forward and backward
     let needle = "TED_b";
     let expected_pos = full.find(needle).unwrap();
-    assert_eq!(tree.find_wrapped(needle, 0, true), Some(expected_pos));
     assert_eq!(
-        tree.find_wrapped(needle, expected_pos + 1, true),
+        tree.find_wrapped(needle, 0, crate::text::SearchDirection::Forward),
         Some(expected_pos)
     );
     assert_eq!(
-        tree.find_wrapped(needle, full.len(), false),
+        tree.find_wrapped(
+            needle,
+            expected_pos + 1,
+            crate::text::SearchDirection::Forward
+        ),
         Some(expected_pos)
     );
     assert_eq!(
-        tree.find_wrapped(needle, expected_pos, false),
+        tree.find_wrapped(needle, full.len(), crate::text::SearchDirection::Backward),
         Some(expected_pos)
     );
-    assert_eq!(tree.find_wrapped("nonexistent", 0, true), None);
+    assert_eq!(
+        tree.find_wrapped(needle, expected_pos, crate::text::SearchDirection::Backward),
+        Some(expected_pos)
+    );
+    assert_eq!(
+        tree.find_wrapped("nonexistent", 0, crate::text::SearchDirection::Forward),
+        None
+    );
 }
 
 #[test]
@@ -438,7 +447,10 @@ fn windowed_syntax_highlighting_and_direct_draw_work_on_large_files() {
     let source = generate_rust_source(400);
     assert!(source.len() > 48 * 1024);
     let mut app = make_rust_app(&source, 100, 30, true);
-    assert!(app.active_file().syntax_window.is_some());
+    assert!(matches!(
+        app.active_file().syntax_window,
+        SyntaxWindow::Window { .. }
+    ));
 
     let mut terminal = Terminal::new(TestBackend::new(106, 35)).unwrap();
     terminal.draw(|f| app.draw(f)).unwrap();
@@ -446,7 +458,13 @@ fn windowed_syntax_highlighting_and_direct_draw_work_on_large_files() {
     // Jump deep into the file, draw, and verify syntax window shifted and rendered colors
     app.jump_to_document_line(2500);
     terminal.draw(|f| app.draw(f)).unwrap();
-    let (win_start, win_end) = app.active_file().syntax_window.unwrap();
+    let SyntaxWindow::Window {
+        start: win_start,
+        end: win_end,
+    } = app.active_file().syntax_window
+    else {
+        panic!("expected windowed syntax state after jumping deep into large file");
+    };
     let vis_start = app.visible_start_byte();
     assert!(vis_start >= win_start && vis_start < win_end);
 

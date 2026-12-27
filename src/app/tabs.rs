@@ -15,34 +15,64 @@ fn resolve_path(path: &str) -> PathBuf {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum OpenMode {
+    ExistingOnly,
+    CreateIfMissing,
+}
+
 pub(super) fn file_identity(path: &str) -> PathBuf {
     let abs = resolve_path(path);
     fs::canonicalize(&abs).unwrap_or(abs)
 }
 
 impl App {
+    pub(super) fn editor_explorer_width(&self) -> u16 {
+        if !self.explorer.open {
+            return 0;
+        }
+        let explorer_width = (self.terminal_width / 3)
+            .clamp(20, 38)
+            .min(self.terminal_width.saturating_sub(12));
+        if explorer_width >= 14 {
+            explorer_width
+        } else {
+            0
+        }
+    }
+
+    pub(super) fn editor_area_width(&self) -> u16 {
+        self.terminal_width
+            .saturating_sub(self.editor_explorer_width())
+    }
+
+    fn content_window_width_for_gutter(&self, gutter_width: u16) -> usize {
+        self.editor_area_width().saturating_sub(gutter_width).max(1) as usize
+    }
+
     pub(super) fn content_window_width(&self) -> usize {
-        (self
-            .terminal_width
-            .saturating_sub(self.editor_gutter_width()) as usize)
-            .max(1)
+        self.content_window_width_for_gutter(self.editor_gutter_width())
     }
 
     pub(super) fn content_window_height(&self) -> usize {
-        (self.terminal_height.saturating_sub(5) as usize).max(1)
+        (self.terminal_height.saturating_sub(EDITOR_CHROME_ROWS) as usize).max(1)
     }
 
     pub(super) fn maybe_start_lsp(&mut self) {
         if self.documents.is_empty() {
             return;
         }
-        let file_path = self.active_file().file_path.clone();
-        let Some(language_id) = language_id_for_path(&file_path) else {
-            return;
-        };
-        let Some(command) = crate::rust_ide_features_setup::language_server_command(language_id)
-        else {
-            return;
+        let (language_id, command) = {
+            let file_path = &self.active_file().file_path;
+            let Some(language_id) = language_id_for_path(file_path) else {
+                return;
+            };
+            let Some(command) =
+                crate::rust_ide_features_setup::language_server_command(language_id)
+            else {
+                return;
+            };
+            (language_id, command)
         };
         if self
             .lsp_session
@@ -54,12 +84,13 @@ impl App {
         if self.lsp_session.is_some() {
             self.stop_lsp();
         }
-        let session_id = self.next_lsp_session_id.wrapping_add(1).max(1);
-        self.next_lsp_session_id = session_id;
         let Some(ref mut starter) = self.lsp_starter else {
             return;
         };
-        let handle = starter(language_id, &file_path, session_id);
+        let session_id = self.next_lsp_session_id.wrapping_add(1).max(1);
+        self.next_lsp_session_id = session_id;
+        let file_path = &self.documents[self.active_document].file.file_path;
+        let handle = starter(language_id, file_path, session_id);
         self.lsp_session = Some(ActiveLspSession {
             id: session_id,
             command,
@@ -69,8 +100,15 @@ impl App {
 
     pub(super) fn stop_lsp(&mut self) {
         self.reset_active_transient_state();
-        if let Some(mut session) = self.lsp_session.take() {
-            session.handle.shutdown();
+        self.stopping_lsp_threads.retain(|h| !h.is_finished());
+        if let Some(session) = self.lsp_session.take() {
+            let mut handle = session.handle;
+            if let Ok(join_handle) = std::thread::Builder::new()
+                .name("tuixt-lsp-shutdown".to_string())
+                .spawn(move || handle.shutdown())
+            {
+                self.stopping_lsp_threads.push(join_handle);
+            }
         }
         self.to_lsp_tx = None;
         self.server_capabilities = None;
@@ -120,15 +158,16 @@ impl App {
     }
 
     pub(super) fn sync_active_document_size(&mut self) {
-        if self.documents.is_empty() || self.terminal_width < 11 || self.terminal_height < 11 {
+        if self.documents.is_empty()
+            || self.terminal_width < MIN_TERMINAL_SIZE
+            || self.terminal_height < MIN_TERMINAL_SIZE
+        {
             return;
         }
-        let expected_w = self
-            .terminal_width
-            .saturating_sub(self.editor_gutter_width()) as usize;
-        let expected_h = self.terminal_height.saturating_sub(5) as usize;
+        let expected_w = self.content_window_width();
+        let expected_h = self.content_window_height();
         if self.active_view().width != expected_w || self.active_view().height != expected_h {
-            let w = self.terminal_width;
+            let w = self.editor_area_width();
             let h = self.terminal_height;
             self.handle_resize(w, h);
         }
@@ -165,27 +204,18 @@ impl App {
         self.switch_tab(prev);
     }
 
-    fn find_tab_by_identity(&self, identity: &PathBuf) -> Option<usize> {
-        self.documents
-            .iter()
-            .position(|doc| file_identity(&doc.file.file_path) == *identity)
+    fn find_tab_by_identity(&self, identity: &std::path::Path) -> Option<usize> {
+        self.documents.iter().position(|doc| {
+            !doc.file.file_path.is_empty() && file_identity(&doc.file.file_path) == *identity
+        })
     }
 
-    pub(super) fn open_file_in_tab(
-        &mut self,
-        path: &str,
-        create_if_missing: bool,
-    ) -> io::Result<()> {
+    pub(super) fn open_file_in_tab(&mut self, path: &str, mode: OpenMode) -> io::Result<()> {
         if path.trim().is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "no file path specified",
             ));
-        }
-        let identity = file_identity(path);
-        if let Some(existing) = self.find_tab_by_identity(&identity) {
-            self.switch_tab(existing);
-            return Ok(());
         }
         let disk_path = PathBuf::from(path);
         if disk_path.is_dir() {
@@ -194,6 +224,12 @@ impl App {
                 "path is a directory",
             ));
         }
+        let identity = file_identity(path);
+        if let Some(existing) = self.find_tab_by_identity(&identity) {
+            self.switch_tab(existing);
+            return Ok(());
+        }
+        let create_if_missing = matches!(mode, OpenMode::CreateIfMissing);
         let content = match fs::read_to_string(&disk_path) {
             Ok(content) => content,
             Err(err) if err.kind() == io::ErrorKind::NotFound && create_if_missing => String::new(),
@@ -216,11 +252,13 @@ impl App {
             .insert(crate::buffer::Buffer::editable(path.to_string(), &content));
         let doc = {
             let buffer = self.buffers.get(buffer_id).expect("buffer was inserted");
+            let line_count = buffer.tree().get_line_feed_count() + 1;
+            let gutter_width = Self::gutter_width_for_line_count(line_count);
             Document::new(
                 buffer_id,
                 buffer.text(),
                 &content,
-                self.content_window_width(),
+                self.content_window_width_for_gutter(gutter_width),
                 self.content_window_height(),
                 wrap,
                 parser,
@@ -236,12 +274,8 @@ impl App {
         self.documents.push(doc);
         self.active_document = self.documents.len() - 1;
         self.screen = Screen::Editor;
+        self.refresh_content_for_current_visible_window();
         self.sync_active_document_size();
-        if self.active_view().wrap {
-            self.compute_line_starts_with_wrap();
-        } else {
-            self.compute_line_starts_with_no_wrap();
-        }
         self.maybe_start_lsp();
         self.lsp_did_open();
         Ok(())
@@ -258,13 +292,13 @@ impl App {
         }
     }
 
-    pub(super) fn handle_close_tab_confirm_key(&mut self, key: KeyEvent) -> io::Result<()> {
+    pub(super) fn handle_close_tab_confirm_key(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Char('y') => {
                 if let Err(err) = self.save_file() {
                     self.set_lsp_status(format!("Save failed: {err}"), MessageType::Error);
                     self.close_tab_confirm = false;
-                    return Ok(());
+                    return;
                 }
                 self.close_tab_confirm = false;
                 self.close_current_tab();
@@ -278,7 +312,6 @@ impl App {
             }
             _ => {}
         }
-        Ok(())
     }
 
     pub(super) fn close_current_tab(&mut self) {
@@ -348,10 +381,7 @@ mod tests {
             *started.lock().unwrap(),
             vec![("c".to_string(), "main.c".to_string(), 1)]
         );
-        assert_eq!(
-            app.lsp_session.as_ref().map(|s| s.command),
-            Some("clangd")
-        );
+        assert_eq!(app.lsp_session.as_ref().map(|s| s.command), Some("clangd"));
     }
 
     #[test]
@@ -397,9 +427,12 @@ mod tests {
         let c_str = c_path.to_string_lossy().to_string();
         let cpp_str = cpp_path.to_string_lossy().to_string();
 
-        app.open_file_in_tab(&rs_str, false).unwrap();
-        app.open_file_in_tab(&c_str, false).unwrap();
-        app.open_file_in_tab(&cpp_str, false).unwrap();
+        app.open_file_in_tab(&rs_str, OpenMode::ExistingOnly)
+            .unwrap();
+        app.open_file_in_tab(&c_str, OpenMode::ExistingOnly)
+            .unwrap();
+        app.open_file_in_tab(&cpp_str, OpenMode::ExistingOnly)
+            .unwrap();
         assert_eq!(started.lock().unwrap().len(), 2);
         assert_eq!(
             started.lock().unwrap()[0],
@@ -412,17 +445,11 @@ mod tests {
 
         app.switch_tab(0);
         assert_eq!(started.lock().unwrap().len(), 3);
-        assert_eq!(
-            started.lock().unwrap()[2],
-            ("rust".to_string(), rs_str, 3)
-        );
+        assert_eq!(started.lock().unwrap()[2], ("rust".to_string(), rs_str, 3));
 
         app.close_current_tab();
         assert_eq!(started.lock().unwrap().len(), 4);
-        assert_eq!(
-            app.lsp_session.as_ref().map(|s| s.command),
-            Some("clangd")
-        );
+        assert_eq!(app.lsp_session.as_ref().map(|s| s.command), Some("clangd"));
 
         app.close_current_tab();
         app.close_current_tab();
@@ -534,7 +561,7 @@ mod tests {
         let first_id = app.documents[0].buffer_id;
         assert_eq!(app.active_buffer().title(), first.to_string_lossy());
 
-        app.open_file_in_tab(&second.to_string_lossy(), false)
+        app.open_file_in_tab(&second.to_string_lossy(), OpenMode::ExistingOnly)
             .unwrap();
         assert_eq!(app.buffers.len(), 2);
         let second_id = app.documents[1].buffer_id;
@@ -580,7 +607,7 @@ mod tests {
 
         let (_tx, rx) = mpsc::channel();
         let mut app = App::new_init(100, 24, rx);
-        app.open_file_in_tab(&c_path.to_string_lossy(), false)
+        app.open_file_in_tab(&c_path.to_string_lossy(), OpenMode::ExistingOnly)
             .unwrap();
 
         assert!(app.active_file().parser.is_some());
@@ -627,7 +654,7 @@ mod tests {
         assert_token_style(7, "return", style_for_capture("keyword"));
         assert_token_style(7, "+", style_for_capture("operator"));
 
-        app.open_file_in_tab(&h_path.to_string_lossy(), false)
+        app.open_file_in_tab(&h_path.to_string_lossy(), OpenMode::ExistingOnly)
             .unwrap();
         assert!(app.active_file().syntax_tree.is_some());
         let header_lines = app.get_display_content();
@@ -639,5 +666,198 @@ mod tests {
         }));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_file_in_tab_with_nowrap_and_changing_gutter_width_does_not_panic() {
+        let dir = std::env::temp_dir().join(format!(
+            "tuixt-nowrap-gutter-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let small1 = dir.join("small1.txt");
+        let large = dir.join("large.txt");
+        let small2 = dir.join("small2.txt");
+
+        let small_content = "line 1\nline 2\nline 3\n";
+        let mut large_content = String::new();
+        for i in 1..=1200 {
+            use std::fmt::Write as _;
+            let _ = writeln!(large_content, "line {i}");
+        }
+        std::fs::write(&small1, small_content).unwrap();
+        std::fs::write(&large, &large_content).unwrap();
+        std::fs::write(&small2, "short a\nshort b\n").unwrap();
+
+        let (_tx, rx) = mpsc::channel();
+        let mut app = App::new(
+            small_content,
+            80,
+            24,
+            false,
+            None,
+            small1.to_string_lossy().to_string(),
+            None,
+            None,
+            rx,
+        );
+        app.compute_line_starts_with_no_wrap();
+        assert!(!app.active_view().wrap);
+        assert_eq!(app.editor_gutter_width(), 5);
+
+        // <1000 lines -> >=1000 lines with wrap == false (gutter grows 5 -> 6).
+        app.open_file_in_tab(&large.to_string_lossy(), OpenMode::ExistingOnly)
+            .unwrap();
+        assert!(!app.active_view().wrap);
+        assert_eq!(app.editor_gutter_width(), 6);
+        assert_eq!(app.active_view().width, (app.terminal_width - 6) as usize);
+        assert!(!app.active_viewport().render_lines.is_empty());
+        assert!(!app.get_display_content().is_empty());
+
+        // >=1000 lines -> <1000 lines with wrap == false (gutter shrinks 6 -> 5).
+        app.open_file_in_tab(&small2.to_string_lossy(), OpenMode::ExistingOnly)
+            .unwrap();
+        assert!(!app.active_view().wrap);
+        assert_eq!(app.editor_gutter_width(), 5);
+        assert_eq!(app.active_view().width, (app.terminal_width - 5) as usize);
+        assert!(!app.active_viewport().render_lines.is_empty());
+        assert!(!app.get_display_content().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_active_document_size_converges_on_narrow_terminal_and_tracks_explorer() {
+        let (_tx, rx) = mpsc::channel();
+        let mut app = App::new(
+            "hello world this is a long line for sizing checks\nsecond line\n",
+            95,
+            19,
+            true,
+            None,
+            "sizing.txt".to_string(),
+            None,
+            None,
+            rx,
+        );
+        app.refresh_content_for_current_visible_window();
+        assert_eq!(app.terminal_width, 100);
+        assert_eq!(app.terminal_height, 24);
+        assert_eq!(app.editor_gutter_width(), 5);
+        assert_eq!(app.active_view().width, 95);
+
+        // Opening the explorer shrinks the editor width by explorer_width (33 at width 100).
+        app.explorer.open = true;
+        assert_eq!(app.editor_explorer_width(), 33);
+        app.sync_active_document_size();
+        assert_eq!(app.active_view().width, 100 - 33 - 5);
+        assert_eq!(app.active_view().width, app.content_window_width());
+        // Calling sync again must converge immediately without changing state.
+        let render_len_open = app.active_viewport().render_lines.len();
+        app.sync_active_document_size();
+        assert_eq!(app.active_view().width, 100 - 33 - 5);
+        assert_eq!(app.active_viewport().render_lines.len(), render_len_open);
+
+        // Explorer threshold: at terminal_width == 26 explorer is 14 cols; at 25 it collapses to 0.
+        app.terminal_width = 26;
+        assert_eq!(app.editor_explorer_width(), 14);
+        app.sync_active_document_size();
+        assert_eq!(app.active_view().width, 26 - 14 - 5);
+
+        app.terminal_width = 25;
+        assert_eq!(app.editor_explorer_width(), 0);
+        app.sync_active_document_size();
+        assert_eq!(app.active_view().width, 25 - 5);
+
+        // Closing the explorer restores full terminal width minus gutter.
+        app.terminal_width = 100;
+        app.explorer.open = false;
+        assert_eq!(app.editor_explorer_width(), 0);
+        app.sync_active_document_size();
+        assert_eq!(app.active_view().width, 95);
+
+        // Narrow terminal where terminal_width <= gutter_width clamps expected width to 1
+        // (matching handle_resize's .max(1)) and converges cleanly without repeated resizes.
+        app.terminal_width = 11;
+        assert_eq!(app.content_window_width_for_gutter(11), 1);
+        assert_eq!(app.content_window_width_for_gutter(12), 1);
+        app.sync_active_document_size();
+        assert_eq!(app.active_view().width, 11 - 5);
+        assert_eq!(app.active_view().width, app.content_window_width());
+        let expected_after_first = app.active_view().width;
+        app.sync_active_document_size();
+        assert_eq!(app.active_view().width, expected_after_first);
+
+        // Below minimum drawable width (terminal_width <= gutter_width == 5):
+        // content_window_width stays >= 1 and sync_active_document_size is a safe no-op.
+        app.terminal_width = 5;
+        assert_eq!(app.content_window_width(), 1);
+        app.sync_active_document_size();
+        assert_eq!(app.active_view().width, expected_after_first);
+    }
+
+    #[test]
+    fn open_file_in_tab_keeps_wrap_lazy_for_large_single_line_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "tuixt-lazy-wrap-open-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("minified.txt");
+        // Single 200 KB line (~2,600+ wrapped visual rows at width 75).
+        let single_line = "word ".repeat(40_000);
+        std::fs::write(&path, &single_line).unwrap();
+
+        let (_tx, rx) = mpsc::channel();
+        let mut app = App::new_init(80, 24, rx);
+        app.open_file_in_tab(&path.to_string_lossy(), OpenMode::ExistingOnly)
+            .unwrap();
+
+        assert!(app.active_view().wrap);
+        let height = app.active_view().height;
+        assert_eq!(height, 19);
+        let render_len = app.active_viewport().render_lines.len();
+        assert!(
+            render_len >= height && render_len <= height + 2,
+            "expected lazy wrapped render_lines near height + 1 ({}), got {render_len}",
+            height + 1
+        );
+        assert!(app.active_viewport().has_pending_wrap_content(true));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_file_in_tab_dot_with_unnamed_tab_rejects_directory() {
+        let (_tx, rx) = mpsc::channel();
+        let mut app = App::new(
+            "scratch\n",
+            80,
+            24,
+            true,
+            None,
+            String::new(),
+            None,
+            None,
+            rx,
+        );
+        let cwd_identity = file_identity(".");
+        assert_eq!(app.find_tab_by_identity(&cwd_identity), None);
+
+        let err = app
+            .open_file_in_tab(".", OpenMode::ExistingOnly)
+            .expect_err("opening '.' must return a directory error");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(err.to_string(), "path is a directory");
+        assert_eq!(app.documents.len(), 1);
+        assert!(app.active_file().file_path.is_empty());
     }
 }

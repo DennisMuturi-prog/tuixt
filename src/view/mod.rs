@@ -2,6 +2,7 @@ use std::{cmp::min, ops::Range};
 
 use unicode_segmentation::UnicodeSegmentation;
 
+pub use crate::text::SearchDirection;
 use crate::text::{TextSource, fast_str_width};
 
 pub mod keymap;
@@ -32,7 +33,7 @@ pub struct Cursor {
 
 /// Cursor + viewport state for a buffer view. This is independent of file,
 /// LSP and editing concerns so any text source can use it.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BufferView {
     pub cursor: Cursor,
     pub top_line: usize,
@@ -69,14 +70,17 @@ impl BufferView {
         self.height = height.max(1);
     }
 
+    #[must_use]
     pub fn layout(&self, text: &dyn TextSource) -> LineLayout {
         LineLayout::compute(text, self.width, self.wrap)
     }
 
+    #[must_use]
     pub fn cursor_line_index(&self, layout: &LineLayout) -> usize {
         layout.line_index_for_offset(self.cursor.index)
     }
 
+    #[must_use]
     pub fn cursor_col_in_line(&self, text: &dyn TextSource, line: &RenderLine) -> usize {
         let start = line.start;
         let end = self.cursor.index.clamp(start, line.content_end());
@@ -88,82 +92,60 @@ impl BufferView {
         fast_str_width(&before)
     }
 
+    #[must_use]
     pub fn cursor_display_pos(&self, text: &dyn TextSource) -> (usize, usize) {
         let layout = self.layout(text);
         let line_idx = self.cursor_line_index(&layout);
-        let line = &layout.lines[line_idx];
+        let Some(line) = layout.lines.get(line_idx) else {
+            return (0, 0);
+        };
         (line_idx, self.cursor_col_in_line(text, line))
     }
 
     pub fn apply_motion(&mut self, text: &dyn TextSource, motion: Motion, count: usize) {
-        motion::apply_motion(self, text, motion, count.max(1));
-        self.ensure_visible(text);
+        if let Some(layout) = motion::apply_motion(self, text, motion, count.max(1)) {
+            self.ensure_visible_with_layout(text, &layout);
+        } else {
+            self.ensure_visible(text);
+        }
     }
 
     pub fn ensure_visible(&mut self, text: &dyn TextSource) {
         let layout = self.layout(text);
-        let lines_len = layout.lines.len().max(1);
-        let line_idx = self.cursor_line_index(&layout).min(lines_len - 1);
-        let line = &layout.lines[line_idx];
-        let col = self.cursor_col_in_line(text, line);
-
-        if self.height == 0 {
-            self.height = 1;
-        }
-        if line_idx < self.top_line {
-            self.top_line = line_idx;
-        } else if line_idx >= self.top_line + self.height {
-            self.top_line = line_idx + 1 - self.height;
-        }
-        let max_top = lines_len.saturating_sub(self.height);
-        self.top_line = self.top_line.min(max_top);
-
-        if self.wrap {
-            self.left_col = 0;
-        } else {
-            let width = self.width.max(1);
-            if col < self.left_col {
-                self.left_col = col;
-            } else if col >= self.left_col + width {
-                self.left_col = col + 1 - width;
-            }
-        }
+        self.ensure_visible_with_layout(text, &layout);
     }
 
     pub fn clamp_cursor(&mut self, text: &dyn TextSource) {
         let len = text.len();
-        self.cursor.index = self.cursor.index.min(len);
         if len == 0 {
             self.cursor.index = 0;
             self.cursor.col_hint = 0;
+            if let Some(anchor) = self.visual_anchor.as_mut() {
+                *anchor = 0;
+            }
             return;
         }
         let layout = self.layout(text);
-        let idx = layout.line_index_for_offset(self.cursor.index);
-        let line = &layout.lines[idx];
-        if self.cursor.index != line.start
-            && (self.cursor.index >= line.content_end() || self.cursor.index < line.start)
-        {
-            self.cursor.index = line.content_end().saturating_sub(1);
-            // Snap to a grapheme boundary within the line.
-            let mut content = String::new();
-            text.copy_range(line.start, line.content_end(), &mut content);
-            let rel = self.cursor.index.saturating_sub(line.start);
-            let clamped_rel = content
-                .grapheme_indices(true)
-                .map(|(i, _)| i)
-                .take_while(|i| *i <= rel)
-                .last()
-                .unwrap_or(0);
-            self.cursor.index = line.start + clamped_rel;
+        self.cursor.index = snap_offset_in_layout(text, &layout, self.cursor.index);
+        if let Some(anchor) = self.visual_anchor.as_mut() {
+            *anchor = snap_offset_in_layout(text, &layout, *anchor);
         }
-        self.cursor.col_hint = self.cursor_col_in_line(text, line);
+        let idx = layout.line_index_for_offset(self.cursor.index);
+        self.cursor.col_hint = layout
+            .lines
+            .get(idx)
+            .map_or(0, |line| self.cursor_col_in_line(text, line));
     }
 
     /// Move the cursor to the next/previous occurrence of `query`, wrapping
-    /// around the buffer. Returns true if a match was found.
-    pub fn search(&mut self, text: &dyn TextSource, query: &str, forward: bool) -> bool {
-        let Some(idx) = text.find_wrapped(query, self.cursor.index, forward) else {
+    /// around the buffer. Returns `true` if a match was found.
+    pub fn search(
+        &mut self,
+        text: &dyn TextSource,
+        query: &str,
+        direction: SearchDirection,
+    ) -> bool {
+        let Some(idx) = text.find_wrapped(query, self.cursor.index, direction) else {
             return false;
         };
         self.cursor.index = idx;
@@ -174,24 +156,56 @@ impl BufferView {
     fn view_after_search(&mut self, text: &dyn TextSource) {
         let layout = self.layout(text);
         let line_idx = self.cursor_line_index(&layout);
-        let line = layout.lines[line_idx];
-        self.cursor.col_hint = self.cursor_col_in_line(text, &line);
+        if let Some(line) = layout.lines.get(line_idx) {
+            self.cursor.col_hint = self.cursor_col_in_line(text, line);
+        } else {
+            self.cursor.col_hint = 0;
+        }
         self.ensure_visible_with_layout(text, &layout);
     }
 
-    pub fn ensure_visible_with_layout(&mut self, text: &dyn TextSource, layout: &LineLayout) {
-        let lines_len = layout.lines.len().max(1);
-        let line_idx = self.cursor_line_index(layout).min(lines_len - 1);
-        let line = &layout.lines[line_idx];
-        let col = self.cursor_col_in_line(text, line);
+    fn cursor_grapheme_width(&self, text: &dyn TextSource, line: &RenderLine) -> usize {
+        let pos = self.cursor.index.clamp(line.start, line.content_end());
+        let limit = line.content_end();
+        if pos >= limit {
+            return 1;
+        }
+        let mut suffix = String::new();
+        let mut window = 64usize;
+        let width = loop {
+            let copy_end = pos.saturating_add(window).min(limit);
+            suffix.clear();
+            text.copy_range(pos, copy_end, &mut suffix);
+            let mut graphemes = suffix.graphemes(true);
+            let first = graphemes.next();
+            if copy_end >= limit || graphemes.next().is_some() {
+                break first.map(fast_str_width).unwrap_or(1);
+            }
+            window = window.saturating_mul(2);
+        };
+        width.max(1)
+    }
 
+    pub fn ensure_visible_with_layout(&mut self, text: &dyn TextSource, layout: &LineLayout) {
         if self.height == 0 {
             self.height = 1;
         }
+        if layout.lines.is_empty() {
+            self.top_line = 0;
+            self.left_col = 0;
+            return;
+        }
+        let lines_len = layout.lines.len();
+        let line_idx = self.cursor_line_index(layout).min(lines_len - 1);
+        let Some(line) = layout.lines.get(line_idx) else {
+            return;
+        };
+        let col = self.cursor_col_in_line(text, line);
+
         if line_idx < self.top_line {
             self.top_line = line_idx;
-        } else if line_idx >= self.top_line + self.height {
-            self.top_line = line_idx + 1 - self.height;
+        } else if line_idx >= self.top_line.saturating_add(self.height) {
+            self.top_line = line_idx.saturating_add(1).saturating_sub(self.height);
         }
         let max_top = lines_len.saturating_sub(self.height);
         self.top_line = self.top_line.min(max_top);
@@ -200,37 +214,214 @@ impl BufferView {
             self.left_col = 0;
         } else {
             let width = self.width.max(1);
+            let grapheme_w = self.cursor_grapheme_width(text, line);
             if col < self.left_col {
                 self.left_col = col;
-            } else if col >= self.left_col + width {
-                self.left_col = col + 1 - width;
+            } else if col.saturating_add(grapheme_w) > self.left_col.saturating_add(width) {
+                if grapheme_w > width {
+                    self.left_col = col;
+                } else {
+                    self.left_col = col.saturating_add(grapheme_w).saturating_sub(width);
+                }
             }
         }
     }
 
+    #[must_use]
     pub fn selection_range(&self, text: &dyn TextSource) -> Option<Range<usize>> {
         if self.mode != ViewMode::Visual {
             return None;
         }
         let anchor = self.visual_anchor?;
         let len = text.len();
-        let start = min(anchor, self.cursor.index).min(len);
-        let end = anchor.max(self.cursor.index).min(len);
+        let start = snap_offset_to_char_boundary(text, min(anchor, self.cursor.index).min(len));
+        let end = snap_offset_to_char_boundary(text, anchor.max(self.cursor.index).min(len));
+        if end >= len {
+            return (start < len).then_some(start..len);
+        }
+        let (end_line, _) = text.line_and_offset_at(end);
+        let line_content_end =
+            snap_offset_to_char_boundary(text, text.line_content_end(end_line).min(len));
+        let limit = if end < line_content_end {
+            line_content_end
+        } else {
+            snap_offset_to_char_boundary(text, text.line_end(end_line).min(len))
+        };
         let mut suffix = String::new();
-        text.copy_range(end, end.saturating_add(64).min(len), &mut suffix);
-        let end_inclusive = suffix
-            .graphemes(true)
-            .next()
-            .map(|g| end + g.len())
-            .unwrap_or(end);
+        let mut window = 64usize;
+        let end_inclusive = loop {
+            let copy_end =
+                snap_offset_to_char_boundary(text, end.saturating_add(window).min(limit));
+            if copy_end <= end {
+                break end;
+            }
+            suffix.clear();
+            text.copy_range(end, copy_end, &mut suffix);
+            let mut graphemes = suffix.graphemes(true);
+            let first_len = graphemes.next().map(str::len).unwrap_or(0);
+            if copy_end >= limit || graphemes.next().is_some() {
+                break end.saturating_add(first_len).min(limit);
+            }
+            window = window.saturating_mul(2);
+        };
         (start < end_inclusive).then_some(start..end_inclusive)
     }
 }
 
+fn snap_offset_to_char_boundary(text: &dyn TextSource, offset: usize) -> usize {
+    let len = text.len();
+    let mut pos = offset.min(len);
+    while pos > 0 && pos < len {
+        let Some(&byte) = text.chunk_at(pos).first() else {
+            break;
+        };
+        if (byte & 0xC0) != 0x80 {
+            break;
+        }
+        pos -= 1;
+    }
+    pos
+}
+
+fn snap_offset_in_layout(text: &dyn TextSource, layout: &LineLayout, offset: usize) -> usize {
+    let len = text.len();
+    if len == 0 {
+        return 0;
+    }
+    let clamped = offset.min(len);
+    let idx = layout.line_index_for_offset(clamped);
+    let line = &layout.lines[idx];
+    if line.content_len == 0 || clamped <= line.start {
+        return line.start;
+    }
+    let mut content = String::with_capacity(line.content_len);
+    text.copy_range(line.start, line.content_end(), &mut content);
+    if content.is_empty() {
+        return line.start;
+    }
+    let rel = if clamped >= line.content_end() {
+        content.len().saturating_sub(1)
+    } else {
+        clamped - line.start
+    };
+    let rel = content.floor_char_boundary(rel.min(content.len()));
+    let snapped_rel = content
+        .grapheme_indices(true)
+        .map(|(i, _)| i)
+        .take_while(|i| *i <= rel)
+        .last()
+        .unwrap_or(0);
+    line.start + snapped_rel
+}
+
+#[must_use]
 pub fn first_nonblank_in_range(content: &str, base: usize) -> usize {
     content
         .grapheme_indices(true)
         .find(|(_, grapheme)| !grapheme.chars().all(char::is_whitespace))
         .map(|(idx, _)| base + idx)
         .unwrap_or(base)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::text::ReadOnlyText;
+
+    #[test]
+    fn clamp_cursor_snaps_interior_utf8_and_visual_anchor() {
+        let text = ReadOnlyText::new("a漢e\u{0301}b");
+        let mut view = BufferView::new(20, 5, false);
+        // Byte 2 is inside 3-byte '漢' (bytes 1..4).
+        view.cursor.index = 2;
+        // Byte 5 is inside grapheme "e\u{0301}" (bytes 4..7, at '\u{0301}').
+        view.visual_anchor = Some(5);
+        view.clamp_cursor(&text);
+        assert_eq!(view.cursor.index, 1);
+        assert_eq!(view.visual_anchor, Some(4));
+
+        // Out-of-bounds anchor and cursor clamp to last grapheme start ('b' at byte 7).
+        view.cursor.index = 999;
+        view.visual_anchor = Some(999);
+        view.clamp_cursor(&text);
+        assert_eq!(view.cursor.index, 7);
+        assert_eq!(view.visual_anchor, Some(7));
+
+        // Empty text clamps both cursor and visual_anchor to 0.
+        let empty = ReadOnlyText::new("");
+        view.clamp_cursor(&empty);
+        assert_eq!(view.cursor.index, 0);
+        assert_eq!(view.visual_anchor, Some(0));
+    }
+
+    #[test]
+    fn ensure_visible_scrolls_wide_cjk_char_fully_into_view() {
+        let text = ReadOnlyText::new("aaa漢");
+        let mut view = BufferView::new(4, 2, false);
+        view.cursor.index = 3; // '漢' at display col 3, width 2 -> occupies cols 3..5
+        view.ensure_visible(&text);
+        assert_eq!(view.left_col, 1);
+
+        // When viewport is narrower than the grapheme (width = 1, grapheme_w = 2),
+        // clamp left_col to the character's starting column rather than overshooting.
+        let mut narrow = BufferView::new(1, 2, false);
+        narrow.cursor.index = 3;
+        narrow.ensure_visible(&text);
+        assert_eq!(narrow.left_col, 3);
+    }
+
+    #[test]
+    fn selection_range_handles_graphemes_longer_than_64_bytes() {
+        // 'e' (1 byte) + 40 combining acute accents (80 bytes) = 81-byte single grapheme.
+        let mut s = String::from("e");
+        for _ in 0..40 {
+            s.push('\u{0301}');
+        }
+        let grapheme_len = s.len();
+        s.push('z');
+        let text = ReadOnlyText::new(s);
+        let mut view = BufferView::new(40, 2, false);
+        view.mode = ViewMode::Visual;
+        view.visual_anchor = Some(0);
+        view.cursor.index = 0;
+        assert_eq!(view.selection_range(&text), Some(0..grapheme_len));
+    }
+
+    #[test]
+    fn ensure_visible_with_layout_handles_empty_layout() {
+        let text = ReadOnlyText::new("");
+        let empty_layout = LineLayout {
+            lines: Vec::new(),
+            width: 20,
+            wrap: true,
+        };
+        let mut view = BufferView::new(20, 0, false);
+        view.top_line = 5;
+        view.left_col = 3;
+        view.ensure_visible_with_layout(&text, &empty_layout);
+        assert_eq!(view.top_line, 0);
+        assert_eq!(view.left_col, 0);
+        assert_eq!(view.height, 1);
+    }
+
+    #[test]
+    fn selection_range_snaps_mid_utf8_and_clamps_near_eof() {
+        let text = ReadOnlyText::new("a漢b");
+        let mut view = BufferView::new(20, 5, false);
+        view.mode = ViewMode::Visual;
+        // Mid-UTF-8 bytes inside 3-byte '漢' (bytes 1..4)
+        view.visual_anchor = Some(2);
+        view.cursor.index = 3;
+        assert_eq!(view.selection_range(&text), Some(1..4));
+
+        // Near EOF / past EOF clamps cleanly to text.len()
+        view.visual_anchor = Some(2);
+        view.cursor.index = 999;
+        assert_eq!(view.selection_range(&text), Some(1..text.len()));
+
+        // Both at EOF yields None
+        view.visual_anchor = Some(text.len());
+        view.cursor.index = 999;
+        assert_eq!(view.selection_range(&text), None);
+    }
 }

@@ -5,6 +5,8 @@ use std::{
     rc::Rc,
 };
 
+use crate::text::{SearchDirection, TextSource, find_wrapped_in_str};
+
 #[derive(Debug)]
 pub struct PieceTree {
     original: String,
@@ -20,6 +22,7 @@ pub struct PieceTree {
     add_compaction_threshold: usize,
     batch_edit_depth: usize,
     batch_undo_journal: Vec<UndoJournalOp>,
+    batch_redo_journal: Vec<RedoJournalOp>,
 }
 
 #[derive(Debug)]
@@ -27,6 +30,14 @@ enum UndoJournalOp {
     PushedBack,
     PoppedFront(Option<Rc<Node>>),
     PoppedBack(Option<Rc<Node>>),
+}
+
+#[derive(Debug)]
+enum RedoJournalOp {
+    PushedBack,
+    PoppedFront(Option<Rc<Node>>),
+    PoppedBack(Option<Rc<Node>>),
+    Cleared(VecDeque<Option<Rc<Node>>>),
 }
 impl Default for PieceTree {
     fn default() -> Self {
@@ -53,6 +64,7 @@ impl PieceTree {
                 add_compaction_threshold: MAX_ADD_BUFFER_BYTES,
                 batch_edit_depth: 0,
                 batch_undo_journal: Vec::new(),
+                batch_redo_journal: Vec::new(),
             }
         } else {
             let mut original_line_starts =
@@ -91,10 +103,52 @@ impl PieceTree {
                 add_compaction_threshold: MAX_ADD_BUFFER_BYTES,
                 batch_edit_depth: 0,
                 batch_undo_journal: Vec::new(),
+                batch_redo_journal: Vec::new(),
                 original_line_starts,
                 add_line_starts: vec![0],
             }
         }
+    }
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.get_tree_len()
+    }
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    #[must_use]
+    pub fn floor_char_boundary(&self, offset: usize) -> usize {
+        let len = self.len();
+        let mut pos = offset.min(len);
+        if pos == 0 || pos == len {
+            return pos;
+        }
+        while pos > 0 {
+            let Some(&b) = self.get_bytes_starting_at(pos).first() else {
+                break;
+            };
+            if (b & 0xC0) != 0x80 {
+                break;
+            }
+            pos -= 1;
+        }
+        pos
+    }
+    #[must_use]
+    pub fn ceil_char_boundary(&self, offset: usize) -> usize {
+        let len = self.len();
+        let mut pos = offset.min(len);
+        while pos < len {
+            let Some(&b) = self.get_bytes_starting_at(pos).first() else {
+                break;
+            };
+            if (b & 0xC0) != 0x80 {
+                break;
+            }
+            pos += 1;
+        }
+        pos
     }
     pub fn get_tree_len(&self) -> usize {
         match self.root.as_ref() {
@@ -181,9 +235,12 @@ impl PieceTree {
         let piece_end = piece_start + (offset_in_node + 1).min(current_node.length);
         &buffer.as_bytes()[piece_start..piece_end]
     }
-    /// If the entire document lives in a single piece, returns it directly as `&str`.
+    /// If the entire document lives in a single piece (or is empty), returns it directly as `&str`.
+    #[must_use]
     pub fn as_contiguous_str(&self) -> Option<&str> {
-        let root = self.root.as_ref()?;
+        let Some(root) = self.root.as_ref() else {
+            return Some("");
+        };
         let black_leaf = self.black_leaf.deref();
         if std::ptr::eq(root.left.as_ref()?.deref(), black_leaf)
             && std::ptr::eq(root.right.as_ref()?.deref(), black_leaf)
@@ -249,8 +306,9 @@ impl PieceTree {
         (total_lines, self.get_start_offset_of_a_line(total_lines))
     }
     /// Computes the UTF-16 code unit count of the range `start..end` without allocating.
+    #[must_use]
     pub fn utf16_len_in_range(&self, start: usize, end: usize) -> u32 {
-        let len = self.get_tree_len();
+        let len = self.len();
         let mut pos = start.min(len);
         let end = end.min(len);
         let mut utf16 = 0u32;
@@ -262,48 +320,70 @@ impl PieceTree {
             let take = chunk.len().min(end - pos);
             let slice = &chunk[..take];
             if slice.is_ascii() {
-                utf16 += take as u32;
-            } else if let Ok(s) = std::str::from_utf8(slice) {
-                utf16 += s.encode_utf16().count() as u32;
+                utf16 = utf16.saturating_add(u32::try_from(take).unwrap_or(u32::MAX));
             } else {
-                // Fallback if `end` landed mid-char (should not happen for valid UTF-8 offsets)
-                let valid_end = (0..=take)
-                    .rev()
-                    .find(|&i| std::str::from_utf8(&slice[..i]).is_ok())
-                    .unwrap_or(0);
-                if let Ok(s) = std::str::from_utf8(&slice[..valid_end]) {
-                    utf16 += s.encode_utf16().count() as u32;
+                let mut rest = slice;
+                while !rest.is_empty() {
+                    match std::str::from_utf8(rest) {
+                        Ok(s) => {
+                            let count = u32::try_from(s.encode_utf16().count()).unwrap_or(u32::MAX);
+                            utf16 = utf16.saturating_add(count);
+                            break;
+                        }
+                        Err(err) => {
+                            let valid = err.valid_up_to();
+                            if valid > 0 {
+                                if let Ok(s) = std::str::from_utf8(&rest[..valid]) {
+                                    let count =
+                                        u32::try_from(s.encode_utf16().count()).unwrap_or(u32::MAX);
+                                    utf16 = utf16.saturating_add(count);
+                                }
+                                rest = &rest[valid..];
+                            } else {
+                                let skip =
+                                    err.error_len().unwrap_or(rest.len()).min(rest.len()).max(1);
+                                rest = &rest[skip..];
+                            }
+                        }
+                    }
                 }
-                break;
             }
             pos += take;
         }
         utf16
     }
     /// Converts a UTF-16 column on `line` to a document byte offset without allocating.
+    #[must_use]
     pub fn utf16_col_to_byte_offset(&self, line: usize, target_utf16: u32) -> usize {
-        let total_lines = self.get_line_feed_count() + 1;
+        let total_lines = self.get_line_feed_count().saturating_add(1);
         if line >= total_lines {
-            return self.get_tree_len();
+            return self.len();
         }
         let line_start = self.get_start_offset_of_a_line(line);
-        let line_end = if line + 1 < total_lines {
-            self.get_start_offset_of_a_line(line + 1)
-        } else {
-            self.get_tree_len()
-        };
-        let mut content_end = line_end;
-        if content_end > line_start && self.get_bytes_starting_at(content_end - 1).first() == Some(&b'\n') {
-            content_end -= 1;
-            if content_end > line_start && self.get_bytes_starting_at(content_end - 1).first() == Some(&b'\r') {
+        let mut content_end = TextSource::line_end(self, line);
+        // Strip only `\n` or `\r\n` terminators; standalone trailing `\r` is ordinary content.
+        if content_end > line_start {
+            let tail = self.get_bytes_ending_at(content_end);
+            if tail.last() == Some(&b'\n') {
                 content_end -= 1;
+                if content_end > line_start {
+                    let prev = if tail.len() >= 2 {
+                        tail.get(tail.len() - 2).copied()
+                    } else {
+                        self.get_bytes_ending_at(content_end).last().copied()
+                    };
+                    if prev == Some(b'\r') {
+                        content_end -= 1;
+                    }
+                }
             }
-        } else if content_end > line_start && self.get_bytes_starting_at(content_end - 1).first() == Some(&b'\r') {
-            content_end -= 1;
         }
         let mut pos = line_start;
         let mut utf16 = 0u32;
         while pos < content_end {
+            if utf16 >= target_utf16 {
+                return pos;
+            }
             let chunk = self.get_bytes_starting_at(pos);
             if chunk.is_empty() {
                 break;
@@ -311,18 +391,18 @@ impl PieceTree {
             let take = chunk.len().min(content_end - pos);
             let slice = &chunk[..take];
             if slice.is_ascii() {
-                let rem = (target_utf16 - utf16) as usize;
+                let rem = usize::try_from(target_utf16.saturating_sub(utf16)).unwrap_or(usize::MAX);
                 if rem <= take {
                     return pos + rem;
                 }
-                utf16 += take as u32;
+                utf16 = utf16.saturating_add(u32::try_from(take).unwrap_or(u32::MAX));
                 pos += take;
             } else if let Ok(s) = std::str::from_utf8(slice) {
                 for (byte_idx, ch) in s.char_indices() {
                     if utf16 >= target_utf16 {
                         return pos + byte_idx;
                     }
-                    utf16 += ch.len_utf16() as u32;
+                    utf16 = utf16.saturating_add(u32::try_from(ch.len_utf16()).unwrap_or(u32::MAX));
                 }
                 pos += take;
             } else {
@@ -333,61 +413,43 @@ impl PieceTree {
     }
     /// Searches for `query` forward or backward from `cursor_offset`, wrapping around
     /// the document, without copying the entire document into a `String`.
-    pub fn find_wrapped(&self, query: &str, cursor_offset: usize, forward: bool) -> Option<usize> {
-        let len = self.get_tree_len();
+    #[must_use]
+    pub fn find_wrapped(
+        &self,
+        query: &str,
+        cursor_offset: usize,
+        direction: SearchDirection,
+    ) -> Option<usize> {
+        let len = self.len();
         if query.is_empty() || len == 0 {
             return None;
         }
         if let Some(whole) = self.as_contiguous_str() {
-            let mut from = cursor_offset.min(len);
-            if forward {
-                from = from.saturating_add(1).min(len);
-                while from < len && !whole.is_char_boundary(from) {
-                    from += 1;
-                }
-                return whole[from..]
-                    .find(query)
-                    .map(|idx| from + idx)
-                    .or_else(|| whole.find(query));
-            } else {
-                while from > 0 && !whole.is_char_boundary(from) {
-                    from -= 1;
-                }
-                return whole[..from]
-                    .rfind(query)
-                    .or_else(|| whole.rfind(query));
-            }
+            return find_wrapped_in_str(whole, query, cursor_offset, direction);
         }
         let qlen = query.len();
         let qbytes = query.as_bytes();
-        let mut from = cursor_offset.min(len);
-        if forward {
-            from = from.saturating_add(1).min(len);
-            // Snap `from` forward to a UTF-8 char boundary.
-            while from < len {
-                let b = self.get_bytes_starting_at(from).first().copied().unwrap_or(0);
-                if (b & 0xC0) != 0x80 {
-                    break;
+        match direction {
+            SearchDirection::Forward => {
+                let from =
+                    self.ceil_char_boundary(cursor_offset.min(len).saturating_add(1).min(len));
+                if let Some(found) = self.find_forward_in_range(qbytes, from, len) {
+                    return Some(found);
                 }
-                from += 1;
+                let wrap_end = from.saturating_add(qlen.saturating_sub(1)).min(len);
+                self.find_forward_in_range(qbytes, 0, wrap_end)
             }
-            if let Some(found) = self.find_forward_in_range(qbytes, from, len) {
-                return Some(found);
-            }
-            let wrap_end = (from + qlen.saturating_sub(1)).min(len);
-            self.find_forward_in_range(qbytes, 0, wrap_end)
-        } else {
-            while from > 0 {
-                let b = self.get_bytes_starting_at(from).first().copied().unwrap_or(0);
-                if (b & 0xC0) != 0x80 {
-                    break;
+            SearchDirection::Backward => {
+                let from = self.floor_char_boundary(cursor_offset.min(len));
+                if from > 0 {
+                    let limit = self
+                        .floor_char_boundary(from.saturating_add(qlen.saturating_sub(1)).min(len));
+                    if let Some(found) = self.find_backward_in_range(qbytes, 0, limit) {
+                        return Some(found);
+                    }
                 }
-                from -= 1;
+                self.find_backward_in_range(qbytes, 0, len)
             }
-            if let Some(found) = self.find_backward_in_range(qbytes, 0, from) {
-                return Some(found);
-            }
-            self.find_backward_in_range(qbytes, 0, len)
         }
     }
     fn find_forward_in_range(&self, needle: &[u8], start: usize, end: usize) -> Option<usize> {
@@ -812,13 +874,12 @@ impl PieceTree {
         }
     }
     fn push_undo(&mut self, node: Option<Rc<Node>>) {
-        if self.undo_stack.len() >= MAX_UNDO_HISTORY {
-            if let Some(evicted) = self.undo_stack.pop_front()
-                && self.batch_edit_depth > 0
-            {
-                self.batch_undo_journal
-                    .push(UndoJournalOp::PoppedFront(evicted));
-            }
+        if self.undo_stack.len() >= MAX_UNDO_HISTORY
+            && let Some(evicted) = self.undo_stack.pop_front()
+            && self.batch_edit_depth > 0
+        {
+            self.batch_undo_journal
+                .push(UndoJournalOp::PoppedFront(evicted));
         }
         self.undo_stack.push_back(node);
         if self.batch_edit_depth > 0 {
@@ -826,10 +887,72 @@ impl PieceTree {
         }
     }
     fn push_redo(&mut self, node: Option<Rc<Node>>) {
-        if self.redo_stack.len() >= MAX_UNDO_HISTORY {
-            self.redo_stack.pop_front();
+        if self.redo_stack.len() >= MAX_UNDO_HISTORY
+            && let Some(evicted) = self.redo_stack.pop_front()
+            && self.batch_edit_depth > 0
+        {
+            self.batch_redo_journal
+                .push(RedoJournalOp::PoppedFront(evicted));
         }
         self.redo_stack.push_back(node);
+        if self.batch_edit_depth > 0 {
+            self.batch_redo_journal.push(RedoJournalOp::PushedBack);
+        }
+    }
+    fn clear_redo(&mut self) {
+        if self.redo_stack.is_empty() {
+            return;
+        }
+        if self.batch_edit_depth > 0 {
+            let cleared = std::mem::take(&mut self.redo_stack);
+            self.batch_redo_journal
+                .push(RedoJournalOp::Cleared(cleared));
+        } else {
+            self.redo_stack.clear();
+        }
+    }
+    fn rewind_batch_journals(&mut self, saved_undo_len: usize, saved_redo_len: usize) {
+        while self.batch_undo_journal.len() > saved_undo_len
+            && let Some(op) = self.batch_undo_journal.pop()
+        {
+            match op {
+                UndoJournalOp::PushedBack => {
+                    self.undo_stack.pop_back();
+                }
+                UndoJournalOp::PoppedFront(evicted) => {
+                    self.undo_stack.push_front(evicted);
+                }
+                UndoJournalOp::PoppedBack(popped) => {
+                    self.undo_stack.push_back(popped);
+                }
+            }
+        }
+        while self.batch_redo_journal.len() > saved_redo_len
+            && let Some(op) = self.batch_redo_journal.pop()
+        {
+            match op {
+                RedoJournalOp::PushedBack => {
+                    self.redo_stack.pop_back();
+                }
+                RedoJournalOp::PoppedFront(evicted) => {
+                    self.redo_stack.push_front(evicted);
+                }
+                RedoJournalOp::PoppedBack(popped) => {
+                    self.redo_stack.push_back(popped);
+                }
+                RedoJournalOp::Cleared(cleared) => {
+                    self.redo_stack = cleared;
+                }
+            }
+        }
+    }
+    #[must_use]
+    pub fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+    #[must_use]
+    pub fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
     }
     pub fn undo(&mut self) {
         if let Some(replacement_root) = self.undo_stack.pop_back() {
@@ -843,6 +966,10 @@ impl PieceTree {
     }
     pub fn redo(&mut self) {
         if let Some(replacement_root) = self.redo_stack.pop_back() {
+            if self.batch_edit_depth > 0 {
+                self.batch_redo_journal
+                    .push(RedoJournalOp::PoppedBack(replacement_root.clone()));
+            }
             self.push_undo(self.root.clone());
             self.root = replacement_root;
         };
@@ -850,45 +977,77 @@ impl PieceTree {
 
     /// Applies multiple edits (e.g. LSP formatting or code actions) as a single undo step.
     pub fn batch_edit<F: FnOnce(&mut Self)>(&mut self, f: F) {
+        self.batch_edit_tracked(f);
+    }
+
+    pub(crate) fn batch_edit_tracked<R, F: FnOnce(&mut Self) -> R>(&mut self, f: F) -> (R, bool) {
+        struct BatchEditGuard<'a> {
+            tree: &'a mut PieceTree,
+            saved_root: Option<Rc<Node>>,
+            saved_undo_journal_len: usize,
+            saved_redo_journal_len: usize,
+            saved_last_change: BufferPosition,
+            saved_add_len: usize,
+            completed: bool,
+        }
+
+        impl Drop for BatchEditGuard<'_> {
+            fn drop(&mut self) {
+                if self.completed {
+                    return;
+                }
+                self.tree.batch_edit_depth -= 1;
+                self.tree.rewind_batch_journals(
+                    self.saved_undo_journal_len,
+                    self.saved_redo_journal_len,
+                );
+                self.tree.root = self.saved_root.take();
+                if self.tree.add.len() == self.saved_add_len {
+                    self.tree.last_change_in_buffer = self.saved_last_change;
+                }
+            }
+        }
+
         let saved_root = self.root.clone();
-        let saved_journal_len = self.batch_undo_journal.len();
+        let saved_undo_journal_len = self.batch_undo_journal.len();
+        let saved_redo_journal_len = self.batch_redo_journal.len();
         let saved_last_change = self.last_change_in_buffer;
         let saved_add_len = self.add.len();
         self.batch_edit_depth += 1;
-        f(self);
-        self.batch_edit_depth -= 1;
-        let root_changed = match (&saved_root, &self.root) {
+
+        let mut guard = BatchEditGuard {
+            tree: self,
+            saved_root,
+            saved_undo_journal_len,
+            saved_redo_journal_len,
+            saved_last_change,
+            saved_add_len,
+            completed: false,
+        };
+
+        let result = f(guard.tree);
+
+        guard.completed = true;
+        guard.tree.batch_edit_depth -= 1;
+        // Rewind only the undo/redo stack mutations performed inside `f` in O(|ops|)
+        // instead of cloning the full history stacks (up to MAX_UNDO_HISTORY).
+        guard
+            .tree
+            .rewind_batch_journals(guard.saved_undo_journal_len, guard.saved_redo_journal_len);
+
+        let root_changed = match (&guard.saved_root, &guard.tree.root) {
             (Some(a), Some(b)) => !Rc::ptr_eq(a, b),
             (None, None) => false,
             _ => true,
         };
         if root_changed {
-            // Rewind only the undo_stack mutations performed inside `f` in O(|ops|)
-            // instead of cloning the entire undo_stack (up to MAX_UNDO_HISTORY).
-            while self.batch_undo_journal.len() > saved_journal_len {
-                match self.batch_undo_journal.pop().unwrap() {
-                    UndoJournalOp::PushedBack => {
-                        self.undo_stack.pop_back();
-                    }
-                    UndoJournalOp::PoppedFront(evicted) => {
-                        self.undo_stack.push_front(evicted);
-                    }
-                    UndoJournalOp::PoppedBack(popped) => {
-                        self.undo_stack.push_back(popped);
-                    }
-                }
-            }
-            self.push_undo(saved_root);
-            self.redo_stack.clear();
-        } else {
-            if self.batch_edit_depth == 0 {
-                self.batch_undo_journal.clear();
-            }
-            if self.add.len() == saved_add_len {
-                self.last_change_in_buffer = saved_last_change;
-            }
+            guard.tree.push_undo(guard.saved_root.take());
+            guard.tree.clear_redo();
+        } else if guard.tree.add.len() == guard.saved_add_len {
+            guard.tree.last_change_in_buffer = guard.saved_last_change;
         }
-        self.maybe_compact_add();
+        guard.tree.maybe_compact_add();
+        (result, root_changed)
     }
 
     fn maybe_compact_add(&mut self) {
@@ -1333,19 +1492,8 @@ impl PieceTree {
                 self.add_line_starts[node.start.line] + node.start.column + end_node_pos_remainder
             }
         };
-        let start = match node.buffer_type {
-            BufferType::Original => find_nearest_start_and_column_in_it(
-                &self.original_line_starts,
-                node.start.line,
-                start_offset,
-            ),
-            BufferType::Add => find_nearest_start_and_column_in_it(
-                &self.add_line_starts,
-                node.start.line,
-                start_offset,
-            ),
-        };
         let (buffer, line_starts) = self.buffer_and_lines(node.buffer_type);
+        let start = position_for_offset(line_starts, start_offset);
         let line_feed_count = calculate_line_feed_count(buffer, line_starts, start, node.end);
 
         NodeInfo {
@@ -1367,19 +1515,8 @@ impl PieceTree {
                 self.add_line_starts[node.start.line] + node.start.column + start_node_pos_remainder
             }
         };
-        let end = match node.buffer_type {
-            BufferType::Original => find_nearest_start_and_column_in_it(
-                &self.original_line_starts,
-                node.start.line,
-                end_offset,
-            ),
-            BufferType::Add => find_nearest_start_and_column_in_it(
-                &self.add_line_starts,
-                node.start.line,
-                end_offset,
-            ),
-        };
         let (buffer, line_starts) = self.buffer_and_lines(node.buffer_type);
+        let end = position_for_offset(line_starts, end_offset);
         let line_feed_count = calculate_line_feed_count(buffer, line_starts, node.start, end);
         NodeInfo {
             start: node.start,
@@ -1400,19 +1537,8 @@ impl PieceTree {
                 self.add_line_starts[node.end.line] + node.end.column + start_node_pos_remainder
             }
         };
-        let end = match node.buffer_type {
-            BufferType::Original => find_nearest_start_and_column_in_it(
-                &self.original_line_starts,
-                node.end.line,
-                end_offset,
-            ),
-            BufferType::Add => find_nearest_start_and_column_in_it(
-                &self.add_line_starts,
-                node.end.line,
-                end_offset,
-            ),
-        };
         let (buffer, line_starts) = self.buffer_and_lines(node.buffer_type);
+        let end = position_for_offset(line_starts, end_offset);
         let line_feed_count = calculate_line_feed_count(buffer, line_starts, node.start, end);
         NodeInfo {
             start: node.start,
@@ -1461,7 +1587,7 @@ impl PieceTree {
             }
             let length = length.min(root_node.subtree_len - offset);
             self.push_undo(Some(root_node.clone()));
-            self.redo_stack.clear();
+            self.clear_redo();
             if offset == 0 && length >= root_node.subtree_len {
                 self.root = None;
                 return;
@@ -1544,8 +1670,7 @@ impl PieceTree {
                 let snapped_remainder =
                     self.get_correct_starting_boundary(start_piece, start_remainder);
                 let left = self.shrink_piece_to_prefix(start_piece, snapped_remainder);
-                let snapped_remainder =
-                    self.get_correct_ending_boundary(end_piece, end_remainder);
+                let snapped_remainder = self.get_correct_ending_boundary(end_piece, end_remainder);
                 let right = self.shrink_piece_to_suffix(end_piece, snapped_remainder);
                 let mut between: Vec<usize> = Vec::new();
                 let mut at = start_piece_offset + start_piece.length;
@@ -1680,7 +1805,7 @@ impl PieceTree {
         if let Some(root_node) = self.root.take() {
             let offset = offset.min(root_node.subtree_len);
             self.push_undo(Some(root_node.clone()));
-            self.redo_stack.clear();
+            self.clear_redo();
 
             let root_node_deref = root_node.deref();
             let (piece, piece_start_offset, piece_remainder) =
@@ -1694,28 +1819,18 @@ impl PieceTree {
                 self.add.push_str(content);
                 let replacement = self.expand_piece(piece, content.len());
                 self.last_change_in_buffer = replacement.end;
-                let new_root =
-                    Self::replace_at(root_node_deref, piece_start_offset, replacement);
+                let new_root = Self::replace_at(root_node_deref, piece_start_offset, replacement);
                 self.root = Some(self.blacken(new_root));
                 self.maybe_compact_add();
                 return;
             }
             let node_to_insert = self.pre_insert(content);
             if piece_start_offset + piece.length > offset && offset != piece_start_offset {
-                let snapped_remainder =
-                    self.get_correct_starting_boundary(piece, piece_remainder);
+                let snapped_remainder = self.get_correct_starting_boundary(piece, piece_remainder);
                 if snapped_remainder == 0 {
                     self.last_change_in_buffer = node_to_insert.end;
                     let new_root =
                         self.insert_at(root_node_deref, piece_start_offset, node_to_insert);
-                    self.root = Some(self.blacken(new_root));
-                } else if snapped_remainder == piece.length {
-                    self.last_change_in_buffer = node_to_insert.end;
-                    let new_root = self.insert_at(
-                        root_node_deref,
-                        piece_start_offset + piece.length,
-                        node_to_insert,
-                    );
                     self.root = Some(self.blacken(new_root));
                 } else {
                     let first_part = self.shrink_piece_to_prefix(piece, snapped_remainder);
@@ -1748,7 +1863,7 @@ impl PieceTree {
             self.maybe_compact_add();
         } else {
             self.push_undo(None);
-            self.redo_stack.clear();
+            self.clear_redo();
             let node_to_insert = self.pre_insert(content);
             self.last_change_in_buffer = node_to_insert.end;
             self.root = Some(self.blacken(node_to_insert));
@@ -2112,7 +2227,10 @@ struct BufferPosition {
 }
 
 impl Node {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal RB-tree node constructor takes all persisted fields directly"
+    )]
     fn new(
         start: BufferPosition,
         end: BufferPosition,
@@ -2525,18 +2643,6 @@ fn calculate_line_feed_count(
         end.line - start.line
     }
 }
-fn find_nearest_start_and_column_in_it(
-    line_starts: &[usize],
-    _index: usize,
-    start_offset: usize,
-) -> BufferPosition {
-    let line = line_starts
-        .partition_point(|&line_start| line_start <= start_offset)
-        .saturating_sub(1)
-        .min(line_starts.len().saturating_sub(1));
-    let column = start_offset.saturating_sub(line_starts[line]);
-    BufferPosition { line, column }
-}
 
 // ============================================================================
 // Test-only structural accessors.
@@ -2618,7 +2724,10 @@ impl PieceTree {
         spans
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal piece-tree test helper passes walk state explicitly"
+    )]
     fn region_walk(
         &self,
         node: &Rc<Node>,
@@ -2740,19 +2849,13 @@ impl PieceTree {
             }
         }
 
-        let left = match node.left.as_ref() {
-            Some(l) => l,
-            None => {
-                violations.push("internal node has no left child".to_string());
-                return (1, node.length, node.line_feed_count);
-            }
+        let Some(left) = node.left.as_ref() else {
+            violations.push("internal node has no left child".to_string());
+            return (1, node.length, node.line_feed_count);
         };
-        let right = match node.right.as_ref() {
-            Some(r) => r,
-            None => {
-                violations.push("internal node has no right child".to_string());
-                return (1, node.length, node.line_feed_count);
-            }
+        let Some(right) = node.right.as_ref() else {
+            violations.push("internal node has no right child".to_string());
+            return (1, node.length, node.line_feed_count);
         };
 
         // A red node may not have a red child.

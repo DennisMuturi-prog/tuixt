@@ -3,7 +3,10 @@ use crossterm::event::{KeyCode, KeyEvent};
 use crate::{
     buffer::Buffer,
     text::ReadOnlyText,
-    view::{BufferView, NormalAction, NormalKeyParser, SearchInput, SearchInputOutcome, ViewMode},
+    view::{
+        BufferView, NormalAction, NormalKeyParser, SearchDirection, SearchInput,
+        SearchInputOutcome, ViewMode,
+    },
 };
 
 /// Outcome of a key sent to a floating read-only surface.
@@ -17,17 +20,19 @@ pub enum PaneKeyOutcome {
 
 /// A floating pane backed by a buffer and a navigable view. Documentation
 /// panes are read-only instances of the same view machinery used for files.
+#[derive(Debug)]
 pub struct FloatingPane {
     pub buffer: Buffer,
     pub view: BufferView,
     pub title: String,
     keymap: NormalKeyParser,
     search_query: Option<String>,
-    search_direction_forward: bool,
+    search_direction: SearchDirection,
     search_input: Option<SearchInput>,
 }
 
 impl FloatingPane {
+    #[must_use]
     pub fn new_read_only(
         title: impl Into<String>,
         text: ReadOnlyText,
@@ -37,17 +42,10 @@ impl FloatingPane {
     ) -> Self {
         let title = title.into();
         let buffer = Buffer::read_only(title.clone(), text);
-        Self {
-            buffer,
-            view: BufferView::new(width, height, wrap),
-            title,
-            keymap: NormalKeyParser::default(),
-            search_query: None,
-            search_direction_forward: true,
-            search_input: None,
-        }
+        Self::from_buffer(title, buffer, width, height, wrap)
     }
 
+    #[must_use]
     pub fn from_buffer(
         title: impl Into<String>,
         buffer: Buffer,
@@ -62,46 +60,24 @@ impl FloatingPane {
             title,
             keymap: NormalKeyParser::default(),
             search_query: None,
-            search_direction_forward: true,
+            search_direction: SearchDirection::Forward,
             search_input: None,
         }
     }
 
     /// Currently active search prompt (query, forward) for rendering.
+    #[must_use]
     pub fn search_prompt(&self) -> Option<(&str, bool)> {
         self.search_input
             .as_ref()
             .map(|input| (input.query.as_str(), input.forward))
     }
 
-    fn run_search(&mut self, forward: bool) {
-        let Some(query) = self.search_query.clone() else {
+    fn run_search(&mut self, direction: SearchDirection) {
+        let Some(query) = self.search_query.as_deref() else {
             return;
         };
-        self.view.search(self.buffer.text(), &query, forward);
-    }
-
-    fn handle_search_input(&mut self, key: &KeyEvent) -> PaneKeyOutcome {
-        let Some(input) = self.search_input.as_mut() else {
-            return PaneKeyOutcome::Handled;
-        };
-        match input.handle_key(key) {
-            SearchInputOutcome::Pending => {}
-            SearchInputOutcome::Cancel => {
-                self.search_input = None;
-            }
-            SearchInputOutcome::Submit { forward, query } => {
-                self.search_input = None;
-                if !query.is_empty() {
-                    self.search_direction_forward = forward;
-                    self.search_query = Some(query.clone());
-                }
-                if let Some(query) = self.search_query.clone() {
-                    self.view.search(self.buffer.text(), &query, forward);
-                }
-            }
-        }
-        PaneKeyOutcome::Handled
+        self.view.search(self.buffer.text(), query, direction);
     }
 
     pub fn resize(&mut self, width: usize, height: usize) {
@@ -110,17 +86,31 @@ impl FloatingPane {
     }
 
     pub fn handle_key(&mut self, key: &KeyEvent) -> PaneKeyOutcome {
-        if self.search_input.is_some() {
-            return self.handle_search_input(key);
+        if let Some(input) = self.search_input.as_mut() {
+            match input.handle_key(key) {
+                SearchInputOutcome::Pending => {}
+                SearchInputOutcome::Cancel => {
+                    self.search_input = None;
+                }
+                SearchInputOutcome::Submit { forward, query } => {
+                    self.search_input = None;
+                    let direction = if forward {
+                        SearchDirection::Forward
+                    } else {
+                        SearchDirection::Backward
+                    };
+                    if !query.is_empty() {
+                        self.search_direction = direction;
+                        self.search_query = Some(query);
+                    }
+                    self.run_search(direction);
+                }
+            }
+            return PaneKeyOutcome::Handled;
         }
         if self.view.mode == ViewMode::Visual {
-            if key.code == KeyCode::Esc {
-                self.view.mode = ViewMode::Normal;
-                self.view.visual_anchor = None;
-                self.keymap.clear();
-                return PaneKeyOutcome::Handled;
-            }
-            return match self.keymap.feed(key) {
+            let action = self.keymap.feed(key);
+            return match action {
                 NormalAction::ToggleVisual => {
                     self.view.mode = ViewMode::Normal;
                     self.view.visual_anchor = None;
@@ -149,12 +139,12 @@ impl FloatingPane {
                     PaneKeyOutcome::Handled
                 }
                 NormalAction::SearchNext { reverse } => {
-                    let forward = if reverse {
-                        !self.search_direction_forward
+                    let direction = if reverse {
+                        self.search_direction.reversed()
                     } else {
-                        self.search_direction_forward
+                        self.search_direction
                     };
-                    self.run_search(forward);
+                    self.run_search(direction);
                     PaneKeyOutcome::Handled
                 }
                 NormalAction::Cancel => {
@@ -166,12 +156,9 @@ impl FloatingPane {
             };
         }
 
-        if matches!(key.code, KeyCode::Esc | KeyCode::Char('q')) {
-            self.keymap.clear();
-            return PaneKeyOutcome::Close;
-        }
-
-        match self.keymap.feed(key) {
+        let was_pending = self.keymap.is_pending();
+        let action = self.keymap.feed(key);
+        match action {
             NormalAction::Motion(motion, count) => {
                 self.view.apply_motion(self.buffer.text(), motion, count);
                 PaneKeyOutcome::Handled
@@ -187,16 +174,29 @@ impl FloatingPane {
                 PaneKeyOutcome::Handled
             }
             NormalAction::SearchNext { reverse } => {
-                let forward = if reverse {
-                    !self.search_direction_forward
+                let direction = if reverse {
+                    self.search_direction.reversed()
                 } else {
-                    self.search_direction_forward
+                    self.search_direction
                 };
-                self.run_search(forward);
+                self.run_search(direction);
                 PaneKeyOutcome::Handled
             }
-            NormalAction::Cancel => PaneKeyOutcome::Close,
-            NormalAction::Pending | NormalAction::Unhandled => PaneKeyOutcome::Handled,
+            NormalAction::Cancel => {
+                if !was_pending && key.modifiers.is_empty() {
+                    PaneKeyOutcome::Close
+                } else {
+                    PaneKeyOutcome::Handled
+                }
+            }
+            NormalAction::Unhandled => {
+                if !was_pending && key.code == KeyCode::Char('q') && key.modifiers.is_empty() {
+                    PaneKeyOutcome::Close
+                } else {
+                    PaneKeyOutcome::Handled
+                }
+            }
+            NormalAction::Pending => PaneKeyOutcome::Handled,
         }
     }
 }
@@ -308,5 +308,83 @@ mod tests {
         press(&mut pane, KeyCode::Char('5'));
         press(&mut pane, KeyCode::Char('l'));
         assert_eq!(pane.view.cursor.index, 5);
+    }
+
+    #[test]
+    fn find_q_moves_to_q_instead_of_closing() {
+        let text = ReadOnlyText::new("alpha quiz");
+        let mut pane = FloatingPane::new_read_only("Docs", text, 20, 5, true);
+        assert_eq!(
+            press(&mut pane, KeyCode::Char('f')),
+            PaneKeyOutcome::Handled
+        );
+        assert_eq!(
+            press(&mut pane, KeyCode::Char('q')),
+            PaneKeyOutcome::Handled
+        );
+        assert_eq!(pane.view.cursor.index, 6);
+    }
+
+    #[test]
+    fn modified_q_does_not_close_pane() {
+        let text = ReadOnlyText::new("hello");
+        let mut pane = FloatingPane::new_read_only("Docs", text, 20, 5, true);
+        assert_eq!(
+            pane.handle_key(&KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL)),
+            PaneKeyOutcome::Handled
+        );
+        assert_eq!(
+            pane.handle_key(&KeyEvent::new(KeyCode::Char('q'), KeyModifiers::ALT)),
+            PaneKeyOutcome::Handled
+        );
+        assert_eq!(press(&mut pane, KeyCode::Char('q')), PaneKeyOutcome::Close);
+    }
+
+    #[test]
+    fn esc_cancels_pending_sequence_before_closing_when_idle() {
+        let text = ReadOnlyText::new("abcdefghij");
+        let mut pane = FloatingPane::new_read_only("Docs", text, 20, 5, true);
+
+        // `5` + `Esc` cancels the pending count instead of closing.
+        assert_eq!(
+            press(&mut pane, KeyCode::Char('5')),
+            PaneKeyOutcome::Handled
+        );
+        assert_eq!(press(&mut pane, KeyCode::Esc), PaneKeyOutcome::Handled);
+        // Subsequent `l` moves by 1, proving the count was cancelled.
+        assert_eq!(
+            press(&mut pane, KeyCode::Char('l')),
+            PaneKeyOutcome::Handled
+        );
+        assert_eq!(pane.view.cursor.index, 1);
+
+        // `f` + `Esc` and `g` + `Esc` cancel prefixes instead of closing.
+        assert_eq!(
+            press(&mut pane, KeyCode::Char('f')),
+            PaneKeyOutcome::Handled
+        );
+        assert_eq!(press(&mut pane, KeyCode::Esc), PaneKeyOutcome::Handled);
+        assert_eq!(
+            press(&mut pane, KeyCode::Char('g')),
+            PaneKeyOutcome::Handled
+        );
+        assert_eq!(press(&mut pane, KeyCode::Esc), PaneKeyOutcome::Handled);
+
+        // Plain `Esc` closes when idle.
+        assert_eq!(press(&mut pane, KeyCode::Esc), PaneKeyOutcome::Close);
+    }
+
+    #[test]
+    fn visual_mode_esc_exits_visual_without_closing() {
+        let text = ReadOnlyText::new("hello world");
+        let mut pane = FloatingPane::new_read_only("Docs", text, 20, 5, true);
+        assert_eq!(
+            press(&mut pane, KeyCode::Char('v')),
+            PaneKeyOutcome::Handled
+        );
+        assert_eq!(pane.view.mode, ViewMode::Visual);
+        assert_eq!(press(&mut pane, KeyCode::Esc), PaneKeyOutcome::Handled);
+        assert_eq!(pane.view.mode, ViewMode::Normal);
+        assert_eq!(pane.view.visual_anchor, None);
     }
 }

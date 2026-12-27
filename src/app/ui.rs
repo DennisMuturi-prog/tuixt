@@ -13,9 +13,52 @@ use ratatui::{
 };
 use unicode_truncate::UnicodeTruncateStr;
 
-use crate::text::{fast_str_width, fast_unicode_truncate, fast_unicode_truncate_start};
+use crate::{
+    render::decorations::{SweepScratch, sweep_local_spans},
+    text::{fast_str_width, fast_unicode_truncate, fast_unicode_truncate_start},
+};
 
 use super::*;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DocLoadingState {
+    Idle,
+    Loading,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CodeActionPendingKind {
+    Fetching,
+    Resolving,
+}
+
+struct ConfirmDialog<'a> {
+    title: &'a str,
+    question: &'a str,
+    save_key: &'a str,
+    save_label: &'a str,
+    discard_key: &'a str,
+    discard_label: &'a str,
+    accent: Color,
+}
+
+fn pending_operator_hint(op: PendingOperator) -> (&'static str, Color) {
+    match op {
+        PendingOperator::Leader => (
+            "<Space> ... (e) explorer / (l) lsp / (c) close tab",
+            theme::YELLOW,
+        ),
+        PendingOperator::Goto => (
+            "g ... (d) definition / (t) next tab / (T) previous tab",
+            theme::YELLOW,
+        ),
+        PendingOperator::LeaderLsp => ("<Space>l ... (a) actions / (f) format", theme::YELLOW),
+        PendingOperator::Delete => ("d ... (d) delete line", theme::YELLOW),
+        PendingOperator::Yank => ("y ... (y) yank line", theme::YELLOW),
+        PendingOperator::NextBracket => ("] ... (d) next diagnostic", theme::YELLOW),
+        PendingOperator::PrevBracket => ("[ ... (d) previous diagnostic", theme::YELLOW),
+    }
+}
 
 const SPACES_POOL: &str = "                                                                                                                                                                                                                                                                ";
 
@@ -40,23 +83,63 @@ fn write_str_to_row(
     text: &str,
     style: Style,
 ) -> u16 {
-    if x >= max_x || text.is_empty() {
+    if text.is_empty() || y < buf.area.y || y >= buf.area.bottom() {
         return x;
     }
-    let remaining = (max_x - x) as usize;
+    let clamped_max_x = max_x.min(buf.area.right());
+    if x >= clamped_max_x {
+        return x;
+    }
     let bytes = text.as_bytes();
     if bytes.iter().all(|&b| (0x20..=0x7e).contains(&b)) {
-        let count = bytes.len().min(remaining);
-        let row_start = (y - buf.area.y) as usize * buf.area.width as usize + (x - buf.area.x) as usize;
+        let start_x = x.max(buf.area.x);
+        let skip = (start_x - x) as usize;
+        if skip >= bytes.len() {
+            return x
+                .saturating_add(u16::try_from(bytes.len()).unwrap_or(u16::MAX))
+                .min(clamped_max_x);
+        }
+        let count = (bytes.len() - skip).min((clamped_max_x - start_x) as usize);
+        let row_start =
+            (y - buf.area.y) as usize * buf.area.width as usize + (start_x - buf.area.x) as usize;
         let cells = &mut buf.content[row_start..row_start + count];
-        for (cell, &b) in cells.iter_mut().zip(&bytes[..count]) {
+        for (cell, &b) in cells.iter_mut().zip(&bytes[skip..skip + count]) {
             if b != b' ' || cell.symbol() != " " {
                 cell.set_char(b as char);
             }
             cell.set_style(style);
         }
-        x + count as u16
+        start_x.saturating_add(u16::try_from(count).unwrap_or(u16::MAX))
+    } else if x < buf.area.x {
+        // Clip leading columns before calling set_stringn because ratatui
+        // panics if (x, y) is outside buf.area.
+        let clip_cols = (buf.area.x - x) as usize;
+        let total_w = fast_str_width(text);
+        if total_w <= clip_cols {
+            return x
+                .saturating_add(u16::try_from(total_w).unwrap_or(u16::MAX))
+                .min(clamped_max_x);
+        }
+        let suffix_width = total_w - clip_cols;
+        let (suffix, suffix_w) = fast_unicode_truncate_start(text, suffix_width);
+        let pad = suffix_width
+            .saturating_sub(suffix_w)
+            .min((clamped_max_x - buf.area.x) as usize);
+        let draw_x = buf
+            .area
+            .x
+            .saturating_add(u16::try_from(pad).unwrap_or(u16::MAX));
+        if pad > 0 {
+            fill_row_rest(buf, buf.area.x, y, draw_x, style);
+        }
+        if draw_x >= clamped_max_x || suffix.is_empty() {
+            return draw_x;
+        }
+        let rem = (clamped_max_x - draw_x) as usize;
+        let (next_x, _) = buf.set_stringn(draw_x, y, suffix, rem, style);
+        next_x
     } else {
+        let remaining = (clamped_max_x - x) as usize;
         let (next_x, _) = buf.set_stringn(x, y, text, remaining, style);
         next_x
     }
@@ -65,19 +148,18 @@ fn write_str_to_row(
 /// Fills `x..max_x` on row `y` with spaces using `style`, using direct slice
 /// iteration and avoiding `CompactString` writes on cells already holding `" "`.
 #[inline]
-fn fill_row_rest(
-    buf: &mut ratatui::buffer::Buffer,
-    x: u16,
-    y: u16,
-    max_x: u16,
-    style: Style,
-) {
-    if x >= max_x {
+fn fill_row_rest(buf: &mut ratatui::buffer::Buffer, x: u16, y: u16, max_x: u16, style: Style) {
+    if y < buf.area.y || y >= buf.area.bottom() {
         return;
     }
-    let count = (max_x - x) as usize;
+    let start_x = x.max(buf.area.x);
+    let end_x = max_x.min(buf.area.right());
+    if start_x >= end_x {
+        return;
+    }
+    let count = (end_x - start_x) as usize;
     let row_start =
-        (y - buf.area.y) as usize * buf.area.width as usize + (x - buf.area.x) as usize;
+        (y - buf.area.y) as usize * buf.area.width as usize + (start_x - buf.area.x) as usize;
     let cells = &mut buf.content[row_start..row_start + count];
     for cell in cells {
         if cell.symbol() != " " {
@@ -89,12 +171,7 @@ fn fill_row_rest(
 
 /// Renders a single-line slice of `Span`s directly to `buf` and fills the rest
 /// of the row with `bg`.
-fn render_spans_row(
-    buf: &mut ratatui::buffer::Buffer,
-    area: Rect,
-    spans: &[Span<'_>],
-    bg: Color,
-) {
+fn render_spans_row(buf: &mut ratatui::buffer::Buffer, area: Rect, spans: &[Span<'_>], bg: Color) {
     if area.width == 0 || area.height == 0 {
         return;
     }
@@ -132,12 +209,102 @@ fn format_right_aligned_usize(mut n: usize, width: usize, out: &mut [u8; 20]) ->
     w
 }
 
+/// Computes the number of visual rows `text` occupies when word-wrapped to
+/// `max_width` terminal columns (matching `Paragraph::wrap(Wrap { trim: false })`).
+fn wrapped_line_count(text: &str, max_width: usize) -> usize {
+    if max_width == 0 || text.is_empty() {
+        return 1;
+    }
+    let mut rows = 1usize;
+    let mut col = 0usize;
+    let mut pending_spaces = 0usize;
+    let mut word_chars: Vec<usize> = Vec::new();
+    let mut chars = text.chars().peekable();
+    while let Some(&ch) = chars.peek() {
+        if ch.is_whitespace() {
+            chars.next();
+            pending_spaces += 1;
+            continue;
+        }
+        word_chars.clear();
+        let mut word_w = 0usize;
+        while let Some(&c) = chars.peek() {
+            if c.is_whitespace() {
+                break;
+            }
+            chars.next();
+            let cw = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+            word_chars.push(cw);
+            word_w += cw;
+        }
+        let place_word = |rows: &mut usize, col: &mut usize, word_chars: &[usize]| {
+            for &cw in word_chars {
+                if *col > 0 && *col + cw > max_width {
+                    *rows += 1;
+                    *col = cw;
+                } else {
+                    *col += cw;
+                }
+            }
+        };
+        if col == 0 {
+            let lead = if rows == 1 { pending_spaces } else { 0 };
+            pending_spaces = 0;
+            if lead + word_w <= max_width {
+                col = lead + word_w;
+            } else {
+                col = lead.min(max_width);
+                place_word(&mut rows, &mut col, &word_chars);
+            }
+        } else if col + pending_spaces + word_w <= max_width {
+            col += pending_spaces + word_w;
+            pending_spaces = 0;
+        } else {
+            rows += 1;
+            col = 0;
+            pending_spaces = 0;
+            place_word(&mut rows, &mut col, &word_chars);
+        }
+    }
+    rows
+}
+
+/// Finds the byte boundary in `label` whose `.to_lowercase()` expansion matches
+/// `prefix_lower` exactly, handling non-1:1 Unicode case folding (such as `'İ'`).
+fn prefix_highlight_split_byte(label: &str, prefix_lower: &str) -> Option<usize> {
+    if prefix_lower.is_empty() {
+        return None;
+    }
+    let target = prefix_lower.as_bytes();
+    let mut matched = 0usize;
+    let mut buf = [0u8; 4];
+    for (byte_idx, ch) in label.char_indices() {
+        if matched == target.len() {
+            return Some(byte_idx);
+        }
+        for lower_ch in ch.to_lowercase() {
+            let encoded = lower_ch.encode_utf8(&mut buf).as_bytes();
+            if matched + encoded.len() > target.len()
+                || &target[matched..matched + encoded.len()] != encoded
+            {
+                return None;
+            }
+            matched += encoded.len();
+        }
+    }
+    if matched == target.len() {
+        Some(label.len())
+    } else {
+        None
+    }
+}
+
 impl App {
     pub(super) fn draw_synchronized(&mut self, terminal: &mut DefaultTerminal) -> io::Result<()> {
         execute!(terminal.backend_mut(), BeginSynchronizedUpdate)?;
         let res = terminal.draw(|frame| self.draw(frame)).map(|_| ());
-        let _ = execute!(terminal.backend_mut(), EndSynchronizedUpdate);
-        res
+        let end_res = execute!(terminal.backend_mut(), EndSynchronizedUpdate);
+        res.and(end_res)
     }
     pub(super) fn draw(&mut self, frame: &mut Frame) {
         let area = frame.area();
@@ -168,6 +335,10 @@ impl App {
             .alignment(Alignment::Center);
             frame.render_widget(msg, area);
             return;
+        }
+        if area.width != self.terminal_width || area.height != self.terminal_height {
+            self.terminal_width = area.width;
+            self.terminal_height = area.height;
         }
         if self.screen == Screen::Editor && !self.documents.is_empty() {
             // Line-number thresholds can change the gutter width while editing.
@@ -208,8 +379,12 @@ impl App {
                 .clamp(20, 38)
                 .min(middle_area.width.saturating_sub(12));
             if explorer_width >= 14 {
-                let exp_rect =
-                    Rect::new(middle_area.x, middle_area.y, explorer_width, middle_area.height);
+                let exp_rect = Rect::new(
+                    middle_area.x,
+                    middle_area.y,
+                    explorer_width,
+                    middle_area.height,
+                );
                 let ed_rect = Rect::new(
                     middle_area.x + explorer_width,
                     middle_area.y,
@@ -229,7 +404,12 @@ impl App {
         }
 
         let gutter_width = self.editor_gutter_width().min(editor_area.width);
-        let gutter_rect = Rect::new(editor_area.x, editor_area.y, gutter_width, editor_area.height);
+        let gutter_rect = Rect::new(
+            editor_area.x,
+            editor_area.y,
+            gutter_width,
+            editor_area.height,
+        );
         let text_rect = Rect::new(
             editor_area.x + gutter_width,
             editor_area.y,
@@ -244,17 +424,30 @@ impl App {
             Mode::Insert | Mode::Normal | Mode::Visual
         ) && !self.explorer.open
             && !self.close_tab_confirm
+            && self.show_message_request.is_none()
+            && self.active_document().search_input.is_none()
             && self.active_document().hover_popup.is_none()
             && self.active_document().help_popup.is_none()
             && !matches!(
                 self.active_file().code_actions,
                 CodeActionUiState::Open(_) | CodeActionUiState::Pending { .. }
             )
+            && text_rect.width > 0
+            && text_rect.height > 0
         {
-            frame.set_cursor_position(Position::new(
-                text_rect.x + self.active_viewport().column_number as u16,
-                text_rect.y + self.active_viewport().row_number as u16,
-            ))
+            let col_u16 = u16::try_from(self.active_viewport().column_number).unwrap_or(u16::MAX);
+            let row_u16 = u16::try_from(self.active_viewport().row_number).unwrap_or(u16::MAX);
+            let cursor_x = text_rect
+                .x
+                .saturating_add(col_u16)
+                .min(text_rect.right().saturating_sub(1))
+                .min(area.right().saturating_sub(1));
+            let cursor_y = text_rect
+                .y
+                .saturating_add(row_u16)
+                .min(text_rect.bottom().saturating_sub(1))
+                .min(area.bottom().saturating_sub(1));
+            frame.set_cursor_position(Position::new(cursor_x, cursor_y));
         }
 
         let current_line = self.current_hard_line() + 1;
@@ -262,30 +455,52 @@ impl App {
         self.draw_footer(frame, footer_area, current_line, current_col);
 
         if let Mode::Exiting = self.active_document().mode {
-            Self::draw_confirm_dialog(
-                frame,
-                area,
-                " Exit ",
-                "Save changes before exiting?",
-                "(y)",
-                "Save & quit",
-                "(n/q)",
-                "Discard & quit",
-                theme::RED,
-            );
+            let dirty_count = self.dirty_tab_count();
+            if dirty_count > 1 {
+                let question = format!("{dirty_count} unsaved files. Save all before exiting?");
+                Self::draw_confirm_dialog(
+                    frame,
+                    area,
+                    ConfirmDialog {
+                        title: " Exit ",
+                        question: &question,
+                        save_key: "(y)",
+                        save_label: "Save all & quit",
+                        discard_key: "(n/q)",
+                        discard_label: "Discard all & quit",
+                        accent: theme::RED,
+                    },
+                );
+            } else {
+                Self::draw_confirm_dialog(
+                    frame,
+                    area,
+                    ConfirmDialog {
+                        title: " Exit ",
+                        question: "Save changes before exiting?",
+                        save_key: "(y)",
+                        save_label: "Save & quit",
+                        discard_key: "(n/q)",
+                        discard_label: "Discard & quit",
+                        accent: theme::RED,
+                    },
+                );
+            }
         }
 
         if self.close_tab_confirm {
             Self::draw_confirm_dialog(
                 frame,
                 area,
-                " Close Tab ",
-                "Save changes before closing this tab?",
-                "(y)",
-                "Save & close",
-                "(n/q)",
-                "Discard & close",
-                theme::ORANGE,
+                ConfirmDialog {
+                    title: " Close Tab ",
+                    question: "Save changes before closing this tab?",
+                    save_key: "(y)",
+                    save_label: "Save & close",
+                    discard_key: "(n/q)",
+                    discard_label: "Discard & close",
+                    accent: theme::ORANGE,
+                },
             );
         }
 
@@ -302,7 +517,12 @@ impl App {
                     self.draw_code_actions_popup(frame, area, state);
                 }
                 CodeActionUiState::Pending { resolving, .. } => {
-                    self.draw_code_actions_loading_popup(frame, area, resolving);
+                    let kind = if resolving {
+                        CodeActionPendingKind::Resolving
+                    } else {
+                        CodeActionPendingKind::Fetching
+                    };
+                    self.draw_code_actions_loading_popup(frame, area, kind);
                 }
                 _ => {}
             }
@@ -321,19 +541,14 @@ impl App {
     /// Direct zero-allocation renderer for the editor gutter and text viewport.
     /// Writes directly into `frame.buffer_mut()`, avoiding per-token `String`,
     /// `Span`, `Line`, and `Paragraph` allocations and redundant background fills.
-    fn render_editor_gutter_and_text(
-        &self,
-        frame: &mut Frame,
-        gutter_rect: Rect,
-        text_rect: Rect,
-    ) {
+    fn render_editor_gutter_and_text(&self, frame: &mut Frame, gutter_rect: Rect, text_rect: Rect) {
         let layers = self.editor_decoration_layers();
         let viewport = self.active_viewport();
         let view = self.active_view();
         let window_text = &viewport.window_text;
         let active_row = viewport.row_number;
         let show_active = !self.explorer.open;
-        let number_width = (gutter_rect.width as usize).saturating_sub(1).max(1);
+        let number_width = (gutter_rect.width as usize).saturating_sub(1);
         let mut line_number_display = viewport.top_visible_line.hard_line_info.hard_line_no + 1;
         let has_diagnostics = !self.active_file().diagnostics.is_empty();
 
@@ -341,11 +556,12 @@ impl App {
         let gutter_bg_style = Style::default().bg(theme::BG_GUTTER);
         let text_bg_style = Style::default().bg(theme::BG);
         let active_bg_style = Style::default().bg(theme::BG_ACTIVE_LINE);
-        let text_max_x = text_rect.x + text_rect.width;
-        let gutter_max_x = gutter_rect.x + gutter_rect.width;
+        let text_max_x = text_rect.x.saturating_add(text_rect.width);
+        let gutter_max_x = gutter_rect.x.saturating_add(gutter_rect.width);
 
         let mut local_spans: Vec<(usize, usize, Style)> = Vec::with_capacity(32);
         let mut boundaries: Vec<usize> = Vec::with_capacity(64);
+        let mut sweep_scratch = SweepScratch::default();
         let mut num_buf = [b' '; 20];
 
         let top_idx = viewport.top_visible_line.pos_into_render_lines;
@@ -360,7 +576,10 @@ impl App {
         let buf = frame.buffer_mut();
 
         for (visible_idx, line) in render_slice.iter().enumerate() {
-            let y = text_rect.y + visible_idx as u16;
+            let y = text_rect
+                .y
+                .saturating_add(u16::try_from(visible_idx).unwrap_or(u16::MAX));
+            let row_in_bounds = y >= buf.area.y && y < buf.area.bottom();
             let is_current = show_active && visible_idx == active_row;
 
             // ── Gutter cell write ──────────────────────────────────────
@@ -400,41 +619,59 @@ impl App {
                     LineType::End => (false, Some(line_number_display + 1)),
                 };
                 let mut gx = gutter_rect.x;
-                if show_num {
-                    let w = format_right_aligned_usize(line_number_display, number_width, &mut num_buf);
-                    let count = w.min(gutter_rect.width.saturating_sub(1) as usize);
-                    let g_start = (y - buf.area.y) as usize * buf.area.width as usize
-                        + (gx - buf.area.x) as usize;
-                    for (cell, &b) in buf.content[g_start..g_start + count]
-                        .iter_mut()
-                        .zip(&num_buf[..count])
-                    {
-                        if b != b' ' || cell.symbol() != " " {
-                            cell.set_char(b as char);
+                if show_num && number_width > 0 {
+                    let w =
+                        format_right_aligned_usize(line_number_display, number_width, &mut num_buf);
+                    let count = w.min(number_width);
+                    let count_u16 = u16::try_from(count).unwrap_or(u16::MAX);
+                    if row_in_bounds {
+                        let draw_start = gx.max(buf.area.x);
+                        let draw_end = gx
+                            .saturating_add(count_u16)
+                            .min(buf.area.right())
+                            .min(gutter_max_x);
+                        if draw_start < draw_end {
+                            let skip = (draw_start - gx) as usize;
+                            let len = (draw_end - draw_start) as usize;
+                            let g_start = (y - buf.area.y) as usize * buf.area.width as usize
+                                + (draw_start - buf.area.x) as usize;
+                            for (cell, &b) in buf.content[g_start..g_start + len]
+                                .iter_mut()
+                                .zip(&num_buf[skip..skip + len])
+                            {
+                                if b != b' ' || cell.symbol() != " " {
+                                    cell.set_char(b as char);
+                                }
+                                cell.set_style(number_style);
+                            }
                         }
-                        cell.set_style(number_style);
                     }
-                    gx += count as u16;
+                    gx = gx.saturating_add(count_u16);
                 } else {
                     let blank_style = Style::default().bg(row_bg).fg(theme::TEXT_DIM);
-                    let end_gx = (gutter_rect.x + number_width as u16).min(gutter_max_x);
+                    let end_gx = gutter_rect
+                        .x
+                        .saturating_add(u16::try_from(number_width).unwrap_or(u16::MAX))
+                        .min(gutter_max_x);
                     fill_row_rest(buf, gx, y, end_gx, blank_style);
                     gx = end_gx;
                 }
                 if gx < gutter_max_x {
-                    let sep = if is_current { '▌' } else { '│' };
-                    let sep_style = if is_current {
-                        Style::default()
-                            .fg(theme::ACCENT)
-                            .bg(row_bg)
-                            .add_modifier(Modifier::BOLD)
-                    } else {
-                        Style::default().fg(theme::BORDER).bg(row_bg)
-                    };
-                    let cell = &mut buf[(gx, y)];
-                    cell.set_char(sep);
-                    cell.set_style(sep_style);
-                    gx += 1;
+                    if row_in_bounds && gx >= buf.area.x && gx < buf.area.right() {
+                        let sep = if is_current { '▌' } else { '│' };
+                        let sep_style = if is_current {
+                            Style::default()
+                                .fg(theme::ACCENT)
+                                .bg(row_bg)
+                                .add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default().fg(theme::BORDER).bg(row_bg)
+                        };
+                        let cell = &mut buf[(gx, y)];
+                        cell.set_char(sep);
+                        cell.set_style(sep_style);
+                    }
+                    gx = gx.saturating_add(1);
                 }
                 if gx < gutter_max_x {
                     fill_row_rest(buf, gx, y, gutter_max_x, Style::default().bg(row_bg));
@@ -450,49 +687,31 @@ impl App {
             } else {
                 text_bg_style
             };
-            if matches!(line.line_type, LineType::Empty) {
+            let Some((content, rel_start, pad_cols)) = crate::render::slice_viewport_row(
+                window_text,
+                *line,
+                view.wrap,
+                viewport.start_of_line,
+                view.width,
+            ) else {
                 fill_row_rest(buf, text_rect.x, y, text_max_x, tail_style);
                 continue;
-            }
-            let line_end = (line.start_in_buffer + line.length).min(window_text.len());
-            let start = line.start_in_buffer.min(line_end);
-            let raw = &window_text[start..line_end];
-            let display_len = if matches!(line.line_type, LineType::Independent | LineType::End) {
-                let ending_len = if raw.ends_with("\r\n") {
-                    2
-                } else if raw.ends_with('\n') {
-                    1
-                } else {
-                    0
-                };
-                raw.len().saturating_sub(ending_len)
-            } else {
-                raw.len()
-            };
-            let display_end = start + display_len;
-            let (content, global_start) = if view.wrap {
-                (&window_text[start..display_end], viewport.buffer_start_index + start)
-            } else if line.width <= viewport.start_of_line {
-                fill_row_rest(buf, text_rect.x, y, text_max_x, tail_style);
-                continue;
-            } else {
-                let suffix_width = line.width - viewport.start_of_line;
-                let (suffix, _) =
-                    fast_unicode_truncate_start(&window_text[start..display_end], suffix_width);
-                let prefix_difference = display_len.saturating_sub(suffix.len());
-                let (trimmed, _) = fast_unicode_truncate(suffix, view.width);
-                (
-                    trimmed,
-                    viewport.buffer_start_index + start + prefix_difference,
-                )
             };
 
             let mut x = text_rect.x;
-            if !content.is_empty() {
+            if pad_cols > 0 && x < text_max_x {
+                let pad_end = x
+                    .saturating_add(u16::try_from(pad_cols).unwrap_or(u16::MAX))
+                    .min(text_max_x);
+                fill_row_rest(buf, x, y, pad_end, tail_style);
+                x = pad_end;
+            }
+            if !content.is_empty() && x < text_max_x {
                 if layers.is_empty() {
                     x = write_str_to_row(buf, x, y, text_max_x, content, base_text_style);
                 } else {
-                    let global_end = global_start + content.len();
+                    let global_start = viewport.buffer_start_index.saturating_add(rel_start);
+                    let global_end = global_start.saturating_add(content.len());
                     layers.collect_local_spans(
                         global_start..global_end,
                         &mut local_spans,
@@ -503,33 +722,31 @@ impl App {
                     } else {
                         boundaries.sort_unstable();
                         boundaries.dedup();
-                        for pair in boundaries.windows(2) {
-                            if x >= text_max_x {
-                                break;
-                            }
-                            let seg_start = pair[0];
-                            let seg_end = pair[1];
-                            if seg_start >= seg_end
-                                || !content.is_char_boundary(seg_start)
-                                || !content.is_char_boundary(seg_end)
-                            {
-                                continue;
-                            }
-                            let mut style = base_text_style;
-                            for &(ls, le, sp_style) in &local_spans {
-                                if ls <= seg_start && seg_start < le {
-                                    style = style.patch(sp_style);
+                        sweep_local_spans(
+                            &local_spans,
+                            &boundaries,
+                            &mut sweep_scratch,
+                            |seg_start, seg_end, resolved_style| {
+                                if x >= text_max_x
+                                    || !content.is_char_boundary(seg_start)
+                                    || !content.is_char_boundary(seg_end)
+                                {
+                                    return;
                                 }
-                            }
-                            x = write_str_to_row(
-                                buf,
-                                x,
-                                y,
-                                text_max_x,
-                                &content[seg_start..seg_end],
-                                style,
-                            );
-                        }
+                                let style = match resolved_style {
+                                    Some(sp_style) => base_text_style.patch(sp_style),
+                                    None => base_text_style,
+                                };
+                                x = write_str_to_row(
+                                    buf,
+                                    x,
+                                    y,
+                                    text_max_x,
+                                    &content[seg_start..seg_end],
+                                    style,
+                                );
+                            },
+                        );
                     }
                 }
             }
@@ -540,7 +757,9 @@ impl App {
 
         // Fill any remaining rows below the last document line.
         for row in render_slice.len()..text_rect.height as usize {
-            let y = text_rect.y + row as u16;
+            let y = text_rect
+                .y
+                .saturating_add(u16::try_from(row).unwrap_or(u16::MAX));
             fill_row_rest(buf, gutter_rect.x, y, gutter_max_x, gutter_bg_style);
             fill_row_rest(buf, text_rect.x, y, text_max_x, text_bg_style);
         }
@@ -598,11 +817,14 @@ impl App {
             ),
         ];
         let right_width: usize = right.iter().map(|s| fast_str_width(&s.content)).sum();
-        if left_width + right_width < width {
-            spans.push(Span::styled(
-                spaces(width - left_width - right_width),
-                Style::default().bg(theme::BG_HEADER),
-            ));
+        if left_width + right_width <= width {
+            let gap = width - left_width - right_width;
+            if gap > 0 {
+                spans.push(Span::styled(
+                    spaces(gap),
+                    Style::default().bg(theme::BG_HEADER),
+                ));
+            }
             spans.extend(right);
         }
         render_spans_row(frame.buffer_mut(), tab_area, &spans, theme::BG_HEADER);
@@ -687,20 +909,23 @@ impl App {
         let crumb_left: usize = crumbs.iter().map(|s| fast_str_width(&s.content)).sum();
         let mut right = Vec::new();
         if let Some(ref info) = self.server_info {
-            right.push(Span::styled(
-                "● ",
-                Style::default().fg(theme::GREEN).bg(theme::BG_BREADCRUMB),
-            ));
-            right.push(Span::styled(
-                info.name.as_str(),
-                Style::default()
-                    .fg(theme::TEXT_MUTED)
-                    .bg(theme::BG_BREADCRUMB),
-            ));
-            right.push(Span::styled(
-                "   ",
-                Style::default().bg(theme::BG_BREADCRUMB),
-            ));
+            let server_name = Self::sanitize_single_line(&info.name);
+            if !server_name.is_empty() {
+                right.push(Span::styled(
+                    "● ",
+                    Style::default().fg(theme::GREEN).bg(theme::BG_BREADCRUMB),
+                ));
+                right.push(Span::styled(
+                    server_name,
+                    Style::default()
+                        .fg(theme::TEXT_MUTED)
+                        .bg(theme::BG_BREADCRUMB),
+                ));
+                right.push(Span::styled(
+                    "   ",
+                    Style::default().bg(theme::BG_BREADCRUMB),
+                ));
+            }
         }
         right.push(Span::styled(
             "UTF-8  ·  LF  ",
@@ -710,14 +935,22 @@ impl App {
         ));
         let right_width: usize = right.iter().map(|s| fast_str_width(&s.content)).sum();
         let width = crumb_area.width as usize;
-        if crumb_left + right_width < width {
-            crumbs.push(Span::styled(
-                spaces(width - crumb_left - right_width),
-                Style::default().bg(theme::BG_BREADCRUMB),
-            ));
+        if crumb_left + right_width <= width {
+            let gap = width - crumb_left - right_width;
+            if gap > 0 {
+                crumbs.push(Span::styled(
+                    spaces(gap),
+                    Style::default().bg(theme::BG_BREADCRUMB),
+                ));
+            }
             crumbs.extend(right);
         }
-        render_spans_row(frame.buffer_mut(), crumb_area, &crumbs, theme::BG_BREADCRUMB);
+        render_spans_row(
+            frame.buffer_mut(),
+            crumb_area,
+            &crumbs,
+            theme::BG_BREADCRUMB,
+        );
     }
 
     pub(super) fn language_label(path: &str) -> &'static str {
@@ -849,11 +1082,14 @@ impl App {
 
         let left_width: usize = left.iter().map(|s| fast_str_width(&s.content)).sum();
         let right_width: usize = right.iter().map(|s| fast_str_width(&s.content)).sum();
-        if left_width + right_width < width {
-            left.push(Span::styled(
-                spaces(width - left_width - right_width),
-                Style::default().bg(theme::BG_HEADER),
-            ));
+        if left_width + right_width <= width {
+            let gap = width - left_width - right_width;
+            if gap > 0 {
+                left.push(Span::styled(
+                    spaces(gap),
+                    Style::default().bg(theme::BG_HEADER),
+                ));
+            }
             left.extend(right);
         }
         render_spans_row(frame.buffer_mut(), status_area, &left, theme::BG_HEADER);
@@ -872,7 +1108,12 @@ impl App {
         } else {
             message_spans.extend(logs.spans);
         }
-        render_spans_row(frame.buffer_mut(), message_area, &message_spans, theme::SURFACE);
+        render_spans_row(
+            frame.buffer_mut(),
+            message_area,
+            &message_spans,
+            theme::SURFACE,
+        );
 
         // ── Key hints line ─────────────────────────────────────────────
         self.render_footer_hint_row(frame.buffer_mut(), hint_area);
@@ -956,26 +1197,7 @@ impl App {
         } else {
             match self.active_document().mode {
                 Mode::Normal => match self.active_document().pending_operator {
-                    Some(PendingOperator::Leader) => (
-                        "<Space> ... (e) explorer / (l) lsp / (c) close tab",
-                        theme::YELLOW,
-                    ),
-                    Some(PendingOperator::Goto) => (
-                        "g ... (d) definition / (t) next tab / (T) previous tab",
-                        theme::YELLOW,
-                    ),
-                    Some(PendingOperator::LeaderLsp) => (
-                        "<Space>l ... (a) actions / (f) format",
-                        theme::YELLOW,
-                    ),
-                    Some(PendingOperator::Delete) => ("d ... (d) delete line", theme::YELLOW),
-                    Some(PendingOperator::Yank) => ("y ... (y) yank line", theme::YELLOW),
-                    Some(PendingOperator::NextBracket) => {
-                        ("] ... (d) next diagnostic", theme::YELLOW)
-                    }
-                    Some(PendingOperator::PrevBracket) => {
-                        ("[ ... (d) previous diagnostic", theme::YELLOW)
-                    }
+                    Some(op) => pending_operator_hint(op),
                     None => (
                         "(i) insert / (v) visual / (<Space>e) files / (gt) tabs / (C-s) save",
                         theme::ACCENT,
@@ -993,26 +1215,7 @@ impl App {
                 }
                 Mode::Exiting => ("(y) save & quit / (n/q) quit", theme::RED),
                 Mode::Visual => match self.active_document().pending_operator {
-                    Some(PendingOperator::Leader) => (
-                        "<Space> ... (e) explorer / (l) lsp / (c) close tab",
-                        theme::YELLOW,
-                    ),
-                    Some(PendingOperator::Goto) => (
-                        "g ... (d) definition / (t) next tab / (T) previous tab",
-                        theme::YELLOW,
-                    ),
-                    Some(PendingOperator::LeaderLsp) => (
-                        "<Space>l ... (a) actions / (f) format",
-                        theme::YELLOW,
-                    ),
-                    Some(PendingOperator::Delete) => ("d ... (d) delete line", theme::YELLOW),
-                    Some(PendingOperator::Yank) => ("y ... (y) yank line", theme::YELLOW),
-                    Some(PendingOperator::NextBracket) => {
-                        ("] ... (d) next diagnostic", theme::YELLOW)
-                    }
-                    Some(PendingOperator::PrevBracket) => {
-                        ("[ ... (d) previous diagnostic", theme::YELLOW)
-                    }
+                    Some(op) => pending_operator_hint(op),
                     None => (
                         "(d) delete / (y) yank / (c) change / (<Space>l) lsp / (Esc) normal",
                         theme::PURPLE,
@@ -1021,6 +1224,21 @@ impl App {
             }
         };
 
+        Self::render_hint_text_row(buf, area, text, accent, bg);
+    }
+
+    fn render_hint_text_row(
+        buf: &mut ratatui::buffer::Buffer,
+        area: Rect,
+        text: &str,
+        accent: Color,
+        bg: Color,
+    ) {
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
+        let y = area.y;
+        let max_x = area.x + area.width;
         let key_style = Style::default()
             .fg(accent)
             .bg(bg)
@@ -1046,7 +1264,7 @@ impl App {
                 x = write_str_to_row(buf, x, y, max_x, &rest[pos..end], key_style);
                 rest = &rest[end..];
             } else {
-                x = write_str_to_row(buf, x, y, max_x, rest, desc_style);
+                x = write_str_to_row(buf, x, y, max_x, &rest[pos..], desc_style);
                 break;
             }
         }
@@ -1072,22 +1290,32 @@ impl App {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn draw_confirm_dialog(
-        frame: &mut Frame,
-        area: Rect,
-        title: &str,
-        question: &str,
-        save_key: &str,
-        save_label: &str,
-        discard_key: &str,
-        discard_label: &str,
-        accent: Color,
-    ) {
-        let popup_width = (fast_str_width(question) as u16 + 10)
-            .max(68)
-            .min(area.width.saturating_sub(2))
-            .max(20);
+    fn draw_confirm_dialog(frame: &mut Frame, area: Rect, dialog: ConfirmDialog<'_>) {
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
+        let ConfirmDialog {
+            title,
+            question,
+            save_key,
+            save_label,
+            discard_key,
+            discard_label,
+            accent,
+        } = dialog;
+        let hint = "Enter / Y confirm   ·   N / Q discard   ·   Esc cancel";
+        let actions_w = fast_str_width(save_key)
+            + fast_str_width(save_label)
+            + fast_str_width(discard_key)
+            + fast_str_width(discard_label)
+            + 12;
+        let content_w = fast_str_width(question)
+            .max(actions_w)
+            .max(fast_str_width(hint));
+        let max_w = area.width.saturating_sub(2).max(1).min(area.width);
+        let popup_width = u16::try_from(content_w.saturating_add(10).clamp(20, 68))
+            .unwrap_or(68)
+            .min(max_w);
         let popup_height = 8u16.min(area.height);
         let x = area.x + area.width.saturating_sub(popup_width) / 2;
         let y = area.y + area.height.saturating_sub(popup_height) / 2;
@@ -1116,10 +1344,7 @@ impl App {
                 ),
             ]),
             Line::from(""),
-            Line::from(Span::styled(
-                "Enter / Y confirm   ·   N / Q discard   ·   Esc cancel",
-                Style::default().fg(theme::TEXT_DIM),
-            )),
+            Line::from(Span::styled(hint, Style::default().fg(theme::TEXT_DIM))),
         ];
         let block = Block::default()
             .borders(Borders::ALL)
@@ -1201,8 +1426,13 @@ impl App {
             pane.buffer.text(),
             pane.buffer.styles(),
             &options,
-        ) {
-            frame.set_cursor_position(position);
+        ) && area.width > 0
+            && area.height > 0
+        {
+            frame.set_cursor_position(Position::new(
+                position.x.clamp(area.x, area.right().saturating_sub(1)),
+                position.y.clamp(area.y, area.bottom().saturating_sub(1)),
+            ));
         }
     }
     pub(super) fn tab_bar_spans(&self) -> Vec<Span<'static>> {
@@ -1339,17 +1569,25 @@ impl App {
         text
     }
     pub(super) fn completion_item_inner_width(item: &CompletionItem) -> usize {
+        let label_w = fast_str_width(&Self::sanitize_single_line(&item.label));
         let label_detail_w = item
             .label_details
             .as_ref()
             .and_then(|ld| ld.detail.as_deref())
-            .map(fast_str_width)
+            .map(|d| fast_str_width(&Self::sanitize_single_line(d)))
             .unwrap_or(0);
         let detail_w = Self::completion_inline_detail(item)
-            .map(|d| fast_str_width(d).min(28) + 2)
+            .map(|d| {
+                let sanitized = Self::sanitize_single_line(d);
+                if sanitized.is_empty() {
+                    0
+                } else {
+                    fast_str_width(&sanitized).min(28) + 2
+                }
+            })
             .unwrap_or(0);
         // 1 left pad + 3 badge + 1 space + label + label_details + detail + 1 right pad
-        1 + 3 + 1 + fast_str_width(&item.label) + label_detail_w + detail_w + 1
+        1 + 3 + 1 + label_w + label_detail_w + detail_w + 1
     }
     pub(super) fn compute_completion_popup_inner_width(
         items: &[CompletionItem],
@@ -1364,6 +1602,9 @@ impl App {
             .clamp(22, 62)
     }
     pub(super) fn draw_completion_popup(&mut self, frame: &mut Frame, area: Rect, text_area: Rect) {
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
         let CompletionUiState::Open(ref completion) = self.active_file().completion else {
             return;
         };
@@ -1375,38 +1616,51 @@ impl App {
         let selected_bg = theme::SELECTION_BG;
         let border_color = theme::BORDER_FOCUS;
         let prefix = self.identifier_prefix_at_cursor();
-        let prefix_lower: String = prefix.chars().flat_map(|c| c.to_lowercase()).collect();
+        let prefix_lower = prefix.to_lowercase();
 
         let visible_count = completion.filtered_indices.len().min(MAX_VISIBLE);
-        let popup_height = (visible_count as u16 + 2).min(area.height);
+        let popup_height = u16::try_from(visible_count.saturating_add(2))
+            .unwrap_or(u16::MAX)
+            .min(area.height);
 
-        let max_inner_width = self
-            .active_file()
-            .completion_popup_inner_width
-            .unwrap_or_else(|| {
-                completion
-                    .filtered_indices
-                    .iter()
-                    .skip(completion.scroll_offset)
-                    .take(visible_count)
-                    .filter_map(|&idx| completion.all_items.get(idx))
-                    .map(Self::completion_item_inner_width)
-                    .max()
-                    .unwrap_or(18)
-                    .clamp(22, 62)
-            }) as u16;
-        let popup_width = (max_inner_width + 2).min(area.width);
+        let max_inner_width = u16::try_from(
+            self.active_file()
+                .completion_popup_inner_width
+                .unwrap_or_else(|| {
+                    completion
+                        .filtered_indices
+                        .iter()
+                        .skip(completion.scroll_offset)
+                        .take(visible_count)
+                        .filter_map(|&idx| completion.all_items.get(idx))
+                        .map(Self::completion_item_inner_width)
+                        .max()
+                        .unwrap_or(18)
+                        .clamp(22, 62)
+                }),
+        )
+        .unwrap_or(u16::MAX);
+        let popup_width = max_inner_width.saturating_add(2).min(area.width);
         let inner_width = popup_width.saturating_sub(2) as usize;
 
-        let cursor_x = text_area.x + self.active_viewport().column_number as u16;
-        let cursor_y = text_area.y + self.active_viewport().row_number as u16;
+        let cursor_x = text_area.x.saturating_add(
+            u16::try_from(self.active_viewport().column_number).unwrap_or(u16::MAX),
+        );
+        let cursor_y = text_area
+            .y
+            .saturating_add(u16::try_from(self.active_viewport().row_number).unwrap_or(u16::MAX));
 
-        let x = cursor_x.min(area.x + area.width.saturating_sub(popup_width));
-        let y = if cursor_y + 1 + popup_height <= area.y + area.height {
-            cursor_y + 1
+        let area_right = area.x.saturating_add(area.width);
+        let area_bottom = area.y.saturating_add(area.height);
+        let max_x = area_right.saturating_sub(popup_width);
+        let max_y = area_bottom.saturating_sub(popup_height);
+        let x = cursor_x.clamp(area.x, max_x);
+        let raw_y = if cursor_y.saturating_add(1).saturating_add(popup_height) <= area_bottom {
+            cursor_y.saturating_add(1)
         } else {
             cursor_y.saturating_sub(popup_height)
         };
+        let y = raw_y.clamp(area.y, max_y);
 
         let popup_rect = Rect::new(x, y, popup_width, popup_height);
         let items: Vec<ListItem> = completion
@@ -1462,65 +1716,67 @@ impl App {
                 ];
 
                 let mut used_width = 5usize;
-                let label_lower: String =
-                    item.label.chars().flat_map(|c| c.to_lowercase()).collect();
-                if !deprecated && !prefix_lower.is_empty() && label_lower.starts_with(&prefix_lower)
+                let sanitized_label = Self::sanitize_single_line(&item.label);
+                used_width += fast_str_width(&sanitized_label);
+                if !deprecated
+                    && let Some(split_byte) =
+                        prefix_highlight_split_byte(&sanitized_label, &prefix_lower)
                 {
-                    let match_chars = prefix.chars().count();
-                    let split_byte = item
-                        .label
-                        .char_indices()
-                        .nth(match_chars)
-                        .map(|(idx, _)| idx)
-                        .unwrap_or(item.label.len());
                     let highlight_fg = if is_selected {
                         theme::YELLOW
                     } else {
                         theme::CYAN
                     };
                     spans.push(Span::styled(
-                        &item.label[..split_byte],
+                        sanitized_label[..split_byte].to_string(),
                         Style::default()
                             .bg(row_bg)
                             .fg(highlight_fg)
                             .add_modifier(Modifier::BOLD),
                     ));
-                    if split_byte < item.label.len() {
-                        spans.push(Span::styled(&item.label[split_byte..], label_style));
+                    if split_byte < sanitized_label.len() {
+                        spans.push(Span::styled(
+                            sanitized_label[split_byte..].to_string(),
+                            label_style,
+                        ));
                     }
                 } else {
-                    spans.push(Span::styled(&item.label, label_style));
+                    spans.push(Span::styled(sanitized_label, label_style));
                 }
-                used_width += fast_str_width(&item.label);
 
                 if let Some(ref ld) = item.label_details
                     && let Some(ref ld_detail) = ld.detail
-                    && !ld_detail.is_empty()
                 {
-                    let muted = Style::default().bg(row_bg).fg(if is_selected {
-                        theme::TEXT
-                    } else {
-                        theme::TEXT_MUTED
-                    });
-                    spans.push(Span::styled(ld_detail.as_str(), muted));
-                    used_width += fast_str_width(ld_detail);
+                    let sanitized_ld_detail = Self::sanitize_single_line(ld_detail);
+                    if !sanitized_ld_detail.is_empty() {
+                        let muted = Style::default().bg(row_bg).fg(if is_selected {
+                            theme::TEXT
+                        } else {
+                            theme::TEXT_MUTED
+                        });
+                        used_width += fast_str_width(&sanitized_ld_detail);
+                        spans.push(Span::styled(sanitized_ld_detail, muted));
+                    }
                 }
 
                 if let Some(detail) = Self::completion_inline_detail(item) {
-                    let max_detail_w = inner_width.saturating_sub(used_width + 3).min(28);
-                    if max_detail_w >= 4 {
-                        let (shown, shown_w) = detail.unicode_truncate(max_detail_w);
-                        let pad = inner_width.saturating_sub(used_width + shown_w + 1).max(1);
-                        let detail_fg = if is_selected {
-                            theme::TEXT_MUTED
-                        } else {
-                            theme::TEXT_DIM
-                        };
-                        spans.push(Span::styled(" ".repeat(pad), Style::default().bg(row_bg)));
-                        spans.push(Span::styled(
-                            shown.to_string(),
-                            Style::default().bg(row_bg).fg(detail_fg),
-                        ));
+                    let sanitized_detail = Self::sanitize_single_line(detail);
+                    if !sanitized_detail.is_empty() {
+                        let max_detail_w = inner_width.saturating_sub(used_width + 3).min(28);
+                        if max_detail_w >= 4 {
+                            let (shown, shown_w) = sanitized_detail.unicode_truncate(max_detail_w);
+                            let pad = inner_width.saturating_sub(used_width + shown_w + 1).max(1);
+                            let detail_fg = if is_selected {
+                                theme::TEXT_MUTED
+                            } else {
+                                theme::TEXT_DIM
+                            };
+                            spans.push(Span::styled(" ".repeat(pad), Style::default().bg(row_bg)));
+                            spans.push(Span::styled(
+                                shown.to_string(),
+                                Style::default().bg(row_bg).fg(detail_fg),
+                            ));
+                        }
                     }
                 }
 
@@ -1553,9 +1809,10 @@ impl App {
 
         self.draw_completion_doc_pane(frame, area, popup_rect);
     }
-    pub(super) fn build_completion_doc_buffer(
+    fn build_completion_doc_buffer_with_formatted(
         item: &CompletionItem,
-        show_loading: bool,
+        formatted_doc: Option<&crate::text::ReadOnlyText>,
+        loading_state: DocLoadingState,
         inner_width: usize,
     ) -> crate::text::ReadOnlyText {
         use crate::render::decorations::{StyledTextBuilder, documentation_to_read_only};
@@ -1567,24 +1824,32 @@ impl App {
         let label_style = Style::default()
             .fg(theme::TEXT_BRIGHT)
             .add_modifier(Modifier::BOLD);
+        let sanitized_label = Self::sanitize_single_line(&item.label);
         builder.push_line_segments(&[
             (badge, badge_style),
             (" ", Style::default()),
-            (item.label.as_str(), label_style),
+            (sanitized_label.as_str(), label_style),
         ]);
-        if let Some(ref detail) = item.detail
-            && !detail.is_empty()
-        {
-            builder.push_styled_line(detail, Style::default().fg(theme::ACCENT_BRIGHT));
+        if let Some(ref detail) = item.detail {
+            let sanitized_detail = Self::sanitize_single_line(detail);
+            if !sanitized_detail.is_empty() {
+                builder
+                    .push_styled_line(&sanitized_detail, Style::default().fg(theme::ACCENT_BRIGHT));
+            }
         }
         let divider_style = Style::default().fg(theme::BORDER);
-        if let Some(ref doc) = item.documentation {
+        if let Some(formatted) = formatted_doc {
+            if inner_width > 0 {
+                builder.push_styled_line(&"─".repeat(inner_width), divider_style);
+            }
+            builder.push_styled_text(formatted);
+        } else if let Some(ref doc) = item.documentation {
             if inner_width > 0 {
                 builder.push_styled_line(&"─".repeat(inner_width), divider_style);
             }
             let formatted = documentation_to_read_only(doc);
             builder.push_styled_text(&formatted);
-        } else if show_loading {
+        } else if loading_state == DocLoadingState::Loading {
             if inner_width > 0 {
                 builder.push_styled_line(&"─".repeat(inner_width), divider_style);
             }
@@ -1596,6 +1861,81 @@ impl App {
             );
         }
         builder.finish()
+    }
+    pub(super) fn build_completion_doc_buffer(
+        item: &CompletionItem,
+        loading_state: DocLoadingState,
+        inner_width: usize,
+    ) -> crate::text::ReadOnlyText {
+        Self::build_completion_doc_buffer_with_formatted(item, None, loading_state, inner_width)
+    }
+    pub(super) fn cached_completion_doc_buffer(
+        &self,
+        item: &CompletionItem,
+        loading_state: DocLoadingState,
+        inner_width: usize,
+    ) -> Rc<crate::text::ReadOnlyText> {
+        let show_loading = loading_state == DocLoadingState::Loading;
+        let (badge, badge_color) = Self::completion_kind_badge(item.kind);
+        let doc_key = item.documentation.as_ref().map(|doc| match doc {
+            Documentation::String(s) => (s.as_str(), false),
+            Documentation::MarkupContent(mc) => (
+                mc.value.as_str(),
+                mc.kind == gen_lsp_types::MarkupKind::Markdown,
+            ),
+        });
+        let cached = {
+            let cache = self.active_file().completion_doc_cache.borrow();
+            cache.as_ref().and_then(|entry| {
+                let k = &entry.key;
+                let doc_matches = match (&k.doc, doc_key) {
+                    (None, None) => true,
+                    (Some((cached_raw, cached_md)), Some((raw, md))) => {
+                        cached_raw.as_str() == raw && *cached_md == md
+                    }
+                    _ => false,
+                };
+                if k.badge == badge
+                    && k.badge_color == badge_color
+                    && k.label == item.label
+                    && k.detail == item.detail
+                    && doc_matches
+                    && k.show_loading == show_loading
+                    && k.inner_width == inner_width
+                {
+                    Some(Rc::clone(&entry.text))
+                } else {
+                    None
+                }
+            })
+        };
+        if let Some(text) = cached {
+            return text;
+        }
+        let formatted_doc = item
+            .documentation
+            .as_ref()
+            .map(|doc| self.formatted_doc_text_cached(doc));
+        let text = Rc::new(Self::build_completion_doc_buffer_with_formatted(
+            item,
+            formatted_doc.as_deref(),
+            loading_state,
+            inner_width,
+        ));
+        let entry = file_state::CompletionDocCacheEntry {
+            key: file_state::CompletionDocCacheKey {
+                badge,
+                badge_color,
+                label: item.label.clone(),
+                detail: item.detail.clone(),
+                doc: doc_key.map(|(raw, md)| (raw.to_string(), md)),
+                show_loading,
+                inner_width,
+            },
+            text: Rc::clone(&text),
+        };
+        *self.active_file().completion_doc_cache.borrow_mut() = Some(entry);
+        text
     }
     pub(super) fn draw_completion_doc_pane(
         &mut self,
@@ -1660,7 +2000,9 @@ impl App {
             return;
         };
 
-        let (item, show_loading) = {
+        let inner_width = doc_rect.width.saturating_sub(2).max(1) as usize;
+        let inner_height = doc_rect.height.saturating_sub(2).max(1) as usize;
+        let doc_text = {
             let CompletionUiState::Open(ref completion) = self.active_file().completion else {
                 return;
             };
@@ -1679,19 +2021,20 @@ impl App {
             if item.documentation.is_none() && item.detail.is_none() && !show_loading {
                 return;
             }
-            (item.clone(), show_loading)
+            let loading_state = if show_loading {
+                DocLoadingState::Loading
+            } else {
+                DocLoadingState::Idle
+            };
+            self.cached_completion_doc_buffer(item, loading_state, inner_width)
         };
-
-        let inner_width = doc_rect.width.saturating_sub(2).max(1) as usize;
-        let inner_height = doc_rect.height.saturating_sub(2).max(1) as usize;
-        let doc_text = Self::build_completion_doc_buffer(&item, show_loading, inner_width);
 
         let CompletionUiState::Open(ref mut completion) = self.active_file_mut().completion else {
             return;
         };
         let doc_focused = completion.doc_focused;
         completion.doc_view.resize(inner_width, inner_height);
-        completion.doc_view.ensure_visible(&doc_text);
+        completion.doc_view.ensure_visible(&*doc_text);
         let options = crate::render::TextViewOptions {
             title: Some(if doc_focused {
                 "Docs [RO] (focused)".to_string()
@@ -1719,7 +2062,7 @@ impl App {
             frame,
             doc_rect,
             &completion.doc_view,
-            &doc_text,
+            &*doc_text,
             doc_text.styles(),
             &options,
         );
@@ -1730,46 +2073,83 @@ impl App {
         area: Rect,
         request: &ShowMessageRequestState,
     ) {
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
         const MAX_VISIBLE: usize = 8;
-        let visible_count = request.actions.len().min(MAX_VISIBLE);
+        let msg = Self::sanitize_single_line(&request.message);
         let hint = "Enter: choose / Esc: dismiss / j,k or 1-9: navigate";
-        let max_w = std::iter::once(fast_str_width(&request.message))
-            .chain(std::iter::once(fast_str_width(hint)))
-            .chain(
-                request
-                    .actions
-                    .iter()
-                    .skip(request.selected.saturating_sub(MAX_VISIBLE - 1))
-                    .take(visible_count)
-                    .map(|action| fast_str_width(&action.title) + 2),
-            )
-            .max()
-            .unwrap_or(32)
-            .clamp(32, 76) as u16;
-        let popup_width = (max_w + 4).min(area.width);
-        let popup_height = (visible_count as u16 + 4).min(area.height);
+        let sanitized_actions: Vec<String> = request
+            .actions
+            .iter()
+            .map(|action| Self::sanitize_single_line(&action.title))
+            .collect();
+        let selected = if sanitized_actions.is_empty() {
+            0
+        } else {
+            request.selected.min(sanitized_actions.len() - 1)
+        };
+        let initial_visible = sanitized_actions.len().min(MAX_VISIBLE);
+        let initial_start = selected
+            .saturating_sub(initial_visible.saturating_sub(1))
+            .min(sanitized_actions.len().saturating_sub(initial_visible));
+        let max_w = u16::try_from(
+            std::iter::once(fast_str_width(&msg))
+                .chain(std::iter::once(fast_str_width(hint)))
+                .chain(
+                    sanitized_actions
+                        .iter()
+                        .enumerate()
+                        .skip(initial_start)
+                        .take(initial_visible)
+                        .map(|(idx, title)| {
+                            let prefix_w = (idx + 1).to_string().len() + 2;
+                            prefix_w + fast_str_width(title)
+                        }),
+                )
+                .max()
+                .unwrap_or(32)
+                .clamp(32, 76),
+        )
+        .unwrap_or(76);
+        let popup_width = max_w.saturating_add(4).min(area.width);
+        let inner_width = popup_width.saturating_sub(2).max(1) as usize;
+        let msg_rows = wrapped_line_count(&msg, inner_width);
+        let hint_rows = wrapped_line_count(hint, inner_width);
+        let max_inner_height = area.height.saturating_sub(2) as usize;
+        let fixed_rows = msg_rows
+            .saturating_add(1 /* blank */)
+            .saturating_add(hint_rows);
+        let visible_count = sanitized_actions
+            .len()
+            .min(MAX_VISIBLE)
+            .min(max_inner_height.saturating_sub(fixed_rows));
+        let popup_height =
+            u16::try_from(fixed_rows.saturating_add(visible_count).saturating_add(2))
+                .unwrap_or(u16::MAX)
+                .min(area.height);
         let x = area.x + (area.width.saturating_sub(popup_width)) / 2;
         let y = area.y + (area.height.saturating_sub(popup_height)) / 2;
         let popup_rect = Rect::new(x, y, popup_width, popup_height);
         let mut lines = vec![
-            Line::from(Span::styled(
-                Self::sanitize_single_line(&request.message),
-                Style::default().fg(theme::TEXT_BRIGHT),
-            )),
+            Line::from(Span::styled(msg, Style::default().fg(theme::TEXT_BRIGHT))),
             Line::from(""),
         ];
-        let start = request
-            .selected
-            .saturating_sub(MAX_VISIBLE.saturating_sub(1));
-        for (offset, action) in request
-            .actions
+        let start = if visible_count == 0 {
+            0
+        } else {
+            selected
+                .saturating_sub(visible_count.saturating_sub(1))
+                .min(sanitized_actions.len().saturating_sub(visible_count))
+        };
+        for (offset, title) in sanitized_actions
             .iter()
             .skip(start)
             .take(visible_count)
             .enumerate()
         {
             let idx = start + offset;
-            let style = if idx == request.selected {
+            let style = if idx == selected {
                 Style::default()
                     .bg(theme::SELECTION_BG)
                     .fg(theme::TEXT_BRIGHT)
@@ -1777,10 +2157,9 @@ impl App {
             } else {
                 Style::default().fg(theme::TEXT).bg(theme::OVERLAY)
             };
-            lines.push(Line::from(Span::styled(
-                format!(" {} {}", idx + 1, action.title),
-                style,
-            )));
+            let raw_row = format!(" {} {}", idx + 1, title);
+            let (row, _) = fast_unicode_truncate(&raw_row, inner_width);
+            lines.push(Line::from(Span::styled(row.to_string(), style)));
         }
         lines.push(Line::from(Span::styled(
             hint,
@@ -1810,12 +2189,11 @@ impl App {
         &self,
         frame: &mut Frame,
         area: Rect,
-        resolving: bool,
+        kind: CodeActionPendingKind,
     ) {
-        let loading_text = if resolving {
-            "Applying code action..."
-        } else {
-            "Loading code actions..."
+        let loading_text = match kind {
+            CodeActionPendingKind::Resolving => "Applying code action...",
+            CodeActionPendingKind::Fetching => "Loading code actions...",
         };
         let mut lines = vec![Line::from(Span::styled(
             loading_text,
@@ -1834,14 +2212,19 @@ impl App {
             Style::default().fg(theme::TEXT_DIM),
         )));
 
-        let max_line_w = lines
-            .iter()
-            .map(|l| l.width())
-            .max()
-            .unwrap_or(24)
-            .clamp(26, 60) as u16;
-        let popup_width = (max_line_w + 4).min(area.width);
-        let popup_height = (lines.len() as u16 + 2).min(area.height);
+        let max_line_w = u16::try_from(
+            lines
+                .iter()
+                .map(|l| l.width())
+                .max()
+                .unwrap_or(24)
+                .clamp(26, 60),
+        )
+        .unwrap_or(60);
+        let popup_width = max_line_w.saturating_add(4).min(area.width);
+        let popup_height = u16::try_from(lines.len().saturating_add(2))
+            .unwrap_or(u16::MAX)
+            .min(area.height);
         let x = area.x + (area.width.saturating_sub(popup_width)) / 2;
         let y = area.y + (area.height.saturating_sub(popup_height)) / 2;
         let popup_rect = Rect::new(x, y, popup_width, popup_height);
@@ -1886,16 +2269,24 @@ impl App {
             .take(visible_count)
             .map(|action| {
                 let kind_w = Self::code_action_kind_label(action)
-                    .map(|k| fast_str_width(k) + 3)
+                    .map(|k| {
+                        let sanitized = Self::sanitize_single_line(k);
+                        if sanitized.is_empty() {
+                            0
+                        } else {
+                            fast_str_width(&sanitized) + 3
+                        }
+                    })
                     .unwrap_or(0);
-                let title_w = fast_str_width(Self::code_action_title(action));
+                let title_w =
+                    fast_str_width(&Self::sanitize_single_line(Self::code_action_title(action)));
                 let pref_w = if Self::is_code_action_preferred(action) {
                     2
                 } else {
                     0
                 };
                 let disabled_w = Self::code_action_disabled_reason(action)
-                    .map(|r| fast_str_width(r) + 13)
+                    .map(|r| fast_str_width(&Self::sanitize_single_line(r)) + 13)
                     .unwrap_or(0);
                 kind_w + title_w + pref_w + disabled_w
             })
@@ -1924,22 +2315,25 @@ impl App {
                     theme::OVERLAY
                 };
                 if let Some(kind) = Self::code_action_kind_label(action) {
-                    let kind_color = if is_selected {
-                        theme::ACCENT_BRIGHT
-                    } else if kind.starts_with("quickfix") {
-                        theme::YELLOW
-                    } else if kind.starts_with("refactor") {
-                        theme::PURPLE
-                    } else {
-                        theme::CYAN
-                    };
-                    spans.push(Span::styled(
-                        format!("[{kind}] "),
-                        Style::default()
-                            .fg(kind_color)
-                            .bg(row_bg)
-                            .add_modifier(Modifier::BOLD),
-                    ));
+                    let kind = Self::sanitize_single_line(kind);
+                    if !kind.is_empty() {
+                        let kind_color = if is_selected {
+                            theme::ACCENT_BRIGHT
+                        } else if kind.starts_with("quickfix") {
+                            theme::YELLOW
+                        } else if kind.starts_with("refactor") {
+                            theme::PURPLE
+                        } else {
+                            theme::CYAN
+                        };
+                        spans.push(Span::styled(
+                            format!("[{kind}] "),
+                            Style::default()
+                                .fg(kind_color)
+                                .bg(row_bg)
+                                .add_modifier(Modifier::BOLD),
+                        ));
+                    }
                 }
                 let title_style = if disabled.is_some() {
                     Style::default().fg(theme::TEXT_DIM).bg(row_bg)
@@ -1951,7 +2345,10 @@ impl App {
                 } else {
                     Style::default().fg(theme::TEXT).bg(row_bg)
                 };
-                spans.push(Span::styled(Self::code_action_title(action), title_style));
+                spans.push(Span::styled(
+                    Self::sanitize_single_line(Self::code_action_title(action)),
+                    title_style,
+                ));
                 if Self::is_code_action_preferred(action) {
                     spans.push(Span::styled(
                         " ★",
@@ -1959,6 +2356,7 @@ impl App {
                     ));
                 }
                 if let Some(reason) = disabled {
+                    let reason = Self::sanitize_single_line(reason);
                     spans.push(Span::styled(
                         format!(" (disabled: {reason})"),
                         Style::default().fg(theme::TEXT_DIM).bg(row_bg),
@@ -2018,7 +2416,7 @@ impl App {
         if self.active_file().diagnostics.is_empty() {
             return None;
         }
-        let line_u32 = line_no as u32;
+        let line_u32 = u32::try_from(line_no).unwrap_or(u32::MAX);
         let first_candidate = self.first_diagnostic_candidate(line_u32);
         self.active_file().diagnostics[first_candidate..]
             .iter()
@@ -2078,16 +2476,20 @@ impl App {
             return Vec::new();
         }
         let tree_len = self.active_buffer().tree().get_tree_len();
-        let start_line = self
-            .active_buffer()
-            .tree()
-            .get_line_and_offset_at(visible_start)
-            .0 as u32;
-        let end_line = self
-            .active_buffer()
-            .tree()
-            .get_line_and_offset_at(visible_end.min(tree_len))
-            .0 as u32;
+        let start_line = u32::try_from(
+            self.active_buffer()
+                .tree()
+                .get_line_and_offset_at(visible_start)
+                .0,
+        )
+        .unwrap_or(u32::MAX);
+        let end_line = u32::try_from(
+            self.active_buffer()
+                .tree()
+                .get_line_and_offset_at(visible_end.min(tree_len))
+                .0,
+        )
+        .unwrap_or(u32::MAX);
         let first_candidate = self.first_diagnostic_candidate(start_line);
         let mut ranges = Vec::new();
         for d in self.active_file().diagnostics[first_candidate..]
@@ -2099,11 +2501,13 @@ impl App {
             let mut end = self.lsp_position_to_byte_offset(d.range.end);
             if end <= start {
                 let rest = self.active_buffer().tree().get_bytes_starting_at(start);
-                let step = std::str::from_utf8(rest)
-                    .ok()
-                    .and_then(|s| s.chars().next().map(char::len_utf8))
+                let prefix = &rest[..rest.len().min(4)];
+                let step = prefix
+                    .utf8_chunks()
+                    .next()
+                    .and_then(|chunk| chunk.valid().chars().next().map(char::len_utf8))
                     .unwrap_or(1);
-                end = min(start + step, tree_len);
+                end = min(start.saturating_add(step), tree_len);
             }
             if end <= visible_start || start >= visible_end {
                 continue;
@@ -2125,14 +2529,39 @@ impl App {
             .map(str::trim)
             .find(|line| !line.is_empty())
             .unwrap_or("");
-        first
-            .chars()
-            .filter_map(|ch| match ch {
-                '\t' => Some(' '),
-                c if c.is_control() => None,
-                c => Some(c),
-            })
-            .collect()
+        let mut out = String::with_capacity(first.len());
+        let mut chars = first.chars().peekable();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '\x1b' => match chars.peek().copied() {
+                    Some('[') => {
+                        chars.next();
+                        for c in chars.by_ref() {
+                            if ('@'..='~').contains(&c) {
+                                break;
+                            }
+                        }
+                    }
+                    Some(']') => {
+                        chars.next();
+                        while let Some(c) = chars.next() {
+                            if c == '\x07' {
+                                break;
+                            }
+                            if c == '\x1b' && chars.peek() == Some(&'\\') {
+                                chars.next();
+                                break;
+                            }
+                        }
+                    }
+                    _ => {}
+                },
+                '\t' => out.push(' '),
+                c if c.is_control() => {}
+                c => out.push(c),
+            }
+        }
+        out
     }
     pub(super) fn logs_footer_shows_server_logs(&self) -> bool {
         if self.documents.is_empty() {
@@ -2143,9 +2572,11 @@ impl App {
             && self.diagnostic_at_cursor_or_line().is_none()
     }
     pub(super) fn format_progress_item(item: &LspProgressItem) -> String {
+        use std::fmt::Write as _;
+
         let mut out = Self::sanitize_single_line(&item.title);
         if let Some(pct) = item.percentage {
-            out.push_str(&format!(" {}%", pct));
+            let _ = write!(out, " {pct}%");
         }
         if let Some(ref msg) = item.message {
             let clean_msg = Self::sanitize_single_line(msg);
@@ -2230,13 +2661,13 @@ impl App {
         }
 
         if let Some(ref server_info) = self.server_info {
-            if !spans.is_empty() {
-                spans.push(Span::raw(" | "));
+            let server_name = Self::sanitize_single_line(&server_info.name);
+            if !server_name.is_empty() {
+                if !spans.is_empty() {
+                    spans.push(Span::raw(" | "));
+                }
+                spans.push(Span::styled(server_name, Style::default().fg(theme::GREEN)));
             }
-            spans.push(Span::styled(
-                &server_info.name,
-                Style::default().fg(theme::GREEN),
-            ));
         }
 
         if let Some(log) = self.latest_visible_server_log() {
@@ -2422,7 +2853,7 @@ impl App {
                 )]);
             }
         }
-        let query_range = self.get_query_range(visible_start);
+        let query_range = self.query_range(visible_start);
         let highlights_available = self.active_file().highlights_query.is_some()
             && self.active_file().syntax_tree.is_some()
             && self.active_file().highlight_styles.is_some();
@@ -2486,5 +2917,578 @@ impl App {
             }
         }
         lines
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+
+    use gen_lsp_types::{
+        CodeActionDisabled, CompletionItemLabelDetails, MarkupContent, MarkupKind,
+        MessageActionItem,
+    };
+    use ratatui::{Terminal, backend::TestBackend, buffer::Buffer};
+
+    use super::*;
+
+    fn ui_test_app(content: &str, width: usize, height: usize) -> App {
+        let (_tx, rx) = mpsc::channel();
+        App::new(
+            content,
+            width,
+            height,
+            true,
+            None,
+            "src/main.rs".to_string(),
+            None,
+            None,
+            rx,
+        )
+    }
+
+    fn buffer_all_text(buf: &Buffer) -> String {
+        let area = buf.area;
+        let mut out = String::new();
+        for y in area.y..area.bottom() {
+            for x in area.x..area.right() {
+                out.push_str(buf[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    fn buffer_row_text(buf: &Buffer, y: u16) -> String {
+        let area = buf.area;
+        let mut out = String::new();
+        for x in area.x..area.right() {
+            out.push_str(buf[(x, y)].symbol());
+        }
+        out
+    }
+
+    #[test]
+    fn draw_confirm_dialog_small_terminal_does_not_overflow_and_pluralizes_multi_dirty_tabs() {
+        let mut app = ui_test_app("first\n", 80, 24);
+        // Dirty tab 1
+        app.active_buffer_mut().insert_text(0, "x").unwrap();
+        // Add a second dirty tab
+        let buf2_id = app.buffers.insert(crate::buffer::Buffer::editable(
+            "src/other.rs".to_string(),
+            "second\n",
+        ));
+        app.buffers
+            .get_mut(buf2_id)
+            .unwrap()
+            .insert_text(0, "y")
+            .unwrap();
+        let doc2 = {
+            let buffer = app.buffers.get(buf2_id).unwrap();
+            Document::new(
+                buf2_id,
+                buffer.text(),
+                "ysecond\n",
+                75,
+                19,
+                true,
+                None,
+                "src/other.rs".to_string(),
+                None,
+                None,
+            )
+        };
+        app.documents.push(doc2);
+        app.active_document_mut().mode = Mode::Exiting;
+        assert_eq!(app.dirty_tab_count(), 2);
+
+        // 12x11 terminal must not panic or overflow width
+        let mut tiny = Terminal::new(TestBackend::new(12, 11)).unwrap();
+        tiny.draw(|frame| app.draw(frame)).unwrap();
+
+        // Standard terminal renders plural "Save all" wording
+        let mut normal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        normal.draw(|frame| app.draw(frame)).unwrap();
+        let text = buffer_all_text(normal.backend().buffer());
+        assert!(
+            text.contains("2 unsaved files. Save all before exiting?"),
+            "expected plural quit question, got:\n{text}"
+        );
+        assert!(
+            text.contains("Save all & quit"),
+            "expected 'Save all & quit' label, got:\n{text}"
+        );
+        assert!(
+            text.contains("Discard all & quit"),
+            "expected 'Discard all & quit' label, got:\n{text}"
+        );
+
+        // When only 1 tab is dirty, keep singular wording
+        app.buffers.get_mut(buf2_id).unwrap().mark_clean();
+        assert_eq!(app.dirty_tab_count(), 1);
+        normal.draw(|frame| app.draw(frame)).unwrap();
+        let singular_text = buffer_all_text(normal.backend().buffer());
+        assert!(
+            singular_text.contains("Save changes before exiting?"),
+            "expected singular quit question, got:\n{singular_text}"
+        );
+        assert!(
+            singular_text.contains("Save & quit"),
+            "expected singular 'Save & quit', got:\n{singular_text}"
+        );
+    }
+
+    #[test]
+    fn draw_show_message_popup_long_wrapped_message_preserves_actions_and_hint() {
+        let mut app = ui_test_app("fn main() {}\n", 80, 24);
+        let long_msg = "rust-analyzer encountered a workspace configuration mismatch across multiple crates and requires you to select how to reload the project metadata now.";
+        app.show_message_request = Some(ShowMessageRequestState {
+            id: RequestId::from(1),
+            message: long_msg.to_string(),
+            actions: vec![
+                MessageActionItem {
+                    title: "Reload workspace".to_string(),
+                    properties: Default::default(),
+                },
+                MessageActionItem {
+                    title: "Ignore for now".to_string(),
+                    properties: Default::default(),
+                },
+                MessageActionItem {
+                    title: "Open settings".to_string(),
+                    properties: Default::default(),
+                },
+            ],
+            selected: 1,
+        });
+
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let text = buffer_all_text(terminal.backend().buffer());
+        assert!(
+            text.contains("Reload workspace"),
+            "expected first action visible, got:\n{text}"
+        );
+        assert!(
+            text.contains("Open settings"),
+            "expected last action visible, got:\n{text}"
+        );
+        assert!(
+            text.contains("Enter: choose / Esc: dismiss / j,k or 1-9: navigate"),
+            "expected hint line visible without clipping, got:\n{text}"
+        );
+    }
+
+    #[test]
+    fn lsp_strings_are_sanitized_in_widgets() {
+        let mut app = ui_test_app("fn main() {\n    foo\n}\n", 80, 24);
+        app.server_info = Some(ServerInfo {
+            name: "rust-\x1b[31manalyzer\x1b[0m\nsecond".to_string(),
+            version: None,
+        });
+
+        // 1. Top bar server info + completion popup items
+        app.active_document_mut().mode = Mode::Insert;
+        app.active_file_mut().completion = CompletionUiState::Open(Box::new(CompletionState {
+            all_items: vec![CompletionItem {
+                label: "foo\x1b[31m_bar\x1b[0m\nbad".to_string(),
+                detail: Some("fn()\t\x07->\r ()\nmore".to_string()),
+                label_details: Some(CompletionItemLabelDetails {
+                    detail: Some("(\x1b[1mx\x1b[0m)\nnext".to_string()),
+                    description: Some("\x1b[32mdesc\x1b[0m".to_string()),
+                }),
+                ..Default::default()
+            }],
+            filtered_indices: vec![0],
+            lowercase_filter_keys: vec!["foo_bar".to_string()],
+            is_incomplete: false,
+            selected: 0,
+            scroll_offset: 0,
+            triggered_by_char: false,
+            doc_view: BufferView::default(),
+            doc_focused: false,
+            doc_keymap: NormalKeyParser::default(),
+            pending_resolve_idx: None,
+            resolved_indices: HashSet::new(),
+        }));
+
+        let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let comp_text = buffer_all_text(terminal.backend().buffer());
+        assert!(comp_text.contains("rust-analyzer"), "got:\n{comp_text}");
+        assert!(comp_text.contains("foo_bar"), "got:\n{comp_text}");
+        assert!(!comp_text.contains('\x1b'));
+        assert!(!comp_text.contains('\x07'));
+        assert!(!comp_text.contains("[31m"));
+        assert!(!comp_text.contains("bad"));
+
+        // 2. Code actions popup
+        app.active_file_mut().completion = CompletionUiState::Closed;
+        app.active_document_mut().mode = Mode::Normal;
+        app.active_file_mut().code_actions = CodeActionUiState::Open(CodeActionState {
+            actions: vec![CodeActionResponse::CodeAction(CodeAction {
+                title: "Import\t\x1b[33mfoo\x1b[0m\nsecond".to_string(),
+                kind: Some(CodeActionKind::Custom("quickfix\x1b[31m\nnext".into())),
+                disabled: Some(CodeActionDisabled::new(
+                    "bad\x1b[31m\x07reason\nline2".to_string(),
+                )),
+                ..Default::default()
+            })],
+            selected: 0,
+            scroll_offset: 0,
+            version: 0,
+        });
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let ca_text = buffer_all_text(terminal.backend().buffer());
+        assert!(ca_text.contains("[quickfix]"), "got:\n{ca_text}");
+        assert!(ca_text.contains("Import foo"), "got:\n{ca_text}");
+        assert!(ca_text.contains("(disabled: badreason)"), "got:\n{ca_text}");
+        assert!(!ca_text.contains('\x1b'));
+        assert!(!ca_text.contains("[33m"));
+        assert!(!ca_text.contains("line2"));
+
+        // 3. Show message request action titles
+        app.active_file_mut().code_actions = CodeActionUiState::Closed;
+        app.show_message_request = Some(ShowMessageRequestState {
+            id: RequestId::from(2),
+            message: "Choose\x1b[31m action\x1b[0m".to_string(),
+            actions: vec![MessageActionItem {
+                title: "Apply\t\x1b[32mnow\x1b[0m\nignored".to_string(),
+                properties: Default::default(),
+            }],
+            selected: 0,
+        });
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let msg_text = buffer_all_text(terminal.backend().buffer());
+        assert!(msg_text.contains("Choose action"), "got:\n{msg_text}");
+        assert!(msg_text.contains("1 Apply now"), "got:\n{msg_text}");
+        assert!(!msg_text.contains('\x1b'));
+        assert!(!msg_text.contains("ignored"));
+    }
+
+    #[test]
+    fn top_bar_and_footer_render_right_section_on_exact_fit() {
+        let app = ui_test_app("hello\n", 80, 24);
+
+        // Compute exact widths for top bar tab strip and breadcrumb strip
+        let tab_left_w = "  ◆ tuixt  │  ".chars().count()
+            + app
+                .tab_bar_spans()
+                .iter()
+                .map(|s| fast_str_width(&s.content))
+                .sum::<usize>();
+        let tab_right_w = fast_str_width(" RUST ") + fast_str_width("  1 tab  ");
+        let exact_tab_w = (tab_left_w + tab_right_w) as u16;
+
+        let mut tab_term = Terminal::new(TestBackend::new(exact_tab_w, 2)).unwrap();
+        tab_term
+            .draw(|frame| app.draw_top_bar(frame, frame.area()))
+            .unwrap();
+        let tab_row = buffer_row_text(tab_term.backend().buffer(), 0);
+        assert!(
+            tab_row.contains("RUST") && tab_row.contains("1 tab"),
+            "expected right section on exact-fit tab strip (w={exact_tab_w}), got: {tab_row:?}"
+        );
+
+        // Exact fit for breadcrumb strip: "  src  ›  main.rs" + "UTF-8  ·  LF  "
+        let crumb_left_w = fast_str_width("  src  ›  main.rs");
+        let crumb_right_w = fast_str_width("UTF-8  ·  LF  ");
+        let exact_crumb_w = (crumb_left_w + crumb_right_w) as u16;
+        let mut crumb_term = Terminal::new(TestBackend::new(exact_crumb_w, 2)).unwrap();
+        crumb_term
+            .draw(|frame| app.draw_top_bar(frame, frame.area()))
+            .unwrap();
+        let crumb_row = buffer_row_text(crumb_term.backend().buffer(), 1);
+        assert!(
+            crumb_row.contains("UTF-8  ·  LF"),
+            "expected right section on exact-fit breadcrumb strip (w={exact_crumb_w}), got: {crumb_row:?}"
+        );
+
+        // Exact fit for footer status row: " NORMAL   main.rs" + "✓ clean  │  Ln 1, Col 1  │  RUST  "
+        let status_left_w = fast_str_width(" NORMAL ") + 2 + fast_str_width("main.rs");
+        let status_right_w = fast_str_width("✓ clean  │  Ln 1, Col 1  │  RUST  ");
+        let exact_footer_w = (status_left_w + status_right_w) as u16;
+        let mut footer_term = Terminal::new(TestBackend::new(exact_footer_w, 3)).unwrap();
+        footer_term
+            .draw(|frame| app.draw_footer(frame, frame.area(), 1, 1))
+            .unwrap();
+        let status_row = buffer_row_text(footer_term.backend().buffer(), 0);
+        assert!(
+            status_row.contains("✓ clean") && status_row.contains("RUST"),
+            "expected right section on exact-fit footer (w={exact_footer_w}), got: {status_row:?}"
+        );
+    }
+
+    #[test]
+    fn render_hint_text_row_does_not_duplicate_prefix_on_unmatched_delimiter() {
+        let mut buf = Buffer::empty(Rect::new(0, 0, 50, 1));
+        App::render_hint_text_row(
+            &mut buf,
+            Rect::new(0, 0, 50, 1),
+            "prefix (unclosed",
+            theme::ACCENT,
+            theme::BG_BREADCRUMB,
+        );
+        let row = buffer_row_text(&buf, 0);
+        assert_eq!(row.trim_end(), "  prefix (unclosed");
+
+        let mut buf2 = Buffer::empty(Rect::new(0, 0, 50, 1));
+        App::render_hint_text_row(
+            &mut buf2,
+            Rect::new(0, 0, 50, 1),
+            "(ok) mid <unclosed",
+            theme::ACCENT,
+            theme::BG_BREADCRUMB,
+        );
+        let row2 = buffer_row_text(&buf2, 0);
+        assert_eq!(row2.trim_end(), "  (ok) mid <unclosed");
+    }
+
+    #[test]
+    fn cursor_hidden_when_show_message_request_or_search_input_active() {
+        let mut app = ui_test_app("hello world\n", 80, 24);
+
+        // Baseline: editor cursor is shown in Normal mode
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        // Verify TestBackend cursor was shown by checking position was updated to text area
+        let base_pos = terminal.get_cursor_position().unwrap();
+        assert!(base_pos.y >= 2);
+
+        // When show_message_request is active, hardware cursor must NOT be shown/moved
+        let mut msg_term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        app.show_message_request = Some(ShowMessageRequestState {
+            id: RequestId::from(9),
+            message: "Alert".to_string(),
+            actions: vec![],
+            selected: 0,
+        });
+        let frame_cursor = {
+            let mut cursor_was_set = false;
+            msg_term
+                .draw(|frame| {
+                    app.draw(frame);
+                    // In ratatui, set_cursor_position updates the backend only when set on frame;
+                    // we inspect via TestBackend cursor position after moving it to a sentinel first.
+                    cursor_was_set = true;
+                })
+                .unwrap();
+            cursor_was_set
+        };
+        assert!(frame_cursor);
+        assert_eq!(
+            msg_term.get_cursor_position().unwrap(),
+            Position::new(0, 0),
+            "hardware cursor must remain untouched/hidden while show_message_request is active"
+        );
+
+        // When search_input is active, hardware cursor must NOT be shown/moved
+        app.show_message_request = None;
+        app.active_document_mut().search_input = Some(SearchInput {
+            query: "hello".to_string(),
+            forward: true,
+        });
+        let mut search_term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        search_term.draw(|frame| app.draw(frame)).unwrap();
+        assert_eq!(
+            search_term.get_cursor_position().unwrap(),
+            Position::new(0, 0),
+            "hardware cursor must remain untouched/hidden while search_input is active"
+        );
+    }
+
+    #[test]
+    fn cursor_and_completion_popup_clamp_safely_on_shrink_lag() {
+        let mut app = ui_test_app("fn main() {\n    println!();\n}\n", 80, 24);
+        app.active_document_mut().mode = Mode::Insert;
+        app.active_viewport_mut().row_number = 50;
+        app.active_viewport_mut().column_number = 200;
+        app.active_file_mut().completion = CompletionUiState::Open(Box::new(CompletionState {
+            all_items: vec![CompletionItem {
+                label: "println!".to_string(),
+                ..Default::default()
+            }],
+            filtered_indices: vec![0],
+            lowercase_filter_keys: vec!["println!".to_string()],
+            is_incomplete: false,
+            selected: 0,
+            scroll_offset: 0,
+            triggered_by_char: false,
+            doc_view: BufferView::default(),
+            doc_focused: false,
+            doc_keymap: NormalKeyParser::default(),
+            pending_resolve_idx: None,
+            resolved_indices: HashSet::new(),
+        }));
+
+        // Draw onto a smaller frame without prior ResizeEvent
+        let mut small = Terminal::new(TestBackend::new(20, 12)).unwrap();
+        small.draw(|frame| app.draw(frame)).unwrap();
+        let pos = small.get_cursor_position().unwrap();
+        assert!(pos.x < 20 && pos.y < 12, "cursor out of bounds: {pos:?}");
+
+        // Direct draw_completion_popup with huge viewport row/col must clamp inside area
+        app.active_viewport_mut().row_number = 999;
+        app.active_viewport_mut().column_number = 999;
+        small
+            .draw(|frame| {
+                let area = frame.area();
+                app.draw_completion_popup(frame, area, Rect::new(4, 2, 16, 7));
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn prefix_highlight_handles_non_1_to_1_unicode_case_folding() {
+        // 'İ' (U+0130, 2 bytes) lowercases to "i\u{0307}" (2 chars, 3 bytes)
+        let label = "İnfo";
+        let prefix_lower: String = "i\u{0307}n"
+            .chars()
+            .flat_map(|c| c.to_lowercase())
+            .collect();
+        let split = prefix_highlight_split_byte(label, &prefix_lower);
+        assert_eq!(split, Some("İn".len()));
+        assert_eq!(&label[..split.unwrap()], "İn");
+        assert_eq!(&label[split.unwrap()..], "fo");
+
+        // Reverse direction: label has decomposed "i\u{0307}nfo", prefix has "İn"
+        let label2 = "i\u{0307}nfo";
+        let prefix_lower2: String = "İn".chars().flat_map(|c| c.to_lowercase()).collect();
+        let split2 = prefix_highlight_split_byte(label2, &prefix_lower2);
+        assert_eq!(split2, Some("i\u{0307}n".len()));
+        assert_eq!(&label2[..split2.unwrap()], "i\u{0307}n");
+
+        // Partial match inside multi-char lowercase expansion safely returns None
+        assert_eq!(prefix_highlight_split_byte("İnfo", "i"), None);
+    }
+
+    #[test]
+    fn cached_completion_doc_buffer_reuses_rc_across_frames() {
+        let app = ui_test_app("fn main() {}\n", 80, 24);
+        let item = CompletionItem {
+            label: "println!".to_string(),
+            detail: Some("macro_rules! println".to_string()),
+            documentation: Some(Documentation::MarkupContent(MarkupContent {
+                kind: MarkupKind::Markdown,
+                value: "# Title\n\nPrints to `stdout`.".to_string(),
+            })),
+            ..Default::default()
+        };
+
+        let first = app.cached_completion_doc_buffer(&item, DocLoadingState::Idle, 40);
+        let second = app.cached_completion_doc_buffer(&item, DocLoadingState::Idle, 40);
+        assert!(Rc::ptr_eq(&first, &second));
+
+        let resized = app.cached_completion_doc_buffer(&item, DocLoadingState::Idle, 30);
+        assert!(!Rc::ptr_eq(&first, &resized));
+    }
+
+    #[test]
+    fn render_editor_gutter_and_text_preserves_alignment_across_split_wide_char() {
+        for (content, expected_row) in [("漢abc\n", " abc"), ("😀xy\n", " xy ")] {
+            let mut app = ui_test_app(content, 20, 6);
+            app.active_view_mut().wrap = false;
+            app.compute_line_starts_with_no_wrap();
+            app.active_viewport_mut().start_of_line = 1;
+
+            let gutter_rect = Rect::new(0, 0, 3, 2);
+            let text_rect = Rect::new(3, 0, 4, 2);
+            let mut terminal = Terminal::new(TestBackend::new(7, 2)).unwrap();
+            terminal
+                .draw(|frame| {
+                    app.render_editor_gutter_and_text(frame, gutter_rect, text_rect);
+                })
+                .unwrap();
+
+            let buf = terminal.backend().buffer();
+            let rendered_text: String = (text_rect.x..text_rect.right())
+                .map(|x| buf[(x, 0)].symbol())
+                .collect();
+            assert_eq!(
+                rendered_text, expected_row,
+                "expected pad_cols alignment for {content:?}, got {rendered_text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn write_str_to_row_and_fill_row_rest_clip_out_of_bounds_without_panicking() {
+        let mut buf = Buffer::empty(Rect::new(2, 3, 5, 2));
+        let style = Style::default().fg(theme::TEXT).bg(theme::BG);
+
+        // Out-of-bounds rows must be no-ops.
+        assert_eq!(write_str_to_row(&mut buf, 2, 0, 7, "hello", style), 2);
+        assert_eq!(write_str_to_row(&mut buf, 2, 5, 7, "hello", style), 2);
+        fill_row_rest(&mut buf, 0, 0, 10, style);
+        fill_row_rest(&mut buf, 0, 5, 10, style);
+
+        // Out-of-bounds x and max_x on ASCII text clip cleanly to buf.area.
+        let next_x = write_str_to_row(&mut buf, 0, 3, 20, "abcdef", style);
+        assert_eq!(next_x, 6);
+        let row3: String = (2..7).map(|x| buf[(x, 3)].symbol()).collect();
+        assert_eq!(row3, "cdef ");
+
+        // Out-of-bounds x on wide Unicode text splits wide char safely without panicking.
+        let next_wide_x = write_str_to_row(&mut buf, 1, 4, 20, "漢ab", style);
+        assert_eq!(next_wide_x, 5);
+        let row4: String = (2..7).map(|x| buf[(x, 4)].symbol()).collect();
+        assert_eq!(row4, " ab  ");
+
+        // fill_row_rest clamps both ends to buf.area.
+        fill_row_rest(&mut buf, 0, 3, 100, style);
+        let cleared: String = (2..7).map(|x| buf[(x, 3)].symbol()).collect();
+        assert_eq!(cleared, "     ");
+    }
+
+    #[test]
+    fn draw_show_message_popup_clamps_huge_wrapped_height_instead_of_wrapping_u16() {
+        let app = ui_test_app("fn main() {}\n", 80, 24);
+        let hint = "Enter: choose / Esc: dismiss / j,k or 1-9: navigate";
+        let hint_rows = wrapped_line_count(hint, 1);
+        let word_count = (u16::MAX as usize + 1).saturating_sub(hint_rows + 3);
+        let message = "a ".repeat(word_count);
+        let request = ShowMessageRequestState {
+            id: RequestId::from(42),
+            message,
+            actions: Vec::new(),
+            selected: 0,
+        };
+
+        let mut terminal = Terminal::new(TestBackend::new(3, 50)).unwrap();
+        terminal
+            .draw(|frame| {
+                app.draw_show_message_popup(frame, frame.area(), &request);
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        assert_eq!(
+            buf[(0, 0)].symbol(),
+            "╭",
+            "expected popup top border at y=0 (height must clamp to area.height, not wrap u16)"
+        );
+        assert_eq!(
+            buf[(0, 49)].symbol(),
+            "╰",
+            "expected popup bottom border at y=49 (height must clamp to area.height, not wrap u16)"
+        );
+    }
+
+    #[test]
+    fn zero_width_diagnostic_spans_full_multibyte_utf8_character() {
+        for (content, expected_len) in [("漢abc\n", "漢".len()), ("😀x\n", "😀".len())] {
+            let mut app = ui_test_app(content, 40, 10);
+            app.active_file_mut().diagnostics.push(Diagnostic {
+                range: LspRange::new(LspPosition::new(0, 0), LspPosition::new(0, 0)),
+                severity: Some(DiagnosticSeverity::Error),
+                message: gen_lsp_types::Message::String("zero-width".to_string()),
+                ..Default::default()
+            });
+            let ranges = app.visible_diagnostic_ranges(0, content.len());
+            assert_eq!(
+                ranges,
+                vec![(DiagnosticSeverity::Error, 0..expected_len)],
+                "zero-width diagnostic on {content:?} should span full UTF-8 char"
+            );
+        }
     }
 }

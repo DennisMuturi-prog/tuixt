@@ -19,8 +19,21 @@ serde_json = "1.0.154"
 url = "2.5.9"
 tree-sitter-c = "0.24.2"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 
 [profile.release]
 debug = true
 lto = "thin"
 codegen-units = 1
+
+[lints.clippy]
+undocumented_unsafe_blocks = "warn"
+allow_attributes_without_reason = "warn"
+unchecked_time_subtraction = "warn"
+ignore_without_reason = "warn"
+format_push_string = "warn"
+redundant_clone = "warn"
+manual_let_else = "warn"
+semicolon_if_nothing_returned = "warn"

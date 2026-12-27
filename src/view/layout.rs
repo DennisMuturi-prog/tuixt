@@ -27,21 +27,24 @@ pub struct RenderLine {
 }
 
 impl RenderLine {
+    #[must_use]
     pub fn content_end(&self) -> usize {
         self.start + self.content_len
     }
 
+    #[must_use]
     pub fn row_end(&self) -> usize {
         self.start + self.content_len + self.ending_len
     }
 
+    #[must_use]
     pub fn is_empty(&self) -> bool {
         self.content_len == 0
     }
 }
 
 /// Wrapped / unwrapped display layout for a text source.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LineLayout {
     pub lines: Vec<RenderLine>,
     pub width: usize,
@@ -49,6 +52,7 @@ pub struct LineLayout {
 }
 
 impl LineLayout {
+    #[must_use]
     pub fn compute(text: &dyn TextSource, width: usize, wrap: bool) -> Self {
         let width = width.max(1);
         let logical_lines = text.line_count().max(1);
@@ -145,23 +149,17 @@ impl LineLayout {
         Self { lines, width, wrap }
     }
 
+    #[must_use]
     pub fn line_index_for_offset(&self, offset: usize) -> usize {
         if self.lines.is_empty() {
             return 0;
         }
-        let idx = self
-            .lines
+        self.lines
             .partition_point(|line| line.start <= offset)
-            .saturating_sub(1);
-        let line = &self.lines[idx];
-        if (line.content_len == 0 && offset == line.start)
-            || (line.content_len > 0 && offset >= line.start && offset < line.content_end())
-        {
-            return idx;
-        }
-        idx
+            .saturating_sub(1)
     }
 
+    #[must_use]
     pub fn first_render_line_for_logical(&self, logical_line: usize) -> Option<usize> {
         let idx = self
             .lines
@@ -172,6 +170,7 @@ impl LineLayout {
             .then_some(idx)
     }
 
+    #[must_use]
     pub fn render_line_content(&self, text: &dyn TextSource, line: &RenderLine) -> String {
         let mut out = String::new();
         text.copy_range(line.start, line.content_end(), &mut out);

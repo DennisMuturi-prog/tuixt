@@ -3,12 +3,13 @@ use std::collections::HashMap;
 use super::{Buffer, BufferId};
 
 /// Owns buffers by id so multiple views can display the same text.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct BufferStore {
     buffers: HashMap<BufferId, Buffer>,
 }
 
 impl BufferStore {
+    #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
@@ -19,10 +20,12 @@ impl BufferStore {
         id
     }
 
+    #[must_use]
     pub fn get(&self, id: BufferId) -> Option<&Buffer> {
         self.buffers.get(&id)
     }
 
+    #[must_use]
     pub fn get_mut(&mut self, id: BufferId) -> Option<&mut Buffer> {
         self.buffers.get_mut(&id)
     }
@@ -31,10 +34,12 @@ impl BufferStore {
         self.buffers.remove(&id)
     }
 
+    #[must_use]
     pub fn len(&self) -> usize {
         self.buffers.len()
     }
 
+    #[must_use]
     pub fn is_empty(&self) -> bool {
         self.buffers.is_empty()
     }

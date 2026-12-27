@@ -1,9 +1,10 @@
 use std::{
+    borrow::Cow,
     cell::RefCell,
     cmp::{max, min},
     collections::{HashMap, HashSet, VecDeque},
     error::Error,
-    io,
+    fmt, io,
     ops::Range,
     path::{Path, PathBuf},
     rc::Rc,
@@ -42,6 +43,9 @@ use unicode_truncate::UnicodeTruncateStr;
 use url::Url;
 
 use file_state::FileState;
+use lsp_client::{CursorPlacement, DiagnosticDirection};
+use tabs::OpenMode;
+use ui::DocLoadingState;
 
 use crate::{
     buffer::{BufferId, BufferStore},
@@ -56,7 +60,21 @@ use crate::{
     },
 };
 
-pub struct Document {
+/// Minimum terminal width and height required to render the editor UI.
+pub const MIN_TERMINAL_SIZE: u16 = 11;
+/// Terminal rows (and default initial columns) reserved for editor chrome.
+pub const EDITOR_CHROME_ROWS: u16 = 5;
+
+fn spaces(count: usize) -> Cow<'static, str> {
+    const BLANK: &str = "                                                                ";
+    if count <= BLANK.len() {
+        Cow::Borrowed(&BLANK[..count])
+    } else {
+        Cow::Owned(" ".repeat(count))
+    }
+}
+
+struct Document {
     mode: Mode,
     view: BufferView,
     viewport: Viewport,
@@ -101,69 +119,98 @@ pub struct App {
     lsp_starter: Option<LspStarter>,
     next_lsp_session_id: u64,
     lsp_session: Option<ActiveLspSession>,
+    stopping_lsp_threads: Vec<std::thread::JoinHandle<()>>,
     explorer: FileExplorer,
     init_screen: InitScreenState,
     close_tab_confirm: bool,
 }
 
+impl fmt::Debug for App {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("App")
+            .field("exit", &self.exit)
+            .field(
+                "terminal_size",
+                &(self.terminal_width, self.terminal_height),
+            )
+            .field("screen", &self.screen)
+            .field("documents", &self.documents.len())
+            .field("active_document", &self.active_document)
+            .field("buffers", &self.buffers.len())
+            .field("has_lsp_session", &self.lsp_session.is_some())
+            .field("pending_lsp_requests", &self.pending_lsp_requests.len())
+            .field("explorer_open", &self.explorer.open)
+            .field("close_tab_confirm", &self.close_tab_confirm)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        // Rely on `LspHandle::drop` for non-blocking, panic-free teardown.
+        // `App::run` calls `shutdown_all_lsp` for graceful shutdown on normal exit.
+        self.lsp_session = None;
+    }
+}
+
 impl App {
-    pub(super) fn active_document(&self) -> &Document {
+    fn active_document(&self) -> &Document {
         &self.documents[self.active_document]
     }
 
-    pub(super) fn active_document_mut(&mut self) -> &mut Document {
+    fn active_document_mut(&mut self) -> &mut Document {
         &mut self.documents[self.active_document]
     }
 
-    pub(super) fn active_buffer(&self) -> &crate::buffer::Buffer {
+    fn active_buffer(&self) -> &crate::buffer::Buffer {
         let id = self.active_document().buffer_id;
         self.buffers.get(id).expect("active tab has a buffer")
     }
 
-    pub(super) fn active_buffer_mut(&mut self) -> &mut crate::buffer::Buffer {
+    fn active_buffer_mut(&mut self) -> &mut crate::buffer::Buffer {
         let id = self.active_document().buffer_id;
         self.buffers.get_mut(id).expect("active tab has a buffer")
     }
 
-    pub(super) fn active_view(&self) -> &BufferView {
+    fn active_view(&self) -> &BufferView {
         &self.active_document().view
     }
 
-    pub(super) fn active_view_mut(&mut self) -> &mut BufferView {
+    fn active_view_mut(&mut self) -> &mut BufferView {
         &mut self.active_document_mut().view
     }
 
-    pub(super) fn active_viewport(&self) -> &Viewport {
+    fn active_viewport(&self) -> &Viewport {
         &self.active_document().viewport
     }
 
-    pub(super) fn active_viewport_mut(&mut self) -> &mut Viewport {
+    fn active_viewport_mut(&mut self) -> &mut Viewport {
         &mut self.active_document_mut().viewport
     }
 
-    pub(in crate::app) fn active_file(&self) -> &FileState {
+    fn active_file(&self) -> &FileState {
         &self.active_document().file
     }
 
-    pub(in crate::app) fn active_file_mut(&mut self) -> &mut FileState {
+    fn active_file_mut(&mut self) -> &mut FileState {
         &mut self.active_document_mut().file
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Screen {
+enum Screen {
     Init,
     Editor,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum InitInputMode {
+enum InitInputMode {
     NewFile,
     OpenFile,
 }
 
 #[derive(Default)]
-pub(super) struct InitScreenState {
+struct InitScreenState {
     selected: usize,
     input_mode: Option<InitInputMode>,
     input: String,
@@ -171,22 +218,22 @@ pub(super) struct InitScreenState {
     pending_leader: bool,
 }
 
-pub(super) struct ExplorerRow {
-    pub path: PathBuf,
-    pub name: String,
-    pub depth: usize,
-    pub is_dir: bool,
-    pub expanded: bool,
+struct ExplorerRow {
+    path: PathBuf,
+    name: String,
+    depth: usize,
+    is_dir: bool,
+    expanded: bool,
 }
 
-pub(super) struct FileExplorer {
-    pub open: bool,
-    pub root: PathBuf,
-    pub rows: Vec<ExplorerRow>,
-    pub selected: usize,
-    pub expanded: std::collections::HashSet<PathBuf>,
-    pub error: Option<String>,
-    pub pending_leader: bool,
+struct FileExplorer {
+    open: bool,
+    root: PathBuf,
+    rows: Vec<ExplorerRow>,
+    selected: usize,
+    expanded: std::collections::HashSet<PathBuf>,
+    error: Option<String>,
+    pending_leader: bool,
 }
 
 impl Default for FileExplorer {
@@ -306,8 +353,11 @@ struct DocLinesCache {
 }
 
 impl Document {
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn new(
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal Document constructor collects buffer, viewport, and syntax initialization inputs"
+    )]
+    fn new(
         buffer_id: BufferId,
         text: &dyn crate::text::TextSource,
         initial_content: &str,
@@ -352,7 +402,10 @@ impl Document {
 
 impl App {
     /// runs the application's main loop until the user quits
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "App constructor mirrors Document startup parameters plus UI event channel"
+    )]
     pub fn new(
         initial_content: &str,
         window_width: usize,
@@ -369,19 +422,19 @@ impl App {
             file_path.clone(),
             initial_content,
         ));
-        let terminal_width = (window_width + 5) as u16;
-        let terminal_height = (window_height + 5) as u16;
-        let line_count = buffers
-            .get(buffer_id)
-            .expect("just inserted buffer")
-            .tree()
-            .get_line_feed_count()
-            + 1;
+        let terminal_width =
+            u16::try_from(window_width.saturating_add(usize::from(EDITOR_CHROME_ROWS)))
+                .unwrap_or(u16::MAX);
+        let terminal_height =
+            u16::try_from(window_height.saturating_add(usize::from(EDITOR_CHROME_ROWS)))
+                .unwrap_or(u16::MAX);
+        let buffer = buffers.get(buffer_id).expect("just inserted buffer");
+        let line_count = buffer.tree().get_line_feed_count() + 1;
         let gutter_width = Self::gutter_width_for_line_count(line_count);
         let content_width = terminal_width.saturating_sub(gutter_width).max(1) as usize;
         let document = Document::new(
             buffer_id,
-            buffers.get(buffer_id).unwrap().text(),
+            buffer.text(),
             initial_content,
             content_width,
             window_height,
@@ -411,6 +464,7 @@ impl App {
             lsp_starter: None,
             next_lsp_session_id: 0,
             lsp_session: None,
+            stopping_lsp_threads: Vec::new(),
             explorer: FileExplorer::default(),
             init_screen: InitScreenState::default(),
             close_tab_confirm: false,
@@ -442,9 +496,19 @@ impl App {
             lsp_starter: None,
             next_lsp_session_id: 0,
             lsp_session: None,
+            stopping_lsp_threads: Vec::new(),
             explorer: FileExplorer::default(),
             init_screen: InitScreenState::default(),
             close_tab_confirm: false,
+        }
+    }
+
+    fn shutdown_all_lsp(&mut self) {
+        if let Some(mut session) = self.lsp_session.take() {
+            session.handle.shutdown();
+        }
+        for handle in self.stopping_lsp_threads.drain(..) {
+            let _ = handle.join();
         }
     }
 
@@ -455,11 +519,7 @@ impl App {
 
     pub fn run(&mut self, terminal: &mut DefaultTerminal) -> Result<(), Box<dyn Error>> {
         if self.screen == Screen::Editor && !self.documents.is_empty() {
-            if self.active_view().wrap {
-                self.compute_line_starts_with_wrap();
-            } else {
-                self.compute_line_starts_with_no_wrap();
-            }
+            self.refresh_content_for_current_visible_window();
         }
         let mut needs_redraw = true;
         let mut throttled_redraw_at: Option<Instant> = None;
@@ -506,6 +566,7 @@ impl App {
                 EventRedrawKind::None => {}
             }
         }
+        self.shutdown_all_lsp();
         Ok(())
     }
 
@@ -536,25 +597,83 @@ impl App {
         Ok((redraw, false))
     }
 
+    fn is_active_lsp_session(&self, session_id: u64) -> bool {
+        self.lsp_session
+            .as_ref()
+            .is_some_and(|session| session.id == session_id)
+    }
+
     fn process_ui_event(&mut self, event: UIEvent) -> Result<EventRedrawKind, Box<dyn Error>> {
         match event {
+            UIEvent::InputClosed => {
+                self.exit = true;
+                return Ok(EventRedrawKind::None);
+            }
+            UIEvent::InputError(err) => {
+                return Err(Box::new(err));
+            }
             UIEvent::KeyPressEvent(key_event) => self.handle_key_event(key_event)?,
             UIEvent::PasteEvent(pasted_string) => {
-                if self.screen == Screen::Editor
-                    && !self.documents.is_empty()
-                    && !self.explorer.open
-                    && matches!(self.active_document().mode, Mode::Insert)
+                if self.show_message_request.is_some()
+                    || self.close_tab_confirm
+                    || self.explorer.open
                 {
-                    self.insert(self.active_view().cursor.index, &pasted_string);
-                } else {
                     return Ok(EventRedrawKind::None);
+                }
+                match self.screen {
+                    Screen::Init => {
+                        if matches!(
+                            self.init_screen.input_mode,
+                            Some(InitInputMode::NewFile | InitInputMode::OpenFile)
+                        ) {
+                            let sanitized = sanitize_single_line_paste(&pasted_string);
+                            if sanitized.is_empty() {
+                                return Ok(EventRedrawKind::None);
+                            }
+                            self.init_screen.input.push_str(&sanitized);
+                            self.init_screen.error = None;
+                        } else {
+                            return Ok(EventRedrawKind::None);
+                        }
+                    }
+                    Screen::Editor => {
+                        if self.documents.is_empty() {
+                            return Ok(EventRedrawKind::None);
+                        }
+                        match self.active_document().mode {
+                            Mode::Insert => {
+                                let normalized = normalize_pasted_multiline(&pasted_string);
+                                if normalized.is_empty() {
+                                    return Ok(EventRedrawKind::None);
+                                }
+                                self.close_completion();
+                                self.insert(self.active_view().cursor.index, &normalized);
+                            }
+                            Mode::Normal | Mode::Visual => {
+                                if let Some(ref mut search_input) =
+                                    self.active_document_mut().search_input
+                                {
+                                    let sanitized = sanitize_single_line_paste(&pasted_string);
+                                    if sanitized.is_empty() {
+                                        return Ok(EventRedrawKind::None);
+                                    }
+                                    search_input.query.push_str(&sanitized);
+                                } else {
+                                    return Ok(EventRedrawKind::None);
+                                }
+                            }
+                            Mode::Exiting => {
+                                return Ok(EventRedrawKind::None);
+                            }
+                        }
+                    }
                 }
             }
             UIEvent::ResizeEvent { width, height } => {
                 self.terminal_width = width;
                 self.terminal_height = height;
                 if self.screen == Screen::Editor && !self.documents.is_empty() {
-                    self.handle_resize(width, height);
+                    self.sync_active_document_size();
                 }
             }
             UIEvent::LspInitialized {
@@ -563,11 +682,7 @@ impl App {
                 server_capabilities,
                 server_info,
             } => {
-                if self
-                    .lsp_session
-                    .as_ref()
-                    .is_none_or(|session| session.id != session_id)
-                {
+                if !self.is_active_lsp_session(session_id) {
                     return Ok(EventRedrawKind::None);
                 }
                 self.to_lsp_tx = Some(sender);
@@ -579,10 +694,7 @@ impl App {
                 session_id,
                 message,
             } => {
-                let is_active_session = self
-                    .lsp_session
-                    .as_ref()
-                    .is_some_and(|session| session.id == session_id);
+                let is_active_session = self.is_active_lsp_session(session_id);
                 if is_active_session {
                     self.stop_lsp();
                 }
@@ -593,7 +705,14 @@ impl App {
                     EventRedrawKind::None
                 });
             }
-            UIEvent::LspLogs { message, severity } => {
+            UIEvent::LspLogs {
+                session_id,
+                message,
+                severity,
+            } => {
+                if !self.is_active_lsp_session(session_id) {
+                    return Ok(EventRedrawKind::None);
+                }
                 self.push_server_log(ServerLog::new(message, severity));
                 return Ok(if self.logs_footer_shows_server_logs() {
                     EventRedrawKind::Throttled
@@ -602,11 +721,15 @@ impl App {
                 });
             }
             UIEvent::LspShowMessageRequest {
+                session_id,
                 id,
                 message,
                 severity,
                 actions,
             } => {
+                if !self.is_active_lsp_session(session_id) {
+                    return Ok(EventRedrawKind::None);
+                }
                 self.push_server_log(ServerLog::new(message.clone(), severity));
                 let actions = actions.unwrap_or_default();
                 if actions.is_empty() {
@@ -617,6 +740,14 @@ impl App {
                         )));
                     }
                 } else {
+                    if let Some(old) = self.show_message_request.take()
+                        && let Some(ref tx) = self.to_lsp_tx
+                    {
+                        let _ = tx.send(ToLspMessage::Response(Response::new_ok(
+                            old.id,
+                            serde_json::Value::Null,
+                        )));
+                    }
                     self.show_message_request = Some(ShowMessageRequestState {
                         id,
                         message,
@@ -631,7 +762,14 @@ impl App {
                     EventRedrawKind::None
                 });
             }
-            UIEvent::LspProgress { token, kind } => {
+            UIEvent::LspProgress {
+                session_id,
+                token,
+                kind,
+            } => {
+                if !self.is_active_lsp_session(session_id) {
+                    return Ok(EventRedrawKind::None);
+                }
                 return Ok(if self.handle_lsp_progress(token, kind) {
                     EventRedrawKind::Throttled
                 } else {
@@ -639,10 +777,14 @@ impl App {
                 });
             }
             UIEvent::LspDiagnostics {
+                session_id,
                 uri,
                 version,
                 diagnostics,
             } => {
+                if !self.is_active_lsp_session(session_id) {
+                    return Ok(EventRedrawKind::None);
+                }
                 return Ok(if self.handle_lsp_diagnostics(uri, version, diagnostics) {
                     EventRedrawKind::Immediate
                 } else {
@@ -654,171 +796,7 @@ impl App {
                 items,
                 is_incomplete,
             } => {
-                if !self.accept_lsp_response(LspRequestKind::Completion, token) {
-                    return Ok(EventRedrawKind::None);
-                }
-                if self.documents.is_empty() || self.screen != Screen::Editor {
-                    return Ok(EventRedrawKind::None);
-                }
-                if !matches!(self.active_document().mode, Mode::Insert)
-                    || matches!(self.active_file().completion, CompletionUiState::Closed)
-                {
-                    return Ok(EventRedrawKind::None);
-                }
-                let old_state = std::mem::replace(
-                    &mut self.active_file_mut().completion,
-                    CompletionUiState::Closed,
-                );
-                let (
-                    triggered_by_char,
-                    prev_selected_key,
-                    prev_selected,
-                    prev_scroll_offset,
-                    prev_doc_view,
-                    prev_doc_focused,
-                    prev_doc_keymap,
-                    prev_resolved,
-                ) = match old_state {
-                    CompletionUiState::Pending { triggered_by_char } => (
-                        triggered_by_char,
-                        None,
-                        0,
-                        0,
-                        BufferView::default(),
-                        false,
-                        NormalKeyParser::default(),
-                        HashMap::new(),
-                    ),
-                    CompletionUiState::Open(prev) => {
-                        let selected_key = prev
-                            .filtered_indices
-                            .get(prev.selected)
-                            .and_then(|&idx| prev.all_items.get(idx))
-                            .map(|item| (item.label.clone(), item.kind, item.data.clone()));
-                        let mut resolved_map: HashMap<String, Vec<CompletionItem>> = HashMap::new();
-                        for (idx, item) in prev.all_items.into_iter().enumerate() {
-                            if prev.resolved_indices.contains(&idx) {
-                                resolved_map
-                                    .entry(item.label.clone())
-                                    .or_default()
-                                    .push(item);
-                            }
-                        }
-                        (
-                            prev.triggered_by_char,
-                            selected_key,
-                            prev.selected,
-                            prev.scroll_offset,
-                            prev.doc_view,
-                            prev.doc_focused,
-                            prev.doc_keymap,
-                            resolved_map,
-                        )
-                    }
-                    CompletionUiState::Closed => (
-                        false,
-                        None,
-                        0,
-                        0,
-                        BufferView::default(),
-                        false,
-                        NormalKeyParser::default(),
-                        HashMap::new(),
-                    ),
-                };
-                let mut items = items;
-                let mut resolved_indices = HashSet::new();
-                if !prev_resolved.is_empty() {
-                    for (idx, item) in items.iter_mut().enumerate() {
-                        if let Some(candidates) = prev_resolved.get(&item.label)
-                            && let Some(prev_item) = candidates
-                                .iter()
-                                .find(|prev_item| Self::completion_item_matches(item, prev_item))
-                        {
-                            if item.documentation.is_none() && prev_item.documentation.is_some() {
-                                item.documentation = prev_item.documentation.clone();
-                            }
-                            if item.detail.is_none() && prev_item.detail.is_some() {
-                                item.detail = prev_item.detail.clone();
-                            }
-                            if item.label_details.is_none() && prev_item.label_details.is_some() {
-                                item.label_details = prev_item.label_details.clone();
-                            }
-                            if item.additional_text_edits.is_none()
-                                && prev_item.additional_text_edits.is_some()
-                            {
-                                item.additional_text_edits =
-                                    prev_item.additional_text_edits.clone();
-                            }
-                            resolved_indices.insert(idx);
-                        }
-                    }
-                }
-                let prefix = self.identifier_prefix_at_cursor();
-                let lowercase_filter_keys = Self::completion_filter_keys(&items);
-                let filtered_indices =
-                    Self::filter_completion_items(&items, &lowercase_filter_keys, &prefix);
-                if filtered_indices.is_empty() {
-                    self.close_completion();
-                } else {
-                    let selected = prev_selected_key
-                        .as_ref()
-                        .and_then(|key| {
-                            filtered_indices.iter().position(|&idx| {
-                                items.get(idx).is_some_and(|item| {
-                                    item.label == key.0 && item.kind == key.1 && item.data == key.2
-                                })
-                            })
-                        })
-                        .unwrap_or(0);
-                    let (doc_view, doc_focused, doc_keymap, scroll_offset) = if selected
-                        == prev_selected
-                        || prev_selected_key.as_ref().is_some_and(|key| {
-                            filtered_indices
-                                .get(selected)
-                                .and_then(|&idx| items.get(idx))
-                                .is_some_and(|item| {
-                                    item.label == key.0 && item.kind == key.1 && item.data == key.2
-                                })
-                        }) {
-                        let max_visible = 10usize;
-                        let scroll_offset = if selected < prev_scroll_offset {
-                            selected
-                        } else if selected >= prev_scroll_offset + max_visible {
-                            selected + 1 - max_visible
-                        } else {
-                            prev_scroll_offset
-                        };
-                        (
-                            prev_doc_view,
-                            prev_doc_focused,
-                            prev_doc_keymap,
-                            scroll_offset,
-                        )
-                    } else {
-                        (BufferView::default(), false, NormalKeyParser::default(), 0)
-                    };
-                    self.active_file_mut().completion_popup_inner_width = Some(
-                        Self::compute_completion_popup_inner_width(&items, &filtered_indices),
-                    );
-                    self.active_file_mut().completion_resolve_started_at = None;
-                    self.active_file_mut().completion =
-                        CompletionUiState::Open(Box::new(CompletionState {
-                            all_items: items,
-                            filtered_indices,
-                            lowercase_filter_keys,
-                            is_incomplete,
-                            selected,
-                            scroll_offset,
-                            triggered_by_char,
-                            doc_view,
-                            doc_focused,
-                            doc_keymap,
-                            pending_resolve_idx: None,
-                            resolved_indices,
-                        }));
-                    self.request_resolve_selected_completion();
-                }
+                return Ok(self.handle_lsp_completions_event(token, items, is_incomplete));
             }
             UIEvent::LspCompletionItemResolved { token, item } => {
                 if !self.accept_lsp_response(LspRequestKind::CompletionResolve, token) {
@@ -864,7 +842,11 @@ impl App {
                 if !self.accept_lsp_response(LspRequestKind::Definition, token) {
                     return Ok(EventRedrawKind::None);
                 }
-                if self.documents.is_empty() || self.screen != Screen::Editor {
+                if self.documents.is_empty()
+                    || self.screen != Screen::Editor
+                    || self.close_tab_confirm
+                    || matches!(self.active_document().mode, Mode::Exiting)
+                {
                     return Ok(EventRedrawKind::None);
                 }
                 self.handle_lsp_definition(locations);
@@ -877,6 +859,61 @@ impl App {
                     return Ok(EventRedrawKind::None);
                 }
                 self.handle_lsp_hover(hover);
+            }
+            UIEvent::LspRequestCancelled { token, kind } => {
+                if !self.accept_lsp_response(kind, token) {
+                    return Ok(EventRedrawKind::None);
+                }
+                if self.documents.is_empty() || self.screen != Screen::Editor {
+                    return Ok(EventRedrawKind::None);
+                }
+                match kind {
+                    LspRequestKind::Completion => {
+                        if matches!(
+                            self.active_file().completion,
+                            CompletionUiState::Pending { .. }
+                        ) {
+                            self.close_completion();
+                        }
+                        return Ok(EventRedrawKind::None);
+                    }
+                    LspRequestKind::CompletionResolve => {
+                        let had_visible_loading = self
+                            .active_file()
+                            .completion_resolve_started_at
+                            .is_some_and(|started| started.elapsed() >= DOC_LOADING_DELAY);
+                        self.active_file_mut().completion_resolve_started_at = None;
+                        if let CompletionUiState::Open(ref mut state) =
+                            self.active_file_mut().completion
+                        {
+                            state.pending_resolve_idx = None;
+                        }
+                        return Ok(if had_visible_loading {
+                            EventRedrawKind::Immediate
+                        } else {
+                            EventRedrawKind::None
+                        });
+                    }
+                    LspRequestKind::CodeAction | LspRequestKind::CodeActionResolve => {
+                        let was_open =
+                            !matches!(self.active_file().code_actions, CodeActionUiState::Closed);
+                        self.active_file_mut().code_actions = CodeActionUiState::Closed;
+                        return Ok(if was_open {
+                            EventRedrawKind::Immediate
+                        } else {
+                            EventRedrawKind::None
+                        });
+                    }
+                    LspRequestKind::Formatting => {
+                        self.active_file_mut().formatting_pending_version = None;
+                        return Ok(EventRedrawKind::None);
+                    }
+                    LspRequestKind::Definition
+                    | LspRequestKind::Hover
+                    | LspRequestKind::ExecuteCommand => {
+                        return Ok(EventRedrawKind::None);
+                    }
+                }
             }
             UIEvent::LspRequestFailed {
                 token,
@@ -924,18 +961,214 @@ impl App {
         }
         Ok(EventRedrawKind::Immediate)
     }
+
+    fn handle_lsp_completions_event(
+        &mut self,
+        token: u64,
+        mut items: Vec<CompletionItem>,
+        is_incomplete: bool,
+    ) -> EventRedrawKind {
+        if !self.accept_lsp_response(LspRequestKind::Completion, token) {
+            return EventRedrawKind::None;
+        }
+        if self.documents.is_empty() || self.screen != Screen::Editor {
+            return EventRedrawKind::None;
+        }
+        if !matches!(self.active_document().mode, Mode::Insert)
+            || matches!(self.active_file().completion, CompletionUiState::Closed)
+        {
+            return EventRedrawKind::None;
+        }
+        let old_state = std::mem::replace(
+            &mut self.active_file_mut().completion,
+            CompletionUiState::Closed,
+        );
+        let prev = match old_state {
+            CompletionUiState::Pending { triggered_by_char } => PreviousCompletion {
+                triggered_by_char,
+                ..PreviousCompletion::default()
+            },
+            CompletionUiState::Open(open) => {
+                let selected_key = open
+                    .filtered_indices
+                    .get(open.selected)
+                    .and_then(|&idx| open.all_items.get(idx))
+                    .map(CompletionItemKey::from_item);
+                let mut resolved: HashMap<String, Vec<CompletionItem>> = HashMap::new();
+                for (idx, item) in open.all_items.into_iter().enumerate() {
+                    if open.resolved_indices.contains(&idx) {
+                        resolved.entry(item.label.clone()).or_default().push(item);
+                    }
+                }
+                PreviousCompletion {
+                    triggered_by_char: open.triggered_by_char,
+                    selected_key,
+                    selected: open.selected,
+                    scroll_offset: open.scroll_offset,
+                    doc_view: open.doc_view,
+                    doc_focused: open.doc_focused,
+                    doc_keymap: open.doc_keymap,
+                    resolved,
+                }
+            }
+            CompletionUiState::Closed => PreviousCompletion::default(),
+        };
+        let mut resolved_indices = HashSet::new();
+        if !prev.resolved.is_empty() {
+            for (idx, item) in items.iter_mut().enumerate() {
+                if let Some(candidates) = prev.resolved.get(&item.label)
+                    && let Some(prev_item) = candidates
+                        .iter()
+                        .find(|prev_item| Self::completion_item_matches(item, prev_item))
+                {
+                    if item.documentation.is_none() && prev_item.documentation.is_some() {
+                        item.documentation = prev_item.documentation.clone();
+                    }
+                    if item.detail.is_none() && prev_item.detail.is_some() {
+                        item.detail = prev_item.detail.clone();
+                    }
+                    if item.label_details.is_none() && prev_item.label_details.is_some() {
+                        item.label_details = prev_item.label_details.clone();
+                    }
+                    if item.additional_text_edits.is_none()
+                        && prev_item.additional_text_edits.is_some()
+                    {
+                        item.additional_text_edits = prev_item.additional_text_edits.clone();
+                    }
+                    resolved_indices.insert(idx);
+                }
+            }
+        }
+        let prefix = self.identifier_prefix_at_cursor();
+        let lowercase_filter_keys = Self::completion_filter_keys(&items);
+        let filtered_indices =
+            Self::filter_completion_items(&items, &lowercase_filter_keys, &prefix);
+        if filtered_indices.is_empty() {
+            self.close_completion();
+        } else {
+            let selected = prev
+                .selected_key
+                .as_ref()
+                .and_then(|key| {
+                    filtered_indices
+                        .iter()
+                        .position(|&idx| items.get(idx).is_some_and(|item| key.matches(item)))
+                })
+                .unwrap_or(0);
+            let same_selection = selected == prev.selected
+                || prev.selected_key.as_ref().is_some_and(|key| {
+                    filtered_indices
+                        .get(selected)
+                        .and_then(|&idx| items.get(idx))
+                        .is_some_and(|item| key.matches(item))
+                });
+            let (doc_view, doc_focused, doc_keymap, scroll_offset) = if same_selection {
+                let max_visible = 10usize;
+                let scroll_offset = if selected < prev.scroll_offset {
+                    selected
+                } else if selected >= prev.scroll_offset + max_visible {
+                    selected + 1 - max_visible
+                } else {
+                    prev.scroll_offset
+                };
+                (
+                    prev.doc_view,
+                    prev.doc_focused,
+                    prev.doc_keymap,
+                    scroll_offset,
+                )
+            } else {
+                (BufferView::default(), false, NormalKeyParser::default(), 0)
+            };
+            self.active_file_mut().completion_popup_inner_width = Some(
+                Self::compute_completion_popup_inner_width(&items, &filtered_indices),
+            );
+            self.active_file_mut().completion_resolve_started_at = None;
+            self.active_file_mut().completion =
+                CompletionUiState::Open(Box::new(CompletionState {
+                    all_items: items,
+                    filtered_indices,
+                    lowercase_filter_keys,
+                    is_incomplete,
+                    selected,
+                    scroll_offset,
+                    triggered_by_char: prev.triggered_by_char,
+                    doc_view,
+                    doc_focused,
+                    doc_keymap,
+                    pending_resolve_idx: None,
+                    resolved_indices,
+                }));
+            self.request_resolve_selected_completion();
+        }
+        EventRedrawKind::Immediate
+    }
 }
 
-fn get_new_top_line(
-    top_line_old: i32,
-    window_height: i32,
-    cursor_line_new: i32,
-    scroll_off: i32,
+fn normalize_pasted_multiline(pasted: &str) -> String {
+    let mut out = String::with_capacity(pasted.len());
+    let mut chars = pasted.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' {
+            if chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            out.push('\n');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn sanitize_single_line_paste(pasted: &str) -> String {
+    pasted.chars().filter(|c| !c.is_control()).collect()
+}
+
+struct CompletionItemKey {
+    label: String,
+    kind: Option<CompletionItemKind>,
+    data: Option<serde_json::Value>,
+}
+
+impl CompletionItemKey {
+    fn from_item(item: &CompletionItem) -> Self {
+        Self {
+            label: item.label.clone(),
+            kind: item.kind,
+            data: item.data.clone(),
+        }
+    }
+
+    fn matches(&self, item: &CompletionItem) -> bool {
+        item.label == self.label && item.kind == self.kind && item.data == self.data
+    }
+}
+
+#[derive(Default)]
+struct PreviousCompletion {
+    triggered_by_char: bool,
+    selected_key: Option<CompletionItemKey>,
+    selected: usize,
+    scroll_offset: usize,
+    doc_view: BufferView,
+    doc_focused: bool,
+    doc_keymap: NormalKeyParser,
+    resolved: HashMap<String, Vec<CompletionItem>>,
+}
+
+fn clamped_top_line(
+    top_line_old: usize,
+    window_height: usize,
+    cursor_line_new: usize,
+    scroll_off: usize,
 ) -> usize {
-    let min_top = cursor_line_new - window_height + 1 + scroll_off;
-    let max_top = cursor_line_new - scroll_off;
-    let top_line_new = max(min_top, min(top_line_old, max_top));
-    (max(0, top_line_new)) as usize
+    let min_top = cursor_line_new
+        .saturating_add(1)
+        .saturating_add(scroll_off)
+        .saturating_sub(window_height);
+    let max_top = cursor_line_new.saturating_sub(scroll_off);
+    top_line_old.min(max_top).max(min_top)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1062,7 +1295,10 @@ pub enum LspProgressKind {
     },
 }
 
+#[derive(Debug)]
 pub enum UIEvent {
+    InputClosed,
+    InputError(io::Error),
     KeyPressEvent(KeyEvent),
     PasteEvent(String),
     ResizeEvent {
@@ -1080,20 +1316,24 @@ pub enum UIEvent {
         message: String,
     },
     LspLogs {
+        session_id: u64,
         message: String,
         severity: MessageType,
     },
     LspShowMessageRequest {
+        session_id: u64,
         id: RequestId,
         message: String,
         severity: MessageType,
         actions: Option<Vec<MessageActionItem>>,
     },
     LspProgress {
+        session_id: u64,
         token: ProgressToken,
         kind: LspProgressKind,
     },
     LspDiagnostics {
+        session_id: u64,
         uri: Uri,
         version: Option<i32>,
         diagnostics: Vec<Diagnostic>,
@@ -1126,6 +1366,10 @@ pub enum UIEvent {
     LspHover {
         token: u64,
         hover: Option<Hover>,
+    },
+    LspRequestCancelled {
+        token: u64,
+        kind: LspRequestKind,
     },
     LspRequestFailed {
         token: u64,
@@ -1183,3 +1427,460 @@ mod ui;
 mod perf_bench;
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod event_routing_tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    fn test_editor_app(content: &str, path: &str) -> App {
+        let (_tx, rx) = mpsc::channel();
+        let mut app = App::new(
+            content,
+            80,
+            24,
+            true,
+            None,
+            path.to_string(),
+            None,
+            None,
+            rx,
+        );
+        app.refresh_content_for_current_visible_window();
+        app
+    }
+
+    fn attach_dummy_lsp_session(app: &mut App) -> (u64, mpsc::Receiver<ToLspMessage>) {
+        let (ui_tx, _ui_rx) = mpsc::channel();
+        app.set_lsp_starter(Box::new(move |_language_id, _file_path, session_id| {
+            crate::rust_ide_features_setup::start_lsp_for_session(
+                session_id,
+                "unsupported",
+                None,
+                String::new(),
+                ui_tx.clone(),
+            )
+        }));
+        let session_id = app.lsp_session.as_ref().expect("session started").id;
+        let (lsp_tx, lsp_rx) = mpsc::channel();
+        app.process_ui_event(UIEvent::LspInitialized {
+            session_id,
+            sender: lsp_tx,
+            server_capabilities: Box::default(),
+            server_info: None,
+        })
+        .unwrap();
+        (session_id, lsp_rx)
+    }
+
+    #[test]
+    fn lsp_request_cancelled_unwinds_pending_states_silently() {
+        let mut app = test_editor_app("let x = 1;\n", "sample.rs");
+        app.active_document_mut().mode = Mode::Insert;
+
+        // 1. Completion Pending -> Closed
+        let comp_token = app.track_lsp_request(LspRequestKind::Completion);
+        app.active_file_mut().completion = CompletionUiState::Pending {
+            triggered_by_char: false,
+        };
+        let redraw = app
+            .process_ui_event(UIEvent::LspRequestCancelled {
+                token: comp_token,
+                kind: LspRequestKind::Completion,
+            })
+            .unwrap();
+        assert_eq!(redraw, EventRedrawKind::None);
+        assert!(matches!(
+            app.active_file().completion,
+            CompletionUiState::Closed
+        ));
+        assert!(
+            !app.pending_lsp_requests
+                .contains_key(&LspRequestKind::Completion)
+        );
+        assert!(app.active_file().lsp_status_message.is_none());
+
+        // 2. CompletionResolve -> clears pending_resolve_idx and started_at while keeping popup open
+        let resolve_token = app.track_lsp_request(LspRequestKind::CompletionResolve);
+        app.active_file_mut().completion_resolve_started_at = Some(
+            Instant::now()
+                .checked_sub(Duration::from_secs(1))
+                .expect("clock uptime >= 1s"),
+        );
+        app.active_file_mut().completion = CompletionUiState::Open(Box::new(CompletionState {
+            all_items: vec![CompletionItem {
+                label: "foo".to_string(),
+                ..Default::default()
+            }],
+            filtered_indices: vec![0],
+            lowercase_filter_keys: vec!["foo".to_string()],
+            is_incomplete: false,
+            selected: 0,
+            scroll_offset: 0,
+            triggered_by_char: false,
+            doc_view: BufferView::default(),
+            doc_focused: false,
+            doc_keymap: NormalKeyParser::default(),
+            pending_resolve_idx: Some(0),
+            resolved_indices: HashSet::new(),
+        }));
+        let redraw = app
+            .process_ui_event(UIEvent::LspRequestCancelled {
+                token: resolve_token,
+                kind: LspRequestKind::CompletionResolve,
+            })
+            .unwrap();
+        assert_eq!(redraw, EventRedrawKind::Immediate);
+        assert!(app.active_file().completion_resolve_started_at.is_none());
+        match &app.active_file().completion {
+            CompletionUiState::Open(state) => assert_eq!(state.pending_resolve_idx, None),
+            _ => panic!("completion popup should remain open"),
+        }
+        assert!(app.active_file().lsp_status_message.is_none());
+
+        // 3. CodeAction Pending -> Closed
+        let ca_token = app.track_lsp_request(LspRequestKind::CodeAction);
+        app.active_file_mut().code_actions = CodeActionUiState::Pending {
+            version: 1,
+            resolving: false,
+        };
+        let redraw = app
+            .process_ui_event(UIEvent::LspRequestCancelled {
+                token: ca_token,
+                kind: LspRequestKind::CodeAction,
+            })
+            .unwrap();
+        assert_eq!(redraw, EventRedrawKind::Immediate);
+        assert!(matches!(
+            app.active_file().code_actions,
+            CodeActionUiState::Closed
+        ));
+        assert!(app.active_file().lsp_status_message.is_none());
+
+        // 4. Formatting, Hover, Definition, ExecuteCommand clear pending tokens silently
+        let fmt_token = app.track_lsp_request(LspRequestKind::Formatting);
+        app.active_file_mut().formatting_pending_version = Some(1);
+        app.process_ui_event(UIEvent::LspRequestCancelled {
+            token: fmt_token,
+            kind: LspRequestKind::Formatting,
+        })
+        .unwrap();
+        assert_eq!(app.active_file().formatting_pending_version, None);
+        assert!(
+            !app.pending_lsp_requests
+                .contains_key(&LspRequestKind::Formatting)
+        );
+
+        for kind in [
+            LspRequestKind::Hover,
+            LspRequestKind::Definition,
+            LspRequestKind::ExecuteCommand,
+        ] {
+            let token = app.track_lsp_request(kind);
+            app.process_ui_event(UIEvent::LspRequestCancelled { token, kind })
+                .unwrap();
+            assert!(!app.pending_lsp_requests.contains_key(&kind));
+            assert!(app.active_file().lsp_status_message.is_none());
+        }
+    }
+
+    #[test]
+    fn stale_session_id_events_are_ignored_in_app() {
+        let mut app = test_editor_app("fn main() {}\n", "stale_test.rs");
+        let (active_id, _lsp_rx) = attach_dummy_lsp_session(&mut app);
+        let stale_id = active_id + 99;
+        let doc_uri = app.active_file().document_uri.clone().expect("doc uri");
+
+        // Stale LspLogs
+        app.process_ui_event(UIEvent::LspLogs {
+            session_id: stale_id,
+            message: "stale log".to_string(),
+            severity: MessageType::Warning,
+        })
+        .unwrap();
+        assert!(app.server_logs.is_empty());
+
+        // Stale LspProgress
+        app.process_ui_event(UIEvent::LspProgress {
+            session_id: stale_id,
+            token: ProgressToken::String("stale".to_string()),
+            kind: LspProgressKind::Begin {
+                title: "Stale".to_string(),
+                message: None,
+                percentage: None,
+            },
+        })
+        .unwrap();
+        assert!(app.lsp_progress.is_empty());
+
+        // Stale LspShowMessageRequest
+        app.process_ui_event(UIEvent::LspShowMessageRequest {
+            session_id: stale_id,
+            id: 1.into(),
+            message: "stale prompt".to_string(),
+            severity: MessageType::Info,
+            actions: Some(vec![MessageActionItem::new(
+                "OK".to_string(),
+                HashMap::new(),
+            )]),
+        })
+        .unwrap();
+        assert!(app.show_message_request.is_none());
+
+        // Stale LspDiagnostics
+        let diag = Diagnostic {
+            range: LspRange::new(LspPosition::new(0, 0), LspPosition::new(0, 2)),
+            severity: Some(DiagnosticSeverity::Error),
+            message: gen_lsp_types::Message::String("stale error".to_string()),
+            ..Default::default()
+        };
+        app.process_ui_event(UIEvent::LspDiagnostics {
+            session_id: stale_id,
+            uri: doc_uri.clone(),
+            version: None,
+            diagnostics: vec![diag.clone()],
+        })
+        .unwrap();
+        assert!(app.active_file().diagnostics.is_empty());
+
+        // Matching active_id events ARE accepted
+        app.process_ui_event(UIEvent::LspLogs {
+            session_id: active_id,
+            message: "active log".to_string(),
+            severity: MessageType::Warning,
+        })
+        .unwrap();
+        assert_eq!(app.server_logs.len(), 1);
+
+        app.process_ui_event(UIEvent::LspProgress {
+            session_id: active_id,
+            token: ProgressToken::String("active".to_string()),
+            kind: LspProgressKind::Begin {
+                title: "Indexing".to_string(),
+                message: None,
+                percentage: Some(50),
+            },
+        })
+        .unwrap();
+        assert_eq!(app.lsp_progress.len(), 1);
+
+        app.process_ui_event(UIEvent::LspDiagnostics {
+            session_id: active_id,
+            uri: doc_uri,
+            version: None,
+            diagnostics: vec![diag],
+        })
+        .unwrap();
+        assert_eq!(app.active_file().diagnostics.len(), 1);
+    }
+
+    #[test]
+    fn superseded_show_message_request_replies_null_to_previous() {
+        let mut app = test_editor_app("fn main() {}\n", "msg_req.rs");
+        let (session_id, lsp_rx) = attach_dummy_lsp_session(&mut app);
+        // Drain didOpen notification
+        while lsp_rx.try_recv().is_ok() {}
+
+        app.process_ui_event(UIEvent::LspShowMessageRequest {
+            session_id,
+            id: 10.into(),
+            message: "first".to_string(),
+            severity: MessageType::Info,
+            actions: Some(vec![MessageActionItem::new(
+                "Yes".to_string(),
+                HashMap::new(),
+            )]),
+        })
+        .unwrap();
+        assert_eq!(
+            app.show_message_request.as_ref().map(|s| &s.id),
+            Some(&RequestId::from(10))
+        );
+
+        app.process_ui_event(UIEvent::LspShowMessageRequest {
+            session_id,
+            id: 11.into(),
+            message: "second".to_string(),
+            severity: MessageType::Warning,
+            actions: Some(vec![MessageActionItem::new(
+                "Retry".to_string(),
+                HashMap::new(),
+            )]),
+        })
+        .unwrap();
+        assert_eq!(
+            app.show_message_request.as_ref().map(|s| &s.id),
+            Some(&RequestId::from(11))
+        );
+        match lsp_rx
+            .try_recv()
+            .expect("null reply for superseded request")
+        {
+            ToLspMessage::Response(resp) => {
+                assert_eq!(resp.id, RequestId::from(10));
+                assert_eq!(resp.response_result.unwrap(), serde_json::Value::Null);
+            }
+            _ => panic!("expected null Response for superseded showMessageRequest"),
+        }
+    }
+
+    #[test]
+    fn lsp_definition_ignored_during_close_tab_confirm_and_exiting_mode() {
+        let dir = std::env::temp_dir().join(format!(
+            "tuixt_def_guard_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file_a = dir.join("a.rs");
+        let file_b = dir.join("b.rs");
+        std::fs::write(&file_a, "fn a() {}\n").unwrap();
+        std::fs::write(&file_b, "fn b() {}\n").unwrap();
+
+        let mut app = test_editor_app("fn a() {}\n", file_a.to_str().unwrap());
+        let target_uri = path_to_uri(&file_b).unwrap();
+        let loc = Location::new(
+            target_uri,
+            LspRange::new(LspPosition::new(0, 0), LspPosition::new(0, 2)),
+        );
+
+        app.close_tab_confirm = true;
+        let token1 = app.track_lsp_request(LspRequestKind::Definition);
+        app.process_ui_event(UIEvent::LspDefinition {
+            token: token1,
+            locations: vec![loc.clone()],
+        })
+        .unwrap();
+        assert_eq!(app.documents.len(), 1);
+        assert_eq!(app.active_document, 0);
+        assert!(
+            !app.pending_lsp_requests
+                .contains_key(&LspRequestKind::Definition)
+        );
+
+        app.close_tab_confirm = false;
+        app.active_document_mut().mode = Mode::Exiting;
+        let token2 = app.track_lsp_request(LspRequestKind::Definition);
+        app.process_ui_event(UIEvent::LspDefinition {
+            token: token2,
+            locations: vec![loc],
+        })
+        .unwrap();
+        assert_eq!(app.documents.len(), 1);
+        assert_eq!(app.active_document, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn paste_event_closes_completion_normalizes_cr_and_routes_to_prompts() {
+        // 1. Insert mode: closes completion and normalizes \r and \r\n -> \n
+        let mut app = test_editor_app("", "paste.rs");
+        app.active_document_mut().mode = Mode::Insert;
+        app.active_file_mut().completion = CompletionUiState::Pending {
+            triggered_by_char: false,
+        };
+        app.process_ui_event(UIEvent::PasteEvent("line1\rline2\r\nline3".to_string()))
+            .unwrap();
+        assert!(matches!(
+            app.active_file().completion,
+            CompletionUiState::Closed
+        ));
+        let mut buf = String::new();
+        app.active_buffer().tree().get_text(&mut buf);
+        assert_eq!(buf, "line1\nline2\nline3");
+
+        // 2. Blocked when close_tab_confirm or show_message_request is active
+        app.close_tab_confirm = true;
+        let redraw = app
+            .process_ui_event(UIEvent::PasteEvent("blocked".to_string()))
+            .unwrap();
+        assert_eq!(redraw, EventRedrawKind::None);
+        app.close_tab_confirm = false;
+        app.show_message_request = Some(ShowMessageRequestState {
+            id: 1.into(),
+            message: "confirm".to_string(),
+            actions: vec![MessageActionItem::new("OK".to_string(), HashMap::new())],
+            selected: 0,
+        });
+        let redraw = app
+            .process_ui_event(UIEvent::PasteEvent("blocked".to_string()))
+            .unwrap();
+        assert_eq!(redraw, EventRedrawKind::None);
+        app.show_message_request = None;
+        buf.clear();
+        app.active_buffer().tree().get_text(&mut buf);
+        assert_eq!(buf, "line1\nline2\nline3");
+
+        // 3. Normal mode search input receives sanitized single-line paste
+        app.active_document_mut().mode = Mode::Normal;
+        app.active_document_mut().search_input = Some(SearchInput::new(true));
+        app.process_ui_event(UIEvent::PasteEvent("find_me\r\n".to_string()))
+            .unwrap();
+        assert_eq!(
+            app.active_document()
+                .search_input
+                .as_ref()
+                .map(|s| s.query.as_str()),
+            Some("find_me")
+        );
+
+        // 4. Init screen NewFile/OpenFile prompt receives sanitized single-line paste
+        let (_tx, rx) = mpsc::channel();
+        let mut init_app = App::new_init(80, 24, rx);
+        init_app.init_screen.input_mode = Some(InitInputMode::OpenFile);
+        init_app.init_screen.error = Some("previous error".to_string());
+        init_app
+            .process_ui_event(UIEvent::PasteEvent("/tmp/hello.rs\r\n".to_string()))
+            .unwrap();
+        assert_eq!(init_app.init_screen.input, "/tmp/hello.rs");
+        assert!(init_app.init_screen.error.is_none());
+    }
+
+    #[test]
+    fn input_closed_event_sets_exit_true() {
+        let mut app = test_editor_app("hi\n", "exit.rs");
+        assert!(!app.exit);
+        let redraw = app.process_ui_event(UIEvent::InputClosed).unwrap();
+        assert_eq!(redraw, EventRedrawKind::None);
+        assert!(app.exit);
+    }
+
+    #[test]
+    fn input_error_event_propagates_io_error() {
+        let mut app = test_editor_app("hi\n", "io_err.rs");
+        let err = app
+            .process_ui_event(UIEvent::InputError(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "tty lost",
+            )))
+            .expect_err("InputError must propagate as Err");
+        assert!(err.to_string().contains("tty lost"));
+    }
+
+    #[test]
+    fn resize_event_with_open_explorer_adjusts_editor_width() {
+        let mut app = test_editor_app("hello world\n", "resize_explorer.rs");
+        app.explorer.open = true;
+        let redraw = app
+            .process_ui_event(UIEvent::ResizeEvent {
+                width: 100,
+                height: 30,
+            })
+            .unwrap();
+        assert_eq!(redraw, EventRedrawKind::Immediate);
+        assert_eq!(app.terminal_width, 100);
+        assert_eq!(app.terminal_height, 30);
+        let explorer_w = app.editor_explorer_width();
+        assert_eq!(explorer_w, 33);
+        let expected_w = (100 - explorer_w - app.editor_gutter_width()) as usize;
+        assert_eq!(app.active_view().width, expected_w);
+        assert_eq!(
+            app.active_view().height,
+            usize::from(30 - EDITOR_CHROME_ROWS)
+        );
+    }
+}
