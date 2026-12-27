@@ -5,8 +5,6 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use crossterm::{cursor::SetCursorStyle, execute};
-
 use super::*;
 use crate::{
     syntax::{SyntaxEdit, SyntaxWindow},
@@ -429,35 +427,57 @@ impl App {
         }
     }
 
-    pub(super) fn handle_key_event(&mut self, key: event::KeyEvent) -> io::Result<()> {
+    fn is_hover_key(key: &event::KeyEvent) -> bool {
+        !has_ctrl_or_alt(key)
+            && (matches!(key.code, KeyCode::Char('K'))
+                || (matches!(key.code, KeyCode::Char('k'))
+                    && key.modifiers.contains(KeyModifiers::SHIFT)))
+    }
+
+    pub(super) fn handle_key_event(&mut self, key: event::KeyEvent) {
         if key.kind == event::KeyEventKind::Release {
-            return Ok(());
+            return;
         }
-        if self.close_tab_confirm {
-            self.handle_close_tab_confirm_key(key);
-            return Ok(());
-        }
-        if self.explorer.open {
-            self.handle_explorer_key(key);
-            return Ok(());
-        }
-        if self.screen == Screen::Init {
-            self.handle_init_screen_key(key);
-            return Ok(());
-        }
-        if let Some(request) = self.show_message_request.take() {
-            self.handle_show_message_request_key(request, key);
-            return Ok(());
-        }
-        if self.active_document().help_popup.is_some() {
-            self.handle_floating_pane_key(&key, FloatingPaneKind::Help);
-            return Ok(());
-        }
-        match self.active_document().mode {
-            Mode::Normal => self.handle_normal_mode_key(key),
-            Mode::Visual => self.handle_visual_mode_key(key),
-            Mode::Exiting => self.handle_exiting_mode_key(key),
-            Mode::Insert => self.handle_insert_mode_key(key),
+        match self.focus_target() {
+            FocusTarget::CloseTabConfirm => self.handle_close_tab_confirm_key(key),
+            FocusTarget::Explorer => self.handle_explorer_key(key),
+            FocusTarget::InitInput | FocusTarget::InitMenu => self.handle_init_screen_key(key),
+            FocusTarget::ShowMessageRequest => {
+                if let Some(request) = self.show_message_request.take() {
+                    self.handle_show_message_request_key(request, key);
+                }
+            }
+            FocusTarget::HelpPopup => self.handle_floating_pane_key(&key, FloatingPaneKind::Help),
+            FocusTarget::ModeExiting => self.handle_exiting_mode_key(key),
+            FocusTarget::HoverPopup => {
+                let not_searching = self
+                    .active_document()
+                    .hover_popup
+                    .as_ref()
+                    .is_some_and(|pane| pane.search_prompt().is_none());
+                if not_searching && Self::is_hover_key(&key) {
+                    self.active_document_mut().hover_popup = None;
+                } else {
+                    self.handle_floating_pane_key(&key, FloatingPaneKind::Hover);
+                }
+            }
+            FocusTarget::CodeActions => {
+                let ctx = if matches!(self.active_document().mode, Mode::Visual) {
+                    OperatorContext::Visual
+                } else {
+                    OperatorContext::Normal
+                };
+                self.handle_code_action_key(key, ctx);
+            }
+            FocusTarget::EditorSearch => self.handle_editor_search_input(&key),
+            FocusTarget::CompletionDocs => self.handle_completion_docs_key(key),
+            FocusTarget::CompletionList => self.handle_completion_list_key(key),
+            FocusTarget::Editor => match self.active_document().mode {
+                Mode::Normal => self.handle_normal_mode_key(key),
+                Mode::Visual => self.handle_visual_mode_key(key),
+                Mode::Exiting => self.handle_exiting_mode_key(key),
+                Mode::Insert => self.handle_insert_mode_key(key),
+            },
         }
     }
 
@@ -521,7 +541,7 @@ impl App {
         }
     }
 
-    fn handle_code_action_key(&mut self, key: event::KeyEvent, ctx: OperatorContext) -> bool {
+    fn handle_code_action_key(&mut self, key: event::KeyEvent, ctx: OperatorContext) {
         let plain = !has_ctrl_or_alt(&key);
         if let CodeActionUiState::Open(ref mut state) = self.active_file_mut().code_actions {
             match key.code {
@@ -572,20 +592,16 @@ impl App {
                 }
                 _ => {}
             }
-            return true;
+            return;
         }
         if matches!(
             self.active_file().code_actions,
             CodeActionUiState::Pending { .. }
-        ) {
-            if matches!(key.code, KeyCode::Esc) || (plain && matches!(key.code, KeyCode::Char('q')))
-            {
-                self.cancel_pending_code_actions();
-            }
-            return true;
+        ) && (matches!(key.code, KeyCode::Esc)
+            || (plain && matches!(key.code, KeyCode::Char('q'))))
+        {
+            self.cancel_pending_code_actions();
         }
-        self.active_file_mut().lsp_status_message = None;
-        false
     }
 
     fn handle_pending_operator(
@@ -595,6 +611,11 @@ impl App {
         ctx: OperatorContext,
     ) {
         let plain = !has_ctrl_or_alt(key);
+        let goto_line = if op == PendingOperator::Goto {
+            self.active_document_mut().keymap.take_goto_count()
+        } else {
+            None
+        };
         match (op, key.code) {
             (PendingOperator::Delete, KeyCode::Char('d'))
                 if plain && ctx == OperatorContext::Normal =>
@@ -638,88 +659,68 @@ impl App {
                 }
             }
             (PendingOperator::Goto, KeyCode::Char('d')) if plain => {
-                self.active_document_mut().keymap.clear();
                 self.request_definition();
                 if ctx == OperatorContext::Visual {
                     self.exit_visual_mode();
                 }
             }
             (PendingOperator::Goto, KeyCode::Char('g')) if key.modifiers.is_empty() => {
-                match self.active_document_mut().keymap.feed(key) {
-                    NormalAction::Motion(motion, count) => {
-                        self.apply_editor_motion(motion, count);
-                    }
-                    _ => {
-                        self.apply_editor_motion(Motion::DocumentStart(None), 1);
-                    }
-                }
+                self.apply_editor_motion(Motion::DocumentStart(goto_line), 1);
             }
             (PendingOperator::Goto, KeyCode::Char('t')) if plain => {
-                self.active_document_mut().keymap.clear();
                 if ctx == OperatorContext::Visual {
                     self.clear_visual_mode();
                 }
                 self.next_tab();
             }
             (PendingOperator::Goto, KeyCode::Char('T')) if plain => {
-                self.active_document_mut().keymap.clear();
                 if ctx == OperatorContext::Visual {
                     self.clear_visual_mode();
                 }
                 self.prev_tab();
             }
-            _ => {
-                self.active_document_mut().keymap.clear();
-            }
+            _ => {}
         }
     }
 
-    fn handle_normal_mode_key(&mut self, key: event::KeyEvent) -> io::Result<()> {
-        if self.active_document().hover_popup.is_some() {
-            if !has_ctrl_or_alt(&key) && matches!(key.code, KeyCode::Char('K')) {
-                self.active_document_mut().hover_popup = None;
-                return Ok(());
-            }
-            self.handle_floating_pane_key(&key, FloatingPaneKind::Hover);
-            return Ok(());
-        }
+    fn step_normal_or_visual_keymap(
+        &mut self,
+        key: &event::KeyEvent,
+        ctx: OperatorContext,
+    ) -> Option<NormalAction> {
         if key.code == KeyCode::F(1) {
             self.open_help_popup();
-            return Ok(());
+            return None;
         }
-        if self.handle_code_action_key(key, OperatorContext::Normal) {
-            return Ok(());
-        }
-        if self.active_document().search_input.is_some() {
-            self.handle_editor_search_input(&key);
-            return Ok(());
-        }
+        self.active_file_mut().lsp_status_message = None;
         if let Some(op) = self.active_document_mut().pending_operator.take() {
-            self.handle_pending_operator(op, &key, OperatorContext::Normal);
-            return Ok(());
+            self.handle_pending_operator(op, key, ctx);
+            return None;
         }
         let pending_find = self.active_document().keymap.has_pending_find();
         if !pending_find && key.modifiers.is_empty() && key.code == KeyCode::Char(' ') {
             self.active_document_mut().keymap.clear();
             self.active_document_mut().pending_operator = Some(PendingOperator::Leader);
-            return Ok(());
+            return None;
         }
         if !pending_find && key.modifiers.is_empty() && key.code == KeyCode::Char('g') {
-            let _ = self.active_document_mut().keymap.feed(&key);
+            self.active_document_mut().keymap.stash_goto_count();
             self.active_document_mut().pending_operator = Some(PendingOperator::Goto);
-            return Ok(());
+            return None;
         }
-        if !pending_find
-            && !has_ctrl_or_alt(&key)
-            && (matches!(key.code, KeyCode::Char('K'))
-                || (matches!(key.code, KeyCode::Char('k'))
-                    && key.modifiers.contains(KeyModifiers::SHIFT)))
-        {
+        if ctx == OperatorContext::Normal && !pending_find && Self::is_hover_key(key) {
             self.active_document_mut().keymap.clear();
             self.request_hover();
-            return Ok(());
+            return None;
         }
-        match self.active_document_mut().keymap.feed(&key) {
+        Some(self.active_document_mut().keymap.feed(key))
+    }
+
+    fn handle_normal_mode_key(&mut self, key: event::KeyEvent) {
+        let Some(action) = self.step_normal_or_visual_keymap(&key, OperatorContext::Normal) else {
+            return;
+        };
+        match action {
             NormalAction::Motion(motion, count) => {
                 self.apply_editor_motion(motion, count);
             }
@@ -760,7 +761,6 @@ impl App {
                 _ if has_ctrl_or_alt(&key) => {}
                 KeyCode::Char('i') => {
                     self.active_document_mut().mode = Mode::Insert;
-                    execute!(std::io::stdout(), SetCursorStyle::BlinkingBar)?;
                 }
                 KeyCode::Char('a') => {
                     let line_width = self
@@ -774,7 +774,6 @@ impl App {
                         self.compute_new_horizontal_start_line();
                     }
                     self.active_document_mut().mode = Mode::Insert;
-                    execute!(std::io::stdout(), SetCursorStyle::BlinkingBar)?;
                 }
                 KeyCode::Char('d') => {
                     self.active_document_mut().pending_operator = Some(PendingOperator::Delete);
@@ -796,11 +795,9 @@ impl App {
                 }
                 KeyCode::Char('o') => {
                     self.open_line_below();
-                    execute!(std::io::stdout(), SetCursorStyle::BlinkingBar)?;
                 }
                 KeyCode::Char('O') => {
                     self.open_line_above();
-                    execute!(std::io::stdout(), SetCursorStyle::BlinkingBar)?;
                 }
                 KeyCode::Char('q') => {
                     if self.dirty_tab_count() > 0 {
@@ -808,43 +805,18 @@ impl App {
                     } else {
                         self.lsp_did_close_all();
                         self.exit = true;
-                        return Ok(());
                     }
                 }
                 _ => {}
             },
         }
-        Ok(())
     }
 
-    fn handle_visual_mode_key(&mut self, key: event::KeyEvent) -> io::Result<()> {
-        if key.code == KeyCode::F(1) {
-            self.open_help_popup();
-            return Ok(());
-        }
-        if self.handle_code_action_key(key, OperatorContext::Visual) {
-            return Ok(());
-        }
-        if self.active_document().search_input.is_some() {
-            self.handle_editor_search_input(&key);
-            return Ok(());
-        }
-        if let Some(op) = self.active_document_mut().pending_operator.take() {
-            self.handle_pending_operator(op, &key, OperatorContext::Visual);
-            return Ok(());
-        }
-        let pending_find = self.active_document().keymap.has_pending_find();
-        if !pending_find && key.modifiers.is_empty() && key.code == KeyCode::Char(' ') {
-            self.active_document_mut().keymap.clear();
-            self.active_document_mut().pending_operator = Some(PendingOperator::Leader);
-            return Ok(());
-        }
-        if !pending_find && key.modifiers.is_empty() && key.code == KeyCode::Char('g') {
-            let _ = self.active_document_mut().keymap.feed(&key);
-            self.active_document_mut().pending_operator = Some(PendingOperator::Goto);
-            return Ok(());
-        }
-        match self.active_document_mut().keymap.feed(&key) {
+    fn handle_visual_mode_key(&mut self, key: event::KeyEvent) {
+        let Some(action) = self.step_normal_or_visual_keymap(&key, OperatorContext::Visual) else {
+            return;
+        };
+        match action {
             NormalAction::Motion(motion, count) => {
                 self.apply_editor_motion(motion, count);
             }
@@ -908,7 +880,6 @@ impl App {
                     }
                     self.clear_visual_mode();
                     self.active_document_mut().mode = Mode::Insert;
-                    execute!(std::io::stdout(), SetCursorStyle::BlinkingBar)?;
                 }
                 KeyCode::Char(open @ ('(' | '[' | '{' | '"')) => {
                     if let Some(close) = Self::matching_closing_pair(open) {
@@ -918,104 +889,127 @@ impl App {
                 _ => {}
             },
         }
-        Ok(())
     }
 
-    fn handle_exiting_mode_key(&mut self, key: event::KeyEvent) -> io::Result<()> {
+    fn handle_exiting_mode_key(&mut self, key: event::KeyEvent) {
         let plain = !has_ctrl_or_alt(&key);
         match key.code {
             KeyCode::Enter | KeyCode::Char('y') if matches!(key.code, KeyCode::Enter) || plain => {
                 if let Err(err) = self.save_all_dirty_tabs() {
                     self.active_document_mut().mode = Mode::Normal;
                     self.set_lsp_status(format!("Save failed: {err}"), MessageType::Error);
-                    return Ok(());
+                    return;
                 }
                 self.lsp_did_close_all();
                 self.exit = true;
-                return Ok(());
             }
             KeyCode::Char('n') | KeyCode::Char('q') if plain => {
                 self.lsp_did_close_all();
                 self.exit = true;
-                return Ok(());
             }
             KeyCode::Esc => {
                 self.active_document_mut().mode = Mode::Normal;
             }
             _ => {}
         }
-        Ok(())
     }
 
-    fn handle_insert_mode_key(&mut self, key: event::KeyEvent) -> io::Result<()> {
+    fn completion_doc_pane_dims(&self) -> Option<(usize, usize)> {
+        let CompletionUiState::Open(ref completion) = self.active_file().completion else {
+            return None;
+        };
+        Some((
+            completion.doc_pane.view.width,
+            completion.doc_pane.view.height,
+        ))
+    }
+
+    fn handle_completion_docs_key(&mut self, key: event::KeyEvent) {
         self.active_file_mut().lsp_status_message = None;
-        if let CompletionUiState::Open(ref mut completion) = self.active_file_mut().completion {
-            if key.code == KeyCode::F(2) {
-                completion.doc_focused = !completion.doc_focused;
-                completion.doc_keymap.clear();
-                return Ok(());
+        let Some((width, height)) = self.completion_doc_pane_dims() else {
+            return;
+        };
+        if key.code == KeyCode::F(2) {
+            if let CompletionUiState::Open(ref mut completion) = self.active_file_mut().completion {
+                completion.doc_focused = false;
+                completion.doc_pane.clear_keymap();
             }
-            if completion.doc_focused {
-                if key.code == KeyCode::Esc {
+            return;
+        }
+        let is_searching = matches!(
+            &self.active_file().completion,
+            CompletionUiState::Open(c) if c.doc_pane.search_prompt().is_some()
+        );
+        if matches!(key.code, KeyCode::Enter | KeyCode::Tab) && !is_searching {
+            self.accept_selected_completion();
+            return;
+        }
+        let _ = self.sync_active_completion_doc_pane(width, height);
+        let outcome = match self.active_file_mut().completion {
+            CompletionUiState::Open(ref mut completion) => {
+                completion.doc_pane.handle_embedded_key(&key)
+            }
+            _ => return,
+        };
+        match outcome {
+            PaneKeyOutcome::Handled => {}
+            PaneKeyOutcome::Yank(text) => {
+                self.active_document_mut().yank_buffer = text;
+                self.active_document_mut().yank_is_linewise = false;
+            }
+            PaneKeyOutcome::Close => {
+                if let CompletionUiState::Open(ref mut completion) =
+                    self.active_file_mut().completion
+                {
                     completion.doc_focused = false;
-                    completion.doc_keymap.clear();
-                    return Ok(());
-                }
-                if matches!(key.code, KeyCode::Enter | KeyCode::Tab) {
-                    self.accept_selected_completion();
-                    return Ok(());
-                }
-                let action = completion.doc_keymap.feed(&key);
-                match action {
-                    NormalAction::Motion(motion, count) => {
-                        if let Some(item) = completion
-                            .filtered_indices
-                            .get(completion.selected)
-                            .and_then(|&idx| completion.all_items.get(idx))
-                        {
-                            let width = completion.doc_view.width;
-                            let doc_text = Self::build_completion_doc_buffer(
-                                item,
-                                DocLoadingState::Idle,
-                                width,
-                            );
-                            completion.doc_view.apply_motion(&doc_text, motion, count);
-                        }
-                        return Ok(());
-                    }
-                    NormalAction::Pending => return Ok(()),
-                    NormalAction::Cancel => {
-                        completion.doc_focused = false;
-                        return Ok(());
-                    }
-                    NormalAction::Unhandled => {
-                        completion.doc_focused = false;
-                        completion.doc_keymap.clear();
-                    }
-                    NormalAction::ToggleVisual
-                    | NormalAction::Yank
-                    | NormalAction::SearchStart { .. }
-                    | NormalAction::SearchNext { .. } => return Ok(()),
+                    completion.doc_pane.clear_keymap();
                 }
             }
-            match key.code {
-                KeyCode::Down => {
+            PaneKeyOutcome::Unhandled => {
+                if let CompletionUiState::Open(ref mut completion) =
+                    self.active_file_mut().completion
+                {
+                    completion.doc_focused = false;
+                    completion.doc_pane.clear_keymap();
+                }
+                self.handle_insert_mode_key(key);
+            }
+        }
+    }
+
+    fn handle_completion_list_key(&mut self, key: event::KeyEvent) {
+        self.active_file_mut().lsp_status_message = None;
+        if key.code == KeyCode::F(2) {
+            if let CompletionUiState::Open(ref mut completion) = self.active_file_mut().completion {
+                completion.doc_focused = true;
+                completion.doc_pane.clear_keymap();
+            }
+            return;
+        }
+        match key.code {
+            KeyCode::Down => {
+                if let CompletionUiState::Open(ref mut completion) =
+                    self.active_file_mut().completion
+                {
                     let len = completion.filtered_indices.len();
                     if len > 0 {
                         completion.selected = (completion.selected + 1) % len;
-                        completion.doc_view = BufferView::default();
+                        completion.doc_pane.reset_view();
+                        completion.doc_pane_gen = None;
                         completion.doc_focused = false;
-                        completion.doc_keymap.clear();
                         clamp_popup_scroll(
                             completion.selected,
                             &mut completion.scroll_offset,
                             POPUP_MAX_VISIBLE,
                         );
                     }
-                    self.request_resolve_selected_completion();
-                    return Ok(());
                 }
-                KeyCode::Up => {
+                self.request_resolve_selected_completion();
+            }
+            KeyCode::Up => {
+                if let CompletionUiState::Open(ref mut completion) =
+                    self.active_file_mut().completion
+                {
                     let len = completion.filtered_indices.len();
                     if len > 0 {
                         completion.selected = if completion.selected == 0 {
@@ -1023,52 +1017,54 @@ impl App {
                         } else {
                             completion.selected - 1
                         };
-                        completion.doc_view = BufferView::default();
+                        completion.doc_pane.reset_view();
+                        completion.doc_pane_gen = None;
                         completion.doc_focused = false;
-                        completion.doc_keymap.clear();
                         clamp_popup_scroll(
                             completion.selected,
                             &mut completion.scroll_offset,
                             POPUP_MAX_VISIBLE,
                         );
                     }
-                    self.request_resolve_selected_completion();
-                    return Ok(());
                 }
-                KeyCode::PageDown | KeyCode::PageUp => {
-                    let selected_item = completion
-                        .filtered_indices
-                        .get(completion.selected)
-                        .and_then(|&idx| completion.all_items.get(idx));
-                    if let Some(item) = selected_item {
-                        let width = completion.doc_view.width;
-                        let doc_text =
-                            Self::build_completion_doc_buffer(item, DocLoadingState::Idle, width);
-                        let motion = if key.code == KeyCode::PageDown {
-                            Motion::PageDown
-                        } else {
-                            Motion::PageUp
-                        };
-                        completion.doc_view.apply_motion(&doc_text, motion, 1);
+                self.request_resolve_selected_completion();
+            }
+            KeyCode::PageDown | KeyCode::PageUp => {
+                if let Some((width, height)) = self.completion_doc_pane_dims() {
+                    let _ = self.sync_active_completion_doc_pane(width, height);
+                    let motion = if key.code == KeyCode::PageDown {
+                        Motion::PageDown
+                    } else {
+                        Motion::PageUp
+                    };
+                    if let CompletionUiState::Open(ref mut completion) =
+                        self.active_file_mut().completion
+                    {
+                        completion.doc_pane.scroll_motion(motion, 1);
                     }
-                    return Ok(());
                 }
-                KeyCode::Enter | KeyCode::Tab => {
-                    self.accept_selected_completion();
-                    return Ok(());
+            }
+            KeyCode::Enter | KeyCode::Tab => {
+                self.accept_selected_completion();
+            }
+            KeyCode::Esc => {
+                let pending_resolve = matches!(
+                    &self.active_file().completion,
+                    CompletionUiState::Open(c) if c.pending_resolve_idx.is_some()
+                );
+                if pending_resolve && let Some(ref tx) = self.to_lsp_tx {
+                    let _ = tx.send(ToLspMessage::Cancel(LspRequestKind::CompletionResolve));
                 }
-                KeyCode::Esc => {
-                    let pending_resolve = completion.pending_resolve_idx.is_some();
-                    if pending_resolve && let Some(ref tx) = self.to_lsp_tx {
-                        let _ = tx.send(ToLspMessage::Cancel(LspRequestKind::CompletionResolve));
-                    }
-                    self.close_completion();
-                    return Ok(());
-                }
-                _ => {}
+                self.close_completion();
+            }
+            _ => {
+                self.handle_insert_mode_key(key);
             }
         }
+    }
 
+    fn handle_insert_mode_key(&mut self, key: event::KeyEvent) {
+        self.active_file_mut().lsp_status_message = None;
         match key.code {
             KeyCode::Char(' ') if key.modifiers == KeyModifiers::CONTROL => {
                 self.request_completions(CompletionTriggerKind::Invoked, None);
@@ -1087,7 +1083,6 @@ impl App {
                     self.compute_new_horizontal_start_line();
                 }
                 self.enter_normal_mode();
-                execute!(std::io::stdout(), SetCursorStyle::SteadyBlock)?;
             }
             KeyCode::Tab => {
                 self.handle_insert_tab();
@@ -1117,7 +1112,7 @@ impl App {
             KeyCode::Left => {
                 self.close_completion();
                 if self.active_view().cursor.index == 0 {
-                    return Ok(());
+                    return;
                 }
                 let at_line_start = self.is_at_render_line_start();
                 if at_line_start
@@ -1263,7 +1258,7 @@ impl App {
             KeyCode::Right => {
                 self.close_completion();
                 if self.active_view().cursor.index >= self.active_buffer().tree().get_tree_len() {
-                    return Ok(());
+                    return;
                 }
                 if self.is_at_render_line_end() {
                     if self.active_viewport().row_number.saturating_add(1)
@@ -1302,7 +1297,7 @@ impl App {
                                 self.advance_cursor_past_line_ending();
                             }
                         } else {
-                            return Ok(());
+                            return;
                         }
                     }
                 } else {
@@ -1323,7 +1318,6 @@ impl App {
             }
             _ => {}
         }
-        Ok(())
     }
     fn render_line_content_range(&self, line: &TextEditorLine) -> Range<usize> {
         let vp = self.active_viewport();
@@ -2050,8 +2044,7 @@ mod tests {
     }
 
     fn press(app: &mut App, code: KeyCode) {
-        app.handle_key_event(KeyEvent::new(code, KeyModifiers::NONE))
-            .unwrap();
+        app.handle_key_event(KeyEvent::new(code, KeyModifiers::NONE));
     }
 
     #[test]
@@ -2096,9 +2089,15 @@ mod tests {
             selected: 0,
             scroll_offset: 0,
             triggered_by_char: false,
-            doc_view: BufferView::new(20, 3, true),
+            doc_pane: FloatingPane::new_read_only(
+                "Docs",
+                crate::text::ReadOnlyText::new(""),
+                20,
+                3,
+                true,
+            ),
             doc_focused: false,
-            doc_keymap: NormalKeyParser::default(),
+            doc_pane_gen: None,
             pending_resolve_idx: None,
             resolved_indices: HashSet::new(),
         }));
@@ -2115,7 +2114,7 @@ mod tests {
             let CompletionUiState::Open(ref state) = app.active_file().completion else {
                 panic!("completion should stay open");
             };
-            assert!(state.doc_view.cursor.index > 0);
+            assert!(state.doc_pane.view.cursor.index > 0);
             assert!(state.doc_focused);
         }
         press(&mut app, KeyCode::Esc);
@@ -2256,8 +2255,7 @@ mod tests {
     }
 
     fn press_mod(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
-        app.handle_key_event(KeyEvent::new(code, modifiers))
-            .unwrap();
+        app.handle_key_event(KeyEvent::new(code, modifiers));
     }
 
     fn buffer_text(app: &App) -> String {
@@ -2785,9 +2783,9 @@ mod tests {
             selected: 0,
             scroll_offset: 0,
             triggered_by_char: false,
-            doc_view: BufferView::default(),
+            doc_pane: default_completion_doc_pane(),
             doc_focused: false,
-            doc_keymap: NormalKeyParser::default(),
+            doc_pane_gen: None,
             pending_resolve_idx: None,
             resolved_indices: HashSet::new(),
         }));
@@ -2928,5 +2926,75 @@ mod tests {
         press_mod(&mut app, KeyCode::Char('r'), KeyModifiers::CONTROL);
         assert_eq!(buffer_text(&app), "abXYZ\ncd");
         assert_eq!(app.active_view().cursor.index, 4);
+    }
+
+    #[test]
+    fn unified_keymap_handles_find_space_g_k_and_gg_gd_gt() {
+        let mut app = test_app("ab gK line0\nline1\nline2\nline3\n");
+        // `f ` finds the space instead of entering Leader.
+        press(&mut app, KeyCode::Char('f'));
+        press(&mut app, KeyCode::Char(' '));
+        assert_eq!(app.active_view().cursor.index, 2);
+        assert!(app.active_document().pending_operator.is_none());
+
+        // `fg` finds 'g' instead of entering Goto.
+        press(&mut app, KeyCode::Char('f'));
+        press(&mut app, KeyCode::Char('g'));
+        assert_eq!(app.active_view().cursor.index, 3);
+        assert!(app.active_document().pending_operator.is_none());
+
+        // `fK` finds 'K' instead of triggering hover.
+        press(&mut app, KeyCode::Char('f'));
+        press(&mut app, KeyCode::Char('K'));
+        assert_eq!(app.active_view().cursor.index, 4);
+        assert!(app.active_document().hover_popup.is_none());
+
+        // `3gg` jumps to line 3 (0-indexed line 2); `gg` returns to line 0.
+        press(&mut app, KeyCode::Char('3'));
+        press(&mut app, KeyCode::Char('g'));
+        assert_eq!(
+            app.active_document().pending_operator,
+            Some(PendingOperator::Goto)
+        );
+        press(&mut app, KeyCode::Char('g'));
+        assert_eq!(app.active_document().current_hard_line(), 2);
+        press(&mut app, KeyCode::Char('g'));
+        press(&mut app, KeyCode::Char('g'));
+        assert_eq!(app.active_document().current_hard_line(), 0);
+
+        // `gd` invokes definition request (and reports unsupported capability when disabled).
+        let (lsp_tx, _lsp_rx) = mpsc::channel();
+        app.to_lsp_tx = Some(lsp_tx);
+        app.active_file_mut().document_opened = true;
+        app.active_file_mut().document_uri =
+            Some(path_to_uri(&std::env::temp_dir().join("test.txt")).unwrap());
+        app.server_capabilities = Some(ServerCapabilities {
+            definition_provider: Some(DefinitionProvider::Bool(false)),
+            ..Default::default()
+        });
+        press(&mut app, KeyCode::Char('g'));
+        press(&mut app, KeyCode::Char('d'));
+        assert_eq!(
+            app.active_file()
+                .lsp_status_message
+                .as_ref()
+                .map(|(m, _)| m.as_str()),
+            Some("Definition not supported by server")
+        );
+
+        // `gt` cycles to the next tab.
+        let second_doc = EditorDocument::new(
+            Buffer::editable("second.txt".to_string(), "two\n"),
+            "two\n",
+            80,
+            24,
+            false,
+            "second.txt".to_string(),
+        );
+        app.documents.push(second_doc);
+        assert_eq!(app.active_document, 0);
+        press(&mut app, KeyCode::Char('g'));
+        press(&mut app, KeyCode::Char('t'));
+        assert_eq!(app.active_document, 1);
     }
 }

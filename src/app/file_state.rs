@@ -13,6 +13,7 @@ pub(super) struct CompletionDocCacheKey {
 pub(super) struct CompletionDocCacheEntry {
     pub(super) key: CompletionDocCacheKey,
     pub(super) text: Rc<crate::text::ReadOnlyText>,
+    pub(super) generation: u64,
 }
 
 /// Per-file language-server, syntax and undo state.
@@ -26,6 +27,7 @@ pub(super) struct FileState {
     pub(super) syntax: Option<crate::syntax::SyntaxHighlighter>,
     pub(super) doc_lines_cache: Option<DocLinesCache>,
     pub(super) completion_doc_cache: Option<CompletionDocCacheEntry>,
+    pub(super) next_completion_doc_gen: u64,
     pub(super) file_path: String,
     pub(super) document_uri: Option<Uri>,
     pub(super) document_version: i32,
@@ -52,6 +54,7 @@ impl FileState {
             syntax,
             doc_lines_cache: None,
             completion_doc_cache: None,
+            next_completion_doc_gen: 1,
             file_path,
             document_uri,
             document_version: 0,

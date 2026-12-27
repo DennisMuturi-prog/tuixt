@@ -144,9 +144,8 @@ impl App {
             return;
         }
 
-        if self.init_screen.pending_leader {
-            self.init_screen.pending_leader = false;
-            if matches!(key.code, KeyCode::Char('e') | KeyCode::Char('E')) {
+        if let Some(toggle) = self.init_screen.leader.step(&key) {
+            if toggle {
                 self.open_file_explorer();
             }
             return;
@@ -155,12 +154,6 @@ impl App {
         match key.code {
             KeyCode::Char('c') if key.modifiers == KeyModifiers::CONTROL => {
                 self.exit = true;
-            }
-            KeyCode::Char(' ')
-                if !key.modifiers.contains(KeyModifiers::CONTROL)
-                    && !key.modifiers.contains(KeyModifiers::ALT) =>
-            {
-                self.init_screen.pending_leader = true;
             }
             KeyCode::Char('q') | KeyCode::Esc => {
                 self.exit = true;

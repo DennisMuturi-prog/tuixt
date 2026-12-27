@@ -98,6 +98,12 @@ impl NormalKeyParser {
         matches!(self.pending, PendingPrefix::Find { .. })
     }
 
+    /// Takes any accumulated numeric count and clears pending prefix state.
+    pub fn take_pending_count(&mut self) -> Option<usize> {
+        self.pending = PendingPrefix::None;
+        self.count.take()
+    }
+
     fn take_count(&mut self) -> usize {
         self.count.take().unwrap_or(1).max(1)
     }

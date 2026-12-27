@@ -12,6 +12,7 @@ use std::{
 };
 
 use crossterm::{
+    cursor::SetCursorStyle,
     event::KeyEvent,
     execute,
     terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate},
@@ -45,7 +46,6 @@ use document::EditorDocument;
 use file_state::FileState;
 use lsp_client::{CursorPlacement, DiagnosticDirection};
 use tabs::OpenMode;
-use ui::DocLoadingState;
 
 use crate::{
     buffer::{Buffer, BufferId},
@@ -106,6 +106,7 @@ pub struct App {
     explorer: FileExplorer,
     init_screen: InitScreenState,
     close_tab_confirm: bool,
+    last_cursor_style: Option<SetCursorStyle>,
 }
 
 impl fmt::Debug for App {
@@ -175,6 +176,158 @@ impl App {
     fn active_file_mut(&mut self) -> &mut FileState {
         &mut self.active_document_mut().file
     }
+
+    pub(super) fn focus_target(&self) -> FocusTarget {
+        if self.close_tab_confirm {
+            return FocusTarget::CloseTabConfirm;
+        }
+        if self.explorer.open {
+            return FocusTarget::Explorer;
+        }
+        if self.screen == Screen::Init {
+            return if self.init_screen.input_mode.is_some() {
+                FocusTarget::InitInput
+            } else {
+                FocusTarget::InitMenu
+            };
+        }
+        if self.show_message_request.is_some() {
+            return FocusTarget::ShowMessageRequest;
+        }
+        if !self.documents.is_empty() {
+            let doc = self.active_document();
+            if doc.help_popup.is_some() {
+                return FocusTarget::HelpPopup;
+            }
+            if matches!(doc.mode, Mode::Exiting) {
+                return FocusTarget::ModeExiting;
+            }
+            if doc.hover_popup.is_some() {
+                return FocusTarget::HoverPopup;
+            }
+            if matches!(doc.mode, Mode::Normal | Mode::Visual)
+                && matches!(
+                    doc.file.code_actions,
+                    CodeActionUiState::Open(_) | CodeActionUiState::Pending { .. }
+                )
+            {
+                return FocusTarget::CodeActions;
+            }
+            if matches!(doc.mode, Mode::Normal | Mode::Visual) && doc.search_input.is_some() {
+                return FocusTarget::EditorSearch;
+            }
+            if matches!(doc.mode, Mode::Insert)
+                && let CompletionUiState::Open(ref completion) = doc.file.completion
+            {
+                return if completion.doc_focused {
+                    FocusTarget::CompletionDocs
+                } else {
+                    FocusTarget::CompletionList
+                };
+            }
+        }
+        FocusTarget::Editor
+    }
+
+    pub(super) fn desired_cursor_style(&self) -> SetCursorStyle {
+        match self.focus_target() {
+            FocusTarget::InitInput => SetCursorStyle::BlinkingBar,
+            FocusTarget::Editor | FocusTarget::CompletionList
+                if !self.documents.is_empty()
+                    && matches!(self.active_document().mode, Mode::Insert) =>
+            {
+                SetCursorStyle::BlinkingBar
+            }
+            FocusTarget::CloseTabConfirm
+            | FocusTarget::Explorer
+            | FocusTarget::InitMenu
+            | FocusTarget::ShowMessageRequest
+            | FocusTarget::HelpPopup
+            | FocusTarget::ModeExiting
+            | FocusTarget::HoverPopup
+            | FocusTarget::CodeActions
+            | FocusTarget::EditorSearch
+            | FocusTarget::CompletionDocs
+            | FocusTarget::Editor
+            | FocusTarget::CompletionList => SetCursorStyle::SteadyBlock,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FocusTarget {
+    CloseTabConfirm,
+    Explorer,
+    InitInput,
+    InitMenu,
+    ShowMessageRequest,
+    HelpPopup,
+    ModeExiting,
+    HoverPopup,
+    CodeActions,
+    EditorSearch,
+    CompletionDocs,
+    CompletionList,
+    Editor,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct LeaderToggle {
+    pending: bool,
+}
+
+impl LeaderToggle {
+    pub(super) fn clear(&mut self) {
+        self.pending = false;
+    }
+
+    /// Steps the `<Space>e` leader toggle state machine.
+    /// Returns `Some(true)` when `<Space>e`/`<Space>E` triggers the toggle,
+    /// `Some(false)` when the key was consumed without toggling, and `None`
+    /// when the key should be handled normally by the caller.
+    pub(super) fn step(&mut self, key: &KeyEvent) -> Option<bool> {
+        if self.pending {
+            self.pending = false;
+            return Some(matches!(key.code, KeyCode::Char('e') | KeyCode::Char('E')));
+        }
+        if key.code == KeyCode::Char(' ')
+            && !key.modifiers.contains(KeyModifiers::CONTROL)
+            && !key.modifiers.contains(KeyModifiers::ALT)
+        {
+            self.pending = true;
+            return Some(false);
+        }
+        None
+    }
+}
+
+#[derive(Default)]
+pub(super) struct EditorKeyParser {
+    inner: NormalKeyParser,
+    goto_count: Option<usize>,
+}
+
+impl EditorKeyParser {
+    pub(super) fn clear(&mut self) {
+        self.inner.clear();
+        self.goto_count = None;
+    }
+
+    pub(super) fn has_pending_find(&self) -> bool {
+        self.inner.has_pending_find()
+    }
+
+    pub(super) fn stash_goto_count(&mut self) {
+        self.goto_count = self.inner.take_pending_count();
+    }
+
+    pub(super) fn take_goto_count(&mut self) -> Option<usize> {
+        self.goto_count.take()
+    }
+
+    pub(super) fn feed(&mut self, key: &KeyEvent) -> NormalAction {
+        self.inner.feed(key)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -195,7 +348,7 @@ struct InitScreenState {
     input_mode: Option<InitInputMode>,
     input: String,
     error: Option<String>,
-    pending_leader: bool,
+    leader: LeaderToggle,
 }
 
 struct ExplorerRow {
@@ -213,7 +366,7 @@ struct FileExplorer {
     selected: usize,
     expanded: std::collections::HashSet<PathBuf>,
     error: Option<String>,
-    pending_leader: bool,
+    leader: LeaderToggle,
 }
 
 impl Default for FileExplorer {
@@ -225,7 +378,7 @@ impl Default for FileExplorer {
             selected: 0,
             expanded: std::collections::HashSet::new(),
             error: None,
-            pending_leader: false,
+            leader: LeaderToggle::default(),
         }
     }
 }
@@ -303,11 +456,15 @@ struct CompletionState {
     selected: usize,
     scroll_offset: usize,
     triggered_by_char: bool,
-    doc_view: BufferView,
+    doc_pane: FloatingPane,
     doc_focused: bool,
-    doc_keymap: NormalKeyParser,
+    doc_pane_gen: Option<u64>,
     pending_resolve_idx: Option<usize>,
     resolved_indices: HashSet<usize>,
+}
+
+fn default_completion_doc_pane() -> FloatingPane {
+    FloatingPane::new_read_only("Docs", crate::text::ReadOnlyText::new(""), 40, 10, true)
 }
 
 impl CompletionState {
@@ -375,6 +532,7 @@ impl App {
             explorer: FileExplorer::default(),
             init_screen: InitScreenState::default(),
             close_tab_confirm: false,
+            last_cursor_style: None,
         }
     }
 
@@ -406,6 +564,7 @@ impl App {
             explorer: FileExplorer::default(),
             init_screen: InitScreenState::default(),
             close_tab_confirm: false,
+            last_cursor_style: None,
         }
     }
 
@@ -519,63 +678,70 @@ impl App {
             UIEvent::InputError(err) => {
                 return Err(Box::new(err));
             }
-            UIEvent::KeyPressEvent(key_event) => self.handle_key_event(key_event)?,
-            UIEvent::PasteEvent(pasted_string) => {
-                if self.show_message_request.is_some()
-                    || self.close_tab_confirm
-                    || self.explorer.open
+            UIEvent::KeyPressEvent(key_event) => self.handle_key_event(key_event),
+            UIEvent::PasteEvent(pasted_string) => match self.focus_target() {
+                FocusTarget::InitInput => {
+                    let sanitized = sanitize_single_line_paste(&pasted_string);
+                    if sanitized.is_empty() {
+                        return Ok(EventRedrawKind::None);
+                    }
+                    self.init_screen.input.push_str(&sanitized);
+                    self.init_screen.error = None;
+                }
+                FocusTarget::EditorSearch => {
+                    let sanitized = sanitize_single_line_paste(&pasted_string);
+                    if sanitized.is_empty() {
+                        return Ok(EventRedrawKind::None);
+                    }
+                    if let Some(ref mut search_input) = self.active_document_mut().search_input {
+                        search_input.query.push_str(&sanitized);
+                    } else {
+                        return Ok(EventRedrawKind::None);
+                    }
+                }
+                FocusTarget::CompletionList | FocusTarget::Editor
+                    if !self.documents.is_empty()
+                        && matches!(self.active_document().mode, Mode::Insert) =>
                 {
+                    let normalized = normalize_pasted_multiline(&pasted_string);
+                    if normalized.is_empty() {
+                        return Ok(EventRedrawKind::None);
+                    }
+                    self.close_completion();
+                    self.insert(self.active_view().cursor.index, &normalized);
+                }
+                FocusTarget::HelpPopup => {
+                    let changed = self
+                        .active_document_mut()
+                        .help_popup
+                        .as_mut()
+                        .is_some_and(|pane| pane.handle_paste(&pasted_string));
+                    if !changed {
+                        return Ok(EventRedrawKind::None);
+                    }
+                }
+                FocusTarget::HoverPopup => {
+                    let changed = self
+                        .active_document_mut()
+                        .hover_popup
+                        .as_mut()
+                        .is_some_and(|pane| pane.handle_paste(&pasted_string));
+                    if !changed {
+                        return Ok(EventRedrawKind::None);
+                    }
+                }
+                FocusTarget::CloseTabConfirm
+                | FocusTarget::Explorer
+                | FocusTarget::InitMenu
+                | FocusTarget::ShowMessageRequest
+                | FocusTarget::ModeExiting
+                | FocusTarget::CodeActions
+                | FocusTarget::CompletionDocs
+                | FocusTarget::CompletionList
+                | FocusTarget::Editor => {
                     return Ok(EventRedrawKind::None);
                 }
-                match self.screen {
-                    Screen::Init => {
-                        if matches!(
-                            self.init_screen.input_mode,
-                            Some(InitInputMode::NewFile | InitInputMode::OpenFile)
-                        ) {
-                            let sanitized = sanitize_single_line_paste(&pasted_string);
-                            if sanitized.is_empty() {
-                                return Ok(EventRedrawKind::None);
-                            }
-                            self.init_screen.input.push_str(&sanitized);
-                            self.init_screen.error = None;
-                        } else {
-                            return Ok(EventRedrawKind::None);
-                        }
-                    }
-                    Screen::Editor => {
-                        if self.documents.is_empty() {
-                            return Ok(EventRedrawKind::None);
-                        }
-                        match self.active_document().mode {
-                            Mode::Insert => {
-                                let normalized = normalize_pasted_multiline(&pasted_string);
-                                if normalized.is_empty() {
-                                    return Ok(EventRedrawKind::None);
-                                }
-                                self.close_completion();
-                                self.insert(self.active_view().cursor.index, &normalized);
-                            }
-                            Mode::Normal | Mode::Visual => {
-                                if let Some(ref mut search_input) =
-                                    self.active_document_mut().search_input
-                                {
-                                    let sanitized = sanitize_single_line_paste(&pasted_string);
-                                    if sanitized.is_empty() {
-                                        return Ok(EventRedrawKind::None);
-                                    }
-                                    search_input.query.push_str(&sanitized);
-                                } else {
-                                    return Ok(EventRedrawKind::None);
-                                }
-                            }
-                            Mode::Exiting => {
-                                return Ok(EventRedrawKind::None);
-                            }
-                        }
-                    }
-                }
-            }
+            },
             UIEvent::ResizeEvent { width, height } => {
                 self.terminal_width = width;
                 self.terminal_height = height;
@@ -920,9 +1086,9 @@ impl App {
                     selected_key,
                     selected: open.selected,
                     scroll_offset: open.scroll_offset,
-                    doc_view: open.doc_view,
+                    doc_pane: open.doc_pane,
                     doc_focused: open.doc_focused,
-                    doc_keymap: open.doc_keymap,
+                    doc_pane_gen: open.doc_pane_gen,
                     resolved,
                 }
             }
@@ -977,7 +1143,7 @@ impl App {
                         .and_then(|&idx| items.get(idx))
                         .is_some_and(|item| key.matches(item))
                 });
-            let (doc_view, doc_focused, doc_keymap, scroll_offset) = if same_selection {
+            let (doc_pane, doc_focused, doc_pane_gen, scroll_offset) = if same_selection {
                 let max_visible = 10usize;
                 let scroll_offset = if selected < prev.scroll_offset {
                     selected
@@ -987,13 +1153,13 @@ impl App {
                     prev.scroll_offset
                 };
                 (
-                    prev.doc_view,
+                    prev.doc_pane,
                     prev.doc_focused,
-                    prev.doc_keymap,
+                    prev.doc_pane_gen,
                     scroll_offset,
                 )
             } else {
-                (BufferView::default(), false, NormalKeyParser::default(), 0)
+                (default_completion_doc_pane(), false, None, 0)
             };
             self.active_file_mut().completion_popup_inner_width = Some(
                 Self::compute_completion_popup_inner_width(&items, &filtered_indices),
@@ -1008,9 +1174,9 @@ impl App {
                     selected,
                     scroll_offset,
                     triggered_by_char: prev.triggered_by_char,
-                    doc_view,
+                    doc_pane,
                     doc_focused,
-                    doc_keymap,
+                    doc_pane_gen,
                     pending_resolve_idx: None,
                     resolved_indices,
                 }));
@@ -1060,16 +1226,30 @@ impl CompletionItemKey {
     }
 }
 
-#[derive(Default)]
 struct PreviousCompletion {
     triggered_by_char: bool,
     selected_key: Option<CompletionItemKey>,
     selected: usize,
     scroll_offset: usize,
-    doc_view: BufferView,
+    doc_pane: FloatingPane,
     doc_focused: bool,
-    doc_keymap: NormalKeyParser,
+    doc_pane_gen: Option<u64>,
     resolved: HashMap<String, Vec<CompletionItem>>,
+}
+
+impl Default for PreviousCompletion {
+    fn default() -> Self {
+        Self {
+            triggered_by_char: false,
+            selected_key: None,
+            selected: 0,
+            scroll_offset: 0,
+            doc_pane: default_completion_doc_pane(),
+            doc_focused: false,
+            doc_pane_gen: None,
+            resolved: HashMap::new(),
+        }
+    }
 }
 
 fn clamped_top_line(
@@ -1218,9 +1398,9 @@ mod event_routing_tests {
             selected: 0,
             scroll_offset: 0,
             triggered_by_char: false,
-            doc_view: BufferView::default(),
+            doc_pane: default_completion_doc_pane(),
             doc_focused: false,
-            doc_keymap: NormalKeyParser::default(),
+            doc_pane_gen: None,
             pending_resolve_idx: Some(0),
             resolved_indices: HashSet::new(),
         }));
@@ -1576,5 +1756,206 @@ mod event_routing_tests {
             app.active_view().height,
             usize::from(30 - EDITOR_CHROME_ROWS)
         );
+    }
+
+    #[test]
+    fn paste_event_isolated_when_help_hover_or_code_actions_open() {
+        let mut app = test_editor_app("abc", "paste_iso.rs");
+        app.active_document_mut().mode = Mode::Normal;
+        app.active_document_mut().search_input = Some(SearchInput {
+            forward: true,
+            query: "orig".to_string(),
+        });
+
+        let assert_unchanged = |app: &App| {
+            let mut text = String::new();
+            app.active_buffer().tree().get_text(&mut text);
+            assert_eq!(text, "abc");
+            assert_eq!(
+                app.active_document()
+                    .search_input
+                    .as_ref()
+                    .map(|s| s.query.as_str()),
+                Some("orig")
+            );
+        };
+
+        // 1. CodeActions blocks paste without corrupting buffer or hidden search_input.
+        app.active_file_mut().code_actions = CodeActionUiState::Pending {
+            version: 0,
+            resolving: false,
+        };
+        assert_eq!(
+            app.process_ui_event(UIEvent::PasteEvent("BOOM".to_string()))
+                .unwrap(),
+            EventRedrawKind::None
+        );
+        assert_unchanged(&app);
+        app.active_file_mut().code_actions = CodeActionUiState::Closed;
+
+        // 2. Idle HoverPopup ignores paste; active HoverPopup search prompt accepts sanitized paste.
+        app.active_document_mut().hover_popup = Some(FloatingPane::new_read_only(
+            "Docs",
+            crate::text::ReadOnlyText::new("hover body"),
+            20,
+            5,
+            true,
+        ));
+        assert_eq!(
+            app.process_ui_event(UIEvent::PasteEvent("BOOM".to_string()))
+                .unwrap(),
+            EventRedrawKind::None
+        );
+        assert_unchanged(&app);
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+        assert_eq!(
+            app.process_ui_event(UIEvent::PasteEvent("body\r\n".to_string()))
+                .unwrap(),
+            EventRedrawKind::Immediate
+        );
+        assert_eq!(
+            app.active_document()
+                .hover_popup
+                .as_ref()
+                .and_then(FloatingPane::search_prompt),
+            Some(("body", true))
+        );
+        assert_unchanged(&app);
+        app.active_document_mut().hover_popup = None;
+
+        // 3. Idle HelpPopup ignores paste; active HelpPopup search prompt accepts sanitized paste.
+        app.active_document_mut().help_popup = Some(FloatingPane::new_read_only(
+            "Help",
+            crate::text::ReadOnlyText::new("help body"),
+            20,
+            5,
+            true,
+        ));
+        assert_eq!(
+            app.process_ui_event(UIEvent::PasteEvent("BOOM".to_string()))
+                .unwrap(),
+            EventRedrawKind::None
+        );
+        assert_unchanged(&app);
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+        assert_eq!(
+            app.process_ui_event(UIEvent::PasteEvent("help\t".to_string()))
+                .unwrap(),
+            EventRedrawKind::Immediate
+        );
+        assert_eq!(
+            app.active_document()
+                .help_popup
+                .as_ref()
+                .and_then(FloatingPane::search_prompt),
+            Some(("help", true))
+        );
+        assert_unchanged(&app);
+        app.active_document_mut().help_popup = None;
+
+        // 4. CompletionDocs ignores paste even while editor is in Insert mode.
+        app.active_document_mut().search_input = None;
+        app.active_document_mut().mode = Mode::Insert;
+        app.active_file_mut().completion = CompletionUiState::Open(Box::new(CompletionState {
+            all_items: vec![CompletionItem {
+                label: "alpha".to_string(),
+                ..Default::default()
+            }],
+            filtered_indices: vec![0],
+            lowercase_filter_keys: vec!["alpha".to_string()],
+            is_incomplete: false,
+            selected: 0,
+            scroll_offset: 0,
+            triggered_by_char: false,
+            doc_pane: default_completion_doc_pane(),
+            doc_focused: true,
+            doc_pane_gen: None,
+            pending_resolve_idx: None,
+            resolved_indices: HashSet::new(),
+        }));
+        assert_eq!(
+            app.process_ui_event(UIEvent::PasteEvent("BOOM".to_string()))
+                .unwrap(),
+            EventRedrawKind::None
+        );
+        let mut text = String::new();
+        app.active_buffer().tree().get_text(&mut text);
+        assert_eq!(text, "abc");
+    }
+
+    #[test]
+    fn desired_cursor_style_follows_focus_target_precedence() {
+        let (_tx, rx) = mpsc::channel();
+        let mut init_app = App::new_init(80, 24, rx);
+        assert_eq!(init_app.focus_target(), FocusTarget::InitMenu);
+        assert_eq!(init_app.desired_cursor_style(), SetCursorStyle::SteadyBlock);
+        init_app.init_screen.input_mode = Some(InitInputMode::OpenFile);
+        assert_eq!(init_app.focus_target(), FocusTarget::InitInput);
+        assert_eq!(init_app.desired_cursor_style(), SetCursorStyle::BlinkingBar);
+        init_app.explorer.open = true;
+        assert_eq!(init_app.focus_target(), FocusTarget::Explorer);
+        assert_eq!(init_app.desired_cursor_style(), SetCursorStyle::SteadyBlock);
+
+        let mut app = test_editor_app("hello\n", "cursor.rs");
+        assert_eq!(app.focus_target(), FocusTarget::Editor);
+        assert_eq!(app.desired_cursor_style(), SetCursorStyle::SteadyBlock);
+
+        app.active_document_mut().mode = Mode::Visual;
+        assert_eq!(app.desired_cursor_style(), SetCursorStyle::SteadyBlock);
+
+        app.active_document_mut().mode = Mode::Insert;
+        assert_eq!(app.desired_cursor_style(), SetCursorStyle::BlinkingBar);
+
+        app.active_file_mut().completion = CompletionUiState::Open(Box::new(CompletionState {
+            all_items: vec![CompletionItem {
+                label: "alpha".to_string(),
+                ..Default::default()
+            }],
+            filtered_indices: vec![0],
+            lowercase_filter_keys: vec!["alpha".to_string()],
+            is_incomplete: false,
+            selected: 0,
+            scroll_offset: 0,
+            triggered_by_char: false,
+            doc_pane: default_completion_doc_pane(),
+            doc_focused: false,
+            doc_pane_gen: None,
+            pending_resolve_idx: None,
+            resolved_indices: HashSet::new(),
+        }));
+        assert_eq!(app.focus_target(), FocusTarget::CompletionList);
+        assert_eq!(app.desired_cursor_style(), SetCursorStyle::BlinkingBar);
+
+        if let CompletionUiState::Open(ref mut c) = app.active_file_mut().completion {
+            c.doc_focused = true;
+        }
+        assert_eq!(app.focus_target(), FocusTarget::CompletionDocs);
+        assert_eq!(app.desired_cursor_style(), SetCursorStyle::SteadyBlock);
+
+        app.active_document_mut().hover_popup = Some(default_completion_doc_pane());
+        assert_eq!(app.focus_target(), FocusTarget::HoverPopup);
+        assert_eq!(app.desired_cursor_style(), SetCursorStyle::SteadyBlock);
+
+        app.active_document_mut().help_popup = Some(default_completion_doc_pane());
+        assert_eq!(app.focus_target(), FocusTarget::HelpPopup);
+        assert_eq!(app.desired_cursor_style(), SetCursorStyle::SteadyBlock);
+
+        app.show_message_request = Some(ShowMessageRequestState {
+            id: 1.into(),
+            message: "msg".to_string(),
+            actions: vec![],
+            selected: 0,
+        });
+        assert_eq!(app.focus_target(), FocusTarget::ShowMessageRequest);
+        assert_eq!(init_app.desired_cursor_style(), SetCursorStyle::SteadyBlock);
+        assert_eq!(app.desired_cursor_style(), SetCursorStyle::SteadyBlock);
+
+        app.explorer.open = true;
+        assert_eq!(app.focus_target(), FocusTarget::Explorer);
+        assert_eq!(app.desired_cursor_style(), SetCursorStyle::SteadyBlock);
+
+        app.close_tab_confirm = true;
+        assert_eq!(app.focus_target(), FocusTarget::CloseTabConfirm);
+        assert_eq!(app.desired_cursor_style(), SetCursorStyle::SteadyBlock);
     }
 }

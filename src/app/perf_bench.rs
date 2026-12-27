@@ -73,10 +73,10 @@ fn run_perf_benchmarks() {
         let iters = 20;
         bench_op("word_motion (40x w/b):", iters * 2, "op", || {
             for _ in 0..iters {
-                app.handle_key_event(key(KeyCode::Char('w'))).unwrap();
+                app.handle_key_event(key(KeyCode::Char('w')));
             }
             for _ in 0..iters {
-                app.handle_key_event(key(KeyCode::Char('b'))).unwrap();
+                app.handle_key_event(key(KeyCode::Char('b')));
             }
             black_box(app.active_view().cursor.index);
         });
@@ -108,10 +108,10 @@ fn run_perf_benchmarks() {
         let iters = 20;
         bench_op("paragraph_motion (40x }/{):", iters * 2, "op", || {
             for _ in 0..iters {
-                app.handle_key_event(key(KeyCode::Char('}'))).unwrap();
+                app.handle_key_event(key(KeyCode::Char('}')));
             }
             for _ in 0..iters {
-                app.handle_key_event(key(KeyCode::Char('{'))).unwrap();
+                app.handle_key_event(key(KeyCode::Char('{')));
             }
             black_box(app.active_view().cursor.index);
         });
@@ -152,7 +152,7 @@ fn run_perf_benchmarks() {
         let iters = 100;
         bench_op("scroll_down+draw (100x j+draw):", iters, "frame", || {
             for _ in 0..iters {
-                app.handle_key_event(key(KeyCode::Char('j'))).unwrap();
+                app.handle_key_event(key(KeyCode::Char('j')));
                 terminal.draw(|f| app.draw(f)).unwrap();
             }
             black_box(terminal.backend().buffer());

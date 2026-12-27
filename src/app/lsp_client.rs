@@ -378,9 +378,9 @@ impl App {
             );
             state.selected = 0;
             state.scroll_offset = 0;
-            state.doc_view = BufferView::default();
+            state.doc_pane.reset_view();
+            state.doc_pane_gen = None;
             state.doc_focused = false;
-            state.doc_keymap.clear();
             (!state.filtered_indices.is_empty()).then(|| {
                 Self::compute_completion_popup_inner_width(
                     &state.all_items,
@@ -1799,15 +1799,13 @@ mod tests {
         assert!(app.server_logs.is_empty());
         assert!(footer_text(&app).contains("Saved"));
 
-        app.handle_key_event(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE))
-            .unwrap();
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
         assert!(app.active_file().lsp_status_message.is_none());
         assert!(!footer_text(&app).contains("Saved"));
 
         app.active_document_mut().mode = Mode::Insert;
         app.set_lsp_status("Saved", MessageType::Info);
-        app.handle_key_event(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE))
-            .unwrap();
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
         assert!(app.active_file().lsp_status_message.is_none());
         assert!(!footer_text(&app).contains("Saved"));
     }
@@ -2183,9 +2181,9 @@ mod tests {
             selected: 1,
             scroll_offset: 0,
             triggered_by_char: false,
-            doc_view: BufferView::default(),
+            doc_pane: default_completion_doc_pane(),
             doc_focused: false,
-            doc_keymap: NormalKeyParser::default(),
+            doc_pane_gen: None,
             pending_resolve_idx: None,
             resolved_indices: resolved,
             lowercase_filter_keys: Vec::new(),
@@ -2411,9 +2409,9 @@ mod tests {
             selected: 0,
             scroll_offset: 0,
             triggered_by_char: false,
-            doc_view: BufferView::default(),
+            doc_pane: default_completion_doc_pane(),
             doc_focused: false,
-            doc_keymap: NormalKeyParser::default(),
+            doc_pane_gen: None,
             pending_resolve_idx: None,
             resolved_indices: HashSet::new(),
             lowercase_filter_keys: Vec::new(),

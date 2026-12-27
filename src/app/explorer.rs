@@ -122,14 +122,14 @@ impl App {
             self.explorer.expanded.clear();
         }
         self.explorer.open = true;
-        self.explorer.pending_leader = false;
+        self.explorer.leader.clear();
         self.explorer.error = None;
         self.rebuild_explorer_rows();
     }
 
     pub(super) fn close_file_explorer(&mut self) {
         self.explorer.open = false;
-        self.explorer.pending_leader = false;
+        self.explorer.leader.clear();
     }
 
     pub(super) fn rebuild_explorer_rows(&mut self) {
@@ -249,9 +249,8 @@ impl App {
     }
 
     pub(super) fn handle_explorer_key(&mut self, key: KeyEvent) {
-        if self.explorer.pending_leader {
-            self.explorer.pending_leader = false;
-            if matches!(key.code, KeyCode::Char('e') | KeyCode::Char('E')) {
+        if let Some(toggle) = self.explorer.leader.step(&key) {
+            if toggle {
                 self.close_file_explorer();
             }
             return;
@@ -259,14 +258,6 @@ impl App {
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => {
                 self.close_file_explorer();
-            }
-            KeyCode::Char(' ')
-                if !key
-                    .modifiers
-                    .contains(crossterm::event::KeyModifiers::CONTROL)
-                    && !key.modifiers.contains(crossterm::event::KeyModifiers::ALT) =>
-            {
-                self.explorer.pending_leader = true;
             }
             KeyCode::Char('j') | KeyCode::Down => {
                 self.move_explorer_selection(ExplorerMove::Next);

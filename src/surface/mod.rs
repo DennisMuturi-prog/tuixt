@@ -4,7 +4,7 @@ use crate::{
     buffer::Buffer,
     text::ReadOnlyText,
     view::{
-        BufferView, NormalAction, NormalKeyParser, SearchDirection, SearchInput,
+        BufferView, Motion, NormalAction, NormalKeyParser, SearchDirection, SearchInput,
         SearchInputOutcome, ViewMode,
     },
 };
@@ -85,7 +85,51 @@ impl FloatingPane {
         self.view.ensure_visible(self.buffer.text());
     }
 
+    pub fn clear_keymap(&mut self) {
+        self.keymap.clear();
+    }
+
+    pub fn reset_view(&mut self) {
+        self.view = BufferView::new(self.view.width, self.view.height, self.view.wrap);
+        self.keymap.clear();
+        self.search_query = None;
+        self.search_direction = SearchDirection::Forward;
+        self.search_input = None;
+    }
+
+    pub fn set_read_only_text(&mut self, text: ReadOnlyText) {
+        self.buffer = Buffer::read_only(self.title.clone(), text);
+        self.view.ensure_visible(self.buffer.text());
+    }
+
+    pub fn scroll_motion(&mut self, motion: Motion, count: usize) {
+        self.view.apply_motion(self.buffer.text(), motion, count);
+    }
+
+    /// Appends sanitized single-line pasted text to an active search prompt.
+    /// Returns `true` if the search query changed.
+    pub fn handle_paste(&mut self, text: &str) -> bool {
+        let Some(ref mut input) = self.search_input else {
+            return false;
+        };
+        let before = input.query.len();
+        input.query.extend(text.chars().filter(|c| !c.is_control()));
+        input.query.len() > before
+    }
+
     pub fn handle_key(&mut self, key: &KeyEvent) -> PaneKeyOutcome {
+        self.handle_key_inner(key, true)
+    }
+
+    /// Handles a key for a floating pane embedded inside another input context
+    /// (such as completion documentation), returning [`PaneKeyOutcome::Unhandled`]
+    /// for idle unrecognized keys (including `'q'`) so the caller can unfocus
+    /// and forward the key.
+    pub fn handle_embedded_key(&mut self, key: &KeyEvent) -> PaneKeyOutcome {
+        self.handle_key_inner(key, false)
+    }
+
+    fn handle_key_inner(&mut self, key: &KeyEvent, standalone: bool) -> PaneKeyOutcome {
         if let Some(input) = self.search_input.as_mut() {
             match input.handle_key(key) {
                 SearchInputOutcome::Pending => {}
@@ -190,10 +234,14 @@ impl FloatingPane {
                 }
             }
             NormalAction::Unhandled => {
-                if !was_pending && key.code == KeyCode::Char('q') && key.modifiers.is_empty() {
-                    PaneKeyOutcome::Close
+                if standalone {
+                    if !was_pending && key.code == KeyCode::Char('q') && key.modifiers.is_empty() {
+                        PaneKeyOutcome::Close
+                    } else {
+                        PaneKeyOutcome::Handled
+                    }
                 } else {
-                    PaneKeyOutcome::Handled
+                    PaneKeyOutcome::Unhandled
                 }
             }
             NormalAction::Pending => PaneKeyOutcome::Handled,

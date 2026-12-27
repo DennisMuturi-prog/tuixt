@@ -303,7 +303,7 @@ impl App {
             self.active_document = 0;
             self.explorer.open = false;
             self.explorer.rows.clear();
-            self.explorer.pending_leader = false;
+            self.explorer.leader.clear();
             self.init_screen = InitScreenState::default();
             return;
         }

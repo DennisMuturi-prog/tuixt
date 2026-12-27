@@ -1522,8 +1522,7 @@ mod tests {
     }
 
     fn press(app: &mut App, code: KeyCode) {
-        app.handle_key_event(KeyEvent::new(code, KeyModifiers::NONE))
-            .unwrap();
+        app.handle_key_event(KeyEvent::new(code, KeyModifiers::NONE));
     }
 
     fn type_chars(app: &mut App, text: &str) {

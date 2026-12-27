@@ -144,9 +144,9 @@ fn lsp_document_lifecycle_and_completion_insertion() {
         selected: 0,
         scroll_offset: 0,
         triggered_by_char: false,
-        doc_view: BufferView::default(),
+        doc_pane: default_completion_doc_pane(),
         doc_focused: false,
-        doc_keymap: NormalKeyParser::default(),
+        doc_pane_gen: None,
         pending_resolve_idx: None,
         resolved_indices: HashSet::new(),
 
@@ -233,9 +233,9 @@ fn completion_state_machine_filters_locally_and_handles_incomplete() {
         selected: 0,
         scroll_offset: 0,
         triggered_by_char: false,
-        doc_view: BufferView::default(),
+        doc_pane: default_completion_doc_pane(),
         doc_focused: false,
-        doc_keymap: NormalKeyParser::default(),
+        doc_pane_gen: None,
         pending_resolve_idx: None,
         resolved_indices: HashSet::new(),
 
@@ -547,8 +547,7 @@ fn lsp_diagnostics_navigation_and_rendering() {
 }
 
 fn press_key(app: &mut App, code: KeyCode) {
-    app.handle_key_event(KeyEvent::new(code, KeyModifiers::NONE))
-        .unwrap();
+    app.handle_key_event(KeyEvent::new(code, KeyModifiers::NONE));
 }
 
 #[test]
@@ -1079,9 +1078,9 @@ fn completion_resolve_merges_docs_and_caches_result() {
         selected: 0,
         scroll_offset: 0,
         triggered_by_char: false,
-        doc_view: BufferView::default(),
+        doc_pane: default_completion_doc_pane(),
         doc_focused: false,
-        doc_keymap: NormalKeyParser::default(),
+        doc_pane_gen: None,
         pending_resolve_idx: None,
         resolved_indices: HashSet::new(),
 
@@ -1174,9 +1173,9 @@ fn draw_renders_loading_code_actions_and_completion_docs_panes() {
         selected: 0,
         scroll_offset: 0,
         triggered_by_char: false,
-        doc_view: BufferView::default(),
+        doc_pane: default_completion_doc_pane(),
         doc_focused: false,
-        doc_keymap: NormalKeyParser::default(),
+        doc_pane_gen: None,
         pending_resolve_idx: None,
         resolved_indices: HashSet::new(),
 
@@ -1223,9 +1222,9 @@ fn accepting_completion_applies_additional_text_edits_atomically() {
         selected: 0,
         scroll_offset: 0,
         triggered_by_char: false,
-        doc_view: BufferView::default(),
+        doc_pane: default_completion_doc_pane(),
         doc_focused: false,
-        doc_keymap: NormalKeyParser::default(),
+        doc_pane_gen: None,
         pending_resolve_idx: None,
         resolved_indices: HashSet::new(),
 
@@ -1284,9 +1283,9 @@ fn selecting_cached_completion_clears_stale_pending_resolve() {
         selected: 0,
         scroll_offset: 0,
         triggered_by_char: false,
-        doc_view: BufferView::default(),
+        doc_pane: default_completion_doc_pane(),
         doc_focused: false,
-        doc_keymap: NormalKeyParser::default(),
+        doc_pane_gen: None,
         pending_resolve_idx: None,
         resolved_indices: HashSet::new(),
 
@@ -1331,8 +1330,7 @@ fn insert_left_from_after_empty_line_does_not_panic() {
     app.active_viewport_mut().row_number = 1;
     app.active_viewport_mut().line_column = 0;
     app.active_view_mut().cursor.index = 1;
-    app.handle_key_event(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE))
-        .unwrap();
+    app.handle_key_event(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
     assert_eq!(app.active_view().cursor.index, 0);
     assert_eq!(app.active_viewport().row_number, 0);
 }
@@ -1403,15 +1401,13 @@ fn save_file_empty_path_errors_and_exiting_does_not_quit() {
     assert!(app.save_file().is_err());
 
     app.active_document_mut().mode = Mode::Exiting;
-    app.handle_key_event(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE))
-        .unwrap();
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
     assert!(!app.exit);
     assert!(matches!(app.active_document().mode, Mode::Normal));
     assert!(app.active_file().lsp_status_message.is_some());
 
     app.active_document_mut().mode = Mode::Exiting;
-    app.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
-        .unwrap();
+    app.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
     assert!(matches!(app.active_document().mode, Mode::Normal));
 }
 
@@ -1539,14 +1535,14 @@ fn completion_refresh_preserves_selection_and_does_not_mix_resolved_items() {
         selected: 1,
         scroll_offset: 0,
         triggered_by_char: false,
-        doc_view: {
-            let mut view = BufferView::default();
-            view.cursor.index = 3;
-            view.top_line = 2;
-            view
+        doc_pane: {
+            let mut pane = default_completion_doc_pane();
+            pane.view.cursor.index = 3;
+            pane.view.top_line = 2;
+            pane
         },
         doc_focused: false,
-        doc_keymap: NormalKeyParser::default(),
+        doc_pane_gen: None,
         pending_resolve_idx: None,
         resolved_indices: HashSet::from([1]),
 
@@ -1569,8 +1565,8 @@ fn completion_refresh_preserves_selection_and_does_not_mix_resolved_items() {
     .unwrap();
     if let CompletionUiState::Open(ref state) = app.active_file().completion {
         assert_eq!(state.selected, 2);
-        assert_eq!(state.doc_view.cursor.index, 3);
-        assert_eq!(state.doc_view.top_line, 2);
+        assert_eq!(state.doc_pane.view.cursor.index, 3);
+        assert_eq!(state.doc_pane.view.top_line, 2);
         assert!(
             state.all_items[1].detail.is_none(),
             "unresolved item with different data must not inherit another item's docs"
@@ -1667,8 +1663,7 @@ fn grapheme_movement_wide_chars_and_crlf_backspace() {
     let mut wide = App::new("🦀", 20, 10, false, "test.txt".to_string(), rx2);
     wide.active_document_mut()
         .compute_line_starts_with_no_wrap();
-    wide.handle_key_event(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE))
-        .unwrap();
+    wide.handle_key_event(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE));
     assert_eq!(wide.active_view().cursor.index, 0);
     assert_eq!(wide.active_viewport().line_column, 0);
 
@@ -1756,7 +1751,7 @@ fn vim_paste_visual_delete_and_repeat_keys() {
     repeat.active_document_mut().mode = Mode::Insert;
     let mut evt = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE);
     evt.kind = event::KeyEventKind::Repeat;
-    repeat.handle_key_event(evt).unwrap();
+    repeat.handle_key_event(evt);
     let mut text = String::new();
     repeat.active_buffer().tree().get_text(&mut text);
     assert_eq!(text, "x");
@@ -1941,9 +1936,9 @@ fn highlight_markdown_and_completion_filter_caches_reuse_and_invalidate() {
         selected: 0,
         scroll_offset: 0,
         triggered_by_char: false,
-        doc_view: BufferView::default(),
+        doc_pane: default_completion_doc_pane(),
         doc_focused: false,
-        doc_keymap: NormalKeyParser::default(),
+        doc_pane_gen: None,
         pending_resolve_idx: None,
         resolved_indices: HashSet::new(),
     };
@@ -2624,17 +2619,13 @@ fn init_screen_space_e_accepts_shifted_or_repeated_key_events() {
     let mut app = App::new_init(80, 24, rx);
     app.explorer.root = std::env::temp_dir();
 
-    app.handle_key_event(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::SHIFT))
-        .unwrap();
-    app.handle_key_event(KeyEvent::new(KeyCode::Char('E'), KeyModifiers::SHIFT))
-        .unwrap();
+    app.handle_key_event(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::SHIFT));
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('E'), KeyModifiers::SHIFT));
     assert!(app.explorer.open);
     assert_eq!(app.screen, Screen::Init);
 
-    app.handle_key_event(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::SHIFT))
-        .unwrap();
-    app.handle_key_event(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE))
-        .unwrap();
+    app.handle_key_event(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::SHIFT));
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE));
     assert!(!app.explorer.open);
 }
 

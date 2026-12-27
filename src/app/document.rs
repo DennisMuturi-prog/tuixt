@@ -4,10 +4,10 @@ use crate::{
     buffer::{Buffer, BufferId},
     piece_tree::PieceTree,
     surface::FloatingPane,
-    view::{BufferView, HardLineInfo, NormalKeyParser, SearchInput, TopVisibleLine, Viewport},
+    view::{BufferView, HardLineInfo, SearchInput, TopVisibleLine, Viewport},
 };
 
-use super::{Mode, PendingOperator, file_state::FileState};
+use super::{EditorKeyParser, Mode, PendingOperator, file_state::FileState};
 
 /// Owns all per-tab editor state, including the underlying [`Buffer`] and its
 /// [`Viewport`].
@@ -27,7 +27,7 @@ pub(super) struct EditorDocument {
     pub(super) pending_operator: Option<PendingOperator>,
     pub(super) hover_popup: Option<FloatingPane>,
     pub(super) help_popup: Option<FloatingPane>,
-    pub(super) keymap: NormalKeyParser,
+    pub(super) keymap: EditorKeyParser,
     pub(super) search_query: Option<String>,
     pub(super) search_direction_forward: bool,
     pub(super) search_input: Option<SearchInput>,
@@ -60,7 +60,7 @@ impl EditorDocument {
             pending_operator: None,
             hover_popup: None,
             help_popup: None,
-            keymap: NormalKeyParser::default(),
+            keymap: EditorKeyParser::default(),
             search_query: None,
             search_direction_forward: true,
             search_input: None,

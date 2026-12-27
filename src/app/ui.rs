@@ -312,7 +312,6 @@ struct EditorLayout {
 pub(super) struct PreparedFrame {
     area: Rect,
     editor_decorations: Option<crate::render::DecorationLayers>,
-    completion_doc: Option<Rc<crate::text::ReadOnlyText>>,
     completion_doc_rect: Option<Rect>,
 }
 
@@ -353,13 +352,14 @@ fn formatted_doc_text_cached_in(
     text
 }
 
-fn cached_completion_doc_buffer_in(
+fn cached_completion_doc_entry_in(
     doc_lines_cache: &mut Option<DocLinesCache>,
     completion_doc_cache: &mut Option<file_state::CompletionDocCacheEntry>,
+    next_generation: &mut u64,
     item: &CompletionItem,
     loading_state: DocLoadingState,
     inner_width: usize,
-) -> Rc<crate::text::ReadOnlyText> {
+) -> (Rc<crate::text::ReadOnlyText>, u64) {
     let show_loading = loading_state == DocLoadingState::Loading;
     let (badge, badge_color) = App::completion_kind_badge(item.kind);
     let doc_key = item.documentation.as_ref().map(documentation_parts);
@@ -380,7 +380,7 @@ fn cached_completion_doc_buffer_in(
             && k.show_loading == show_loading
             && k.inner_width == inner_width
         {
-            return Rc::clone(&entry.text);
+            return (Rc::clone(&entry.text), entry.generation);
         }
     }
     let formatted_doc = item
@@ -393,6 +393,8 @@ fn cached_completion_doc_buffer_in(
         loading_state,
         inner_width,
     ));
+    let generation = *next_generation;
+    *next_generation = next_generation.wrapping_add(1).max(1);
     *completion_doc_cache = Some(file_state::CompletionDocCacheEntry {
         key: file_state::CompletionDocCacheKey {
             badge,
@@ -404,13 +406,68 @@ fn cached_completion_doc_buffer_in(
             inner_width,
         },
         text: Rc::clone(&text),
+        generation,
     });
-    text
+    (text, generation)
 }
 
 impl App {
+    pub(super) fn sync_active_completion_doc_pane(
+        &mut self,
+        inner_width: usize,
+        inner_height: usize,
+    ) -> bool {
+        let file = self.active_file_mut();
+        let CompletionUiState::Open(ref mut completion) = file.completion else {
+            return false;
+        };
+        let Some(&item_idx) = completion.filtered_indices.get(completion.selected) else {
+            return false;
+        };
+        let Some(item) = completion.all_items.get(item_idx) else {
+            return false;
+        };
+        let is_resolving = completion.pending_resolve_idx == Some(item_idx);
+        let show_loading = is_resolving
+            && file
+                .completion_resolve_started_at
+                .is_some_and(|started| started.elapsed() >= DOC_LOADING_DELAY);
+        if item.documentation.is_none() && item.detail.is_none() && !show_loading {
+            return false;
+        }
+        let loading_state = if show_loading {
+            DocLoadingState::Loading
+        } else {
+            DocLoadingState::Idle
+        };
+        let (text, generation) = cached_completion_doc_entry_in(
+            &mut file.doc_lines_cache,
+            &mut file.completion_doc_cache,
+            &mut file.next_completion_doc_gen,
+            item,
+            loading_state,
+            inner_width,
+        );
+        if completion.doc_pane_gen != Some(generation) {
+            completion.doc_pane.set_read_only_text((*text).clone());
+            completion.doc_pane_gen = Some(generation);
+        }
+        completion.doc_pane.resize(inner_width, inner_height);
+        true
+    }
+
     pub(super) fn draw_synchronized(&mut self, terminal: &mut DefaultTerminal) -> io::Result<()> {
+        let desired_cursor_style = self.desired_cursor_style();
+        let sync_cursor = self.last_cursor_style != Some(desired_cursor_style);
         execute!(terminal.backend_mut(), BeginSynchronizedUpdate)?;
+        let cursor_res = if sync_cursor {
+            execute!(terminal.backend_mut(), desired_cursor_style)
+        } else {
+            Ok(())
+        };
+        if cursor_res.is_ok() {
+            self.last_cursor_style = Some(desired_cursor_style);
+        }
         let res = terminal
             .draw(|frame| {
                 let prepared = self.prepare_frame(frame.area());
@@ -418,7 +475,7 @@ impl App {
             })
             .map(|_| ());
         let end_res = execute!(terminal.backend_mut(), EndSynchronizedUpdate);
-        res.and(end_res)
+        cursor_res.and(res).and(end_res)
     }
 
     #[cfg(test)]
@@ -631,7 +688,6 @@ impl App {
             return PreparedFrame {
                 area,
                 editor_decorations: None,
-                completion_doc: None,
                 completion_doc_rect: None,
             };
         }
@@ -643,7 +699,6 @@ impl App {
             return PreparedFrame {
                 area,
                 editor_decorations: None,
-                completion_doc: None,
                 completion_doc_rect: None,
             };
         }
@@ -669,7 +724,6 @@ impl App {
             );
         }
 
-        let mut completion_doc = None;
         let mut completion_doc_rect = None;
         if matches!(self.active_document().mode, Mode::Insert)
             && !self.explorer.open
@@ -679,41 +733,14 @@ impl App {
         {
             let inner_width = doc_rect.width.saturating_sub(2).max(1) as usize;
             let inner_height = doc_rect.height.saturating_sub(2).max(1) as usize;
-            let file = self.active_file_mut();
-            if let CompletionUiState::Open(ref mut completion) = file.completion
-                && let Some(&item_idx) = completion.filtered_indices.get(completion.selected)
-                && let Some(item) = completion.all_items.get(item_idx)
-            {
-                let is_resolving = completion.pending_resolve_idx == Some(item_idx);
-                let show_loading = is_resolving
-                    && file
-                        .completion_resolve_started_at
-                        .is_some_and(|started| started.elapsed() >= DOC_LOADING_DELAY);
-                if item.documentation.is_some() || item.detail.is_some() || show_loading {
-                    let loading_state = if show_loading {
-                        DocLoadingState::Loading
-                    } else {
-                        DocLoadingState::Idle
-                    };
-                    let text = cached_completion_doc_buffer_in(
-                        &mut file.doc_lines_cache,
-                        &mut file.completion_doc_cache,
-                        item,
-                        loading_state,
-                        inner_width,
-                    );
-                    completion.doc_view.resize(inner_width, inner_height);
-                    completion.doc_view.ensure_visible(&*text);
-                    completion_doc = Some(text);
-                    completion_doc_rect = Some(doc_rect);
-                }
+            if self.sync_active_completion_doc_pane(inner_width, inner_height) {
+                completion_doc_rect = Some(doc_rect);
             }
         }
 
         PreparedFrame {
             area,
             editor_decorations,
-            completion_doc,
             completion_doc_rect,
         }
     }
@@ -770,6 +797,7 @@ impl App {
             return;
         }
 
+        let focus = self.focus_target();
         let layout = self.editor_layout(area);
         self.draw_top_bar(frame, layout.top);
         if let Some(exp_area) = layout.explorer {
@@ -783,19 +811,7 @@ impl App {
             .unwrap_or(&empty_layers);
         self.render_editor_gutter_and_text(frame, layout.gutter, layout.text, layers);
 
-        if matches!(
-            self.active_document().mode,
-            Mode::Insert | Mode::Normal | Mode::Visual
-        ) && !self.explorer.open
-            && !self.close_tab_confirm
-            && self.show_message_request.is_none()
-            && self.active_document().search_input.is_none()
-            && self.active_document().hover_popup.is_none()
-            && self.active_document().help_popup.is_none()
-            && !matches!(
-                self.active_file().code_actions,
-                CodeActionUiState::Open(_) | CodeActionUiState::Pending { .. }
-            )
+        if matches!(focus, FocusTarget::Editor | FocusTarget::CompletionList)
             && layout.text.width > 0
             && layout.text.height > 0
         {
@@ -819,6 +835,39 @@ impl App {
         let current_line = self.active_document().current_hard_line() + 1;
         let current_col = self.active_viewport().line_column + 1;
         self.draw_footer(frame, layout.footer, current_line, current_col);
+
+        if matches!(self.active_document().mode, Mode::Insert)
+            && !self.explorer.open
+            && matches!(self.active_file().completion, CompletionUiState::Open(_))
+        {
+            self.draw_completion_popup(
+                frame,
+                area,
+                layout.text,
+                prepared.completion_doc_rect,
+                focus == FocusTarget::CompletionDocs,
+            );
+        }
+
+        if matches!(self.active_document().mode, Mode::Normal | Mode::Visual) {
+            match self.active_file().code_actions {
+                CodeActionUiState::Open(ref state) => {
+                    self.draw_code_actions_popup(frame, area, state);
+                }
+                CodeActionUiState::Pending { resolving, .. } => {
+                    let kind = if resolving {
+                        CodeActionPendingKind::Resolving
+                    } else {
+                        CodeActionPendingKind::Fetching
+                    };
+                    self.draw_code_actions_loading_popup(frame, area, kind);
+                }
+                _ => {}
+            }
+        }
+        if self.active_document().hover_popup.is_some() {
+            self.draw_hover_popup(frame, area, focus == FocusTarget::HoverPopup);
+        }
 
         if let Mode::Exiting = self.active_document().mode {
             let dirty_count = self.dirty_tab_count();
@@ -854,6 +903,12 @@ impl App {
             }
         }
 
+        if self.active_document().help_popup.is_some() {
+            self.draw_help_popup(frame, area, focus == FocusTarget::HelpPopup);
+        }
+        if let Some(ref request) = self.show_message_request {
+            self.draw_show_message_popup(frame, area, request);
+        }
         if self.close_tab_confirm {
             Self::draw_confirm_dialog(
                 frame,
@@ -868,43 +923,6 @@ impl App {
                     accent: theme::ORANGE,
                 },
             );
-        }
-
-        if matches!(self.active_document().mode, Mode::Insert)
-            && !self.explorer.open
-            && matches!(self.active_file().completion, CompletionUiState::Open(_))
-        {
-            let completion_doc = prepared
-                .completion_doc
-                .as_deref()
-                .zip(prepared.completion_doc_rect);
-            self.draw_completion_popup(frame, area, layout.text, completion_doc);
-        }
-
-        if matches!(self.active_document().mode, Mode::Normal | Mode::Visual) {
-            match self.active_file().code_actions {
-                CodeActionUiState::Open(ref state) => {
-                    self.draw_code_actions_popup(frame, area, state);
-                }
-                CodeActionUiState::Pending { resolving, .. } => {
-                    let kind = if resolving {
-                        CodeActionPendingKind::Resolving
-                    } else {
-                        CodeActionPendingKind::Fetching
-                    };
-                    self.draw_code_actions_loading_popup(frame, area, kind);
-                }
-                _ => {}
-            }
-        }
-        if self.active_document().hover_popup.is_some() {
-            self.draw_hover_popup(frame, area);
-        }
-        if self.active_document().help_popup.is_some() {
-            self.draw_help_popup(frame, area);
-        }
-        if let Some(ref request) = self.show_message_request {
-            self.draw_show_message_popup(frame, area, request);
         }
     }
 
@@ -1472,76 +1490,82 @@ impl App {
         let y = area.y;
         let max_x = area.x + area.width;
         let bg = theme::BG_BREADCRUMB;
-        if let Some(input) = &self.active_document().search_input {
-            let prefix = if input.forward { "/ " } else { "? " };
-            let mut x = write_str_to_row(buf, area.x, y, max_x, "  ", Style::default().bg(bg));
-            x = write_str_to_row(
-                buf,
-                x,
-                y,
-                max_x,
-                prefix,
-                Style::default()
-                    .fg(theme::YELLOW)
-                    .bg(bg)
-                    .add_modifier(Modifier::BOLD),
-            );
-            x = write_str_to_row(
-                buf,
-                x,
-                y,
-                max_x,
-                &input.query,
-                Style::default().fg(theme::TEXT_BRIGHT).bg(bg),
-            );
-            x = write_str_to_row(
-                buf,
-                x,
-                y,
-                max_x,
-                "▏",
-                Style::default().fg(theme::YELLOW).bg(bg),
-            );
-            fill_row_rest(buf, x, y, max_x, Style::default().bg(bg));
-            return;
-        }
-
-        let (text, accent): (&'static str, Color) = if self.explorer.open {
-            (
+        let (text, accent): (&'static str, Color) = match self.focus_target() {
+            FocusTarget::EditorSearch => {
+                if let Some(input) = &self.active_document().search_input {
+                    let prefix = if input.forward { "/ " } else { "? " };
+                    let mut x =
+                        write_str_to_row(buf, area.x, y, max_x, "  ", Style::default().bg(bg));
+                    x = write_str_to_row(
+                        buf,
+                        x,
+                        y,
+                        max_x,
+                        prefix,
+                        Style::default()
+                            .fg(theme::YELLOW)
+                            .bg(bg)
+                            .add_modifier(Modifier::BOLD),
+                    );
+                    x = write_str_to_row(
+                        buf,
+                        x,
+                        y,
+                        max_x,
+                        &input.query,
+                        Style::default().fg(theme::TEXT_BRIGHT).bg(bg),
+                    );
+                    x = write_str_to_row(
+                        buf,
+                        x,
+                        y,
+                        max_x,
+                        "▏",
+                        Style::default().fg(theme::YELLOW).bg(bg),
+                    );
+                    fill_row_rest(buf, x, y, max_x, Style::default().bg(bg));
+                    return;
+                }
+                return;
+            }
+            FocusTarget::Explorer => (
                 "(j/k) move / (Enter) open / (h/l) collapse/expand / (Space e/Esc) close",
                 theme::CYAN,
-            )
-        } else if self.close_tab_confirm {
-            (
+            ),
+            FocusTarget::CloseTabConfirm => (
                 "(y) save & close / (n/q) discard / (Esc) cancel",
                 theme::RED,
-            )
-        } else if self.active_document().help_popup.is_some() {
-            (
+            ),
+            FocusTarget::ShowMessageRequest => (
+                "(j/k/1-9) select / (Enter) confirm / (Esc/q) dismiss",
+                theme::CYAN,
+            ),
+            FocusTarget::HelpPopup => (
                 "(h/j/k/l/w/b) move / (gg/G) ends / (v/y) visual-yank / (/) search / (q/Esc/F1) close",
                 theme::CYAN,
-            )
-        } else if self.active_document().hover_popup.is_some() {
-            (
+            ),
+            FocusTarget::HoverPopup => (
                 "(h/j/k/l/w/b) move / (gg/G) ends / (v/y) visual-yank / (/) search / (f/t/{/}) / (q/Esc) close",
                 theme::CYAN,
-            )
-        } else if matches!(self.active_document().mode, Mode::Normal | Mode::Visual)
-            && matches!(self.active_file().code_actions, CodeActionUiState::Open(_))
-        {
-            (
-                "(j/k/↑/↓) select / (Enter) apply / (Esc) close",
-                theme::PURPLE,
-            )
-        } else if matches!(self.active_document().mode, Mode::Normal | Mode::Visual)
-            && matches!(
-                self.active_file().code_actions,
-                CodeActionUiState::Pending { .. }
-            )
-        {
-            ("(Esc) cancel", theme::YELLOW)
-        } else {
-            match self.active_document().mode {
+            ),
+            FocusTarget::CodeActions => match self.active_file().code_actions {
+                CodeActionUiState::Open(_) => (
+                    "(j/k/↑/↓) select / (Enter) apply / (Esc) close",
+                    theme::PURPLE,
+                ),
+                CodeActionUiState::Pending { .. } => ("(Esc) cancel", theme::YELLOW),
+                CodeActionUiState::Closed => ("", theme::ACCENT),
+            },
+            FocusTarget::CompletionDocs => (
+                "(h/j/k/l/w/b) move / (gg/G) ends / (v/y) yank / (/) search / (Enter/Tab) accept / (F2/Esc) list",
+                theme::YELLOW,
+            ),
+            FocusTarget::CompletionList => (
+                "(↑/↓) select / (F2) focus docs / (Enter/Tab) accept / (Esc) close",
+                theme::CYAN,
+            ),
+            FocusTarget::ModeExiting => ("(y) save & quit / (n/q) quit", theme::RED),
+            FocusTarget::Editor => match self.active_document().mode {
                 Mode::Normal => match self.active_document().pending_operator {
                     Some(op) => pending_operator_hint(op),
                     None => (
@@ -1549,16 +1573,7 @@ impl App {
                         theme::ACCENT,
                     ),
                 },
-                Mode::Insert => {
-                    if matches!(self.active_file().completion, CompletionUiState::Open(_)) {
-                        (
-                            "(↑/↓) select / (F2) focus docs / (Enter/Tab) accept / (Esc) close",
-                            theme::CYAN,
-                        )
-                    } else {
-                        ("(Esc) normal / (Ctrl+Space) complete", theme::GREEN)
-                    }
-                }
+                Mode::Insert => ("(Esc) normal / (Ctrl+Space) complete", theme::GREEN),
                 Mode::Exiting => ("(y) save & quit / (n/q) quit", theme::RED),
                 Mode::Visual => match self.active_document().pending_operator {
                     Some(op) => pending_operator_hint(op),
@@ -1567,6 +1582,9 @@ impl App {
                         theme::PURPLE,
                     ),
                 },
+            },
+            FocusTarget::InitInput | FocusTarget::InitMenu => {
+                return;
             }
         };
 
@@ -1709,14 +1727,14 @@ impl App {
         frame.render_widget(paragraph, popup_rect);
     }
 
-    pub(super) fn draw_hover_popup(&self, frame: &mut Frame, area: Rect) {
+    pub(super) fn draw_hover_popup(&self, frame: &mut Frame, area: Rect, show_cursor: bool) {
         if let Some(ref pane) = self.active_document().hover_popup {
-            Self::draw_read_only_surface(frame, area, pane, "Documentation", 76, 14);
+            Self::draw_read_only_surface(frame, area, pane, "Documentation", 76, 14, show_cursor);
         }
     }
-    pub(super) fn draw_help_popup(&self, frame: &mut Frame, area: Rect) {
+    pub(super) fn draw_help_popup(&self, frame: &mut Frame, area: Rect, show_cursor: bool) {
         if let Some(ref pane) = self.active_document().help_popup {
-            Self::draw_read_only_surface(frame, area, pane, "Help", 78, 30);
+            Self::draw_read_only_surface(frame, area, pane, "Help", 78, 30, show_cursor);
         }
     }
     fn draw_read_only_surface(
@@ -1726,6 +1744,7 @@ impl App {
         label: &str,
         max_width: usize,
         max_height: usize,
+        show_cursor: bool,
     ) {
         let popup_rect = Self::floating_pane_rect(area, pane, max_width, max_height);
         let title = match pane.search_prompt() {
@@ -1749,7 +1768,7 @@ impl App {
                 .add_modifier(Modifier::BOLD),
             background: Some(theme::OVERLAY),
             base_style: crate::render::decorations::doc_text_style().bg(theme::OVERLAY),
-            show_cursor: true,
+            show_cursor,
             clear: true,
             line_numbers: false,
         };
@@ -1915,7 +1934,8 @@ impl App {
         frame: &mut Frame,
         area: Rect,
         text_area: Rect,
-        completion_doc: Option<(&crate::text::ReadOnlyText, Rect)>,
+        completion_doc_rect: Option<Rect>,
+        show_doc_cursor: bool,
     ) {
         let Some(popup_rect) = self.completion_popup_rect(area, text_area) else {
             return;
@@ -2075,8 +2095,8 @@ impl App {
         frame.render_widget(Clear, popup_rect);
         frame.render_widget(list, popup_rect);
 
-        if let Some((doc_text, doc_rect)) = completion_doc {
-            self.draw_completion_doc_pane(frame, doc_rect, doc_text);
+        if let Some(doc_rect) = completion_doc_rect {
+            self.draw_completion_doc_pane(frame, area, doc_rect, show_doc_cursor);
         }
     }
     fn build_completion_doc_buffer_with_formatted(
@@ -2132,13 +2152,6 @@ impl App {
         }
         builder.finish()
     }
-    pub(super) fn build_completion_doc_buffer(
-        item: &CompletionItem,
-        loading_state: DocLoadingState,
-        inner_width: usize,
-    ) -> crate::text::ReadOnlyText {
-        Self::build_completion_doc_buffer_with_formatted(item, None, loading_state, inner_width)
-    }
     #[cfg(test)]
     pub(super) fn cached_completion_doc_buffer(
         &mut self,
@@ -2147,19 +2160,22 @@ impl App {
         inner_width: usize,
     ) -> Rc<crate::text::ReadOnlyText> {
         let file = self.active_file_mut();
-        cached_completion_doc_buffer_in(
+        cached_completion_doc_entry_in(
             &mut file.doc_lines_cache,
             &mut file.completion_doc_cache,
+            &mut file.next_completion_doc_gen,
             item,
             loading_state,
             inner_width,
         )
+        .0
     }
     fn draw_completion_doc_pane(
         &self,
         frame: &mut Frame,
+        area: Rect,
         doc_rect: Rect,
-        doc_text: &crate::text::ReadOnlyText,
+        show_cursor: bool,
     ) {
         let CompletionUiState::Open(ref completion) = self.active_file().completion else {
             return;
@@ -2167,12 +2183,15 @@ impl App {
         let surface_bg = theme::OVERLAY;
         let border_color = theme::BORDER_FOCUS;
         let doc_focused = completion.doc_focused;
+        let title = match completion.doc_pane.search_prompt() {
+            Some((query, forward)) => {
+                format!("Docs [RO] {}{}", if forward { '/' } else { '?' }, query)
+            }
+            None if doc_focused => "Docs [RO] (focused)".to_string(),
+            None => "Docs [RO]".to_string(),
+        };
         let options = crate::render::TextViewOptions {
-            title: Some(if doc_focused {
-                "Docs [RO] (focused)".to_string()
-            } else {
-                "Docs [RO]".to_string()
-            }),
+            title: Some(title),
             border: true,
             border_style: Style::default().fg(if doc_focused {
                 theme::YELLOW
@@ -2185,19 +2204,26 @@ impl App {
                 .add_modifier(Modifier::BOLD),
             background: Some(surface_bg),
             base_style: crate::render::decorations::doc_text_style().bg(surface_bg),
-            show_cursor: false,
+            show_cursor: doc_focused && show_cursor,
             clear: true,
             line_numbers: false,
         };
         Self::popup_shadow(frame, doc_rect);
-        crate::render::draw_text_view(
+        if let Some(position) = crate::render::draw_text_view(
             frame,
             doc_rect,
-            &completion.doc_view,
-            doc_text,
-            doc_text.styles(),
+            &completion.doc_pane.view,
+            completion.doc_pane.buffer.text(),
+            completion.doc_pane.buffer.styles(),
             &options,
-        );
+        ) && area.width > 0
+            && area.height > 0
+        {
+            frame.set_cursor_position(Position::new(
+                position.x.clamp(area.x, area.right().saturating_sub(1)),
+                position.y.clamp(area.y, area.bottom().saturating_sub(1)),
+            ));
+        }
     }
     pub(super) fn draw_show_message_popup(
         &self,
@@ -3012,9 +3038,9 @@ mod tests {
             selected: 0,
             scroll_offset: 0,
             triggered_by_char: false,
-            doc_view: BufferView::default(),
+            doc_pane: default_completion_doc_pane(),
             doc_focused: false,
-            doc_keymap: NormalKeyParser::default(),
+            doc_pane_gen: None,
             pending_resolve_idx: None,
             resolved_indices: HashSet::new(),
         }));
@@ -3221,9 +3247,9 @@ mod tests {
             selected: 0,
             scroll_offset: 0,
             triggered_by_char: false,
-            doc_view: BufferView::default(),
+            doc_pane: default_completion_doc_pane(),
             doc_focused: false,
-            doc_keymap: NormalKeyParser::default(),
+            doc_pane_gen: None,
             pending_resolve_idx: None,
             resolved_indices: HashSet::new(),
         }));
@@ -3240,7 +3266,7 @@ mod tests {
         small
             .draw(|frame| {
                 let area = frame.area();
-                app.draw_completion_popup(frame, area, Rect::new(4, 2, 16, 7), None);
+                app.draw_completion_popup(frame, area, Rect::new(4, 2, 16, 7), None, false);
             })
             .unwrap();
     }
@@ -3480,5 +3506,90 @@ mod tests {
         let text = buffer_all_text(terminal.backend().buffer());
         assert!(text.contains("fn main()"));
         assert!(text.contains("let x = 1;"));
+    }
+
+    #[test]
+    fn footer_hints_follow_focus_target_precedence() {
+        let hint_row = |app: &App| -> String {
+            let mut buf = ratatui::buffer::Buffer::empty(Rect::new(0, 0, 120, 1));
+            app.render_footer_hint_row(&mut buf, Rect::new(0, 0, 120, 1));
+            buffer_row_text(&buf, 0)
+        };
+
+        let mut app = ui_test_app("hello\n", 80, 24);
+        // Active search_input shows search prompt when focused.
+        app.active_document_mut().search_input = Some(SearchInput {
+            forward: true,
+            query: "hidden".to_string(),
+        });
+        assert!(hint_row(&app).contains("/ hidden"));
+
+        // Overlays with higher precedence MUST NOT be overridden by hidden search_input.
+        app.active_file_mut().code_actions = CodeActionUiState::Pending {
+            version: 0,
+            resolving: false,
+        };
+        let ca_hint = hint_row(&app);
+        assert!(ca_hint.contains("(Esc) cancel"), "got: {ca_hint}");
+        assert!(!ca_hint.contains("hidden"), "got: {ca_hint}");
+
+        app.active_document_mut().hover_popup = Some(default_completion_doc_pane());
+        let hover_hint = hint_row(&app);
+        assert!(hover_hint.contains("(f/t/{/})"), "got: {hover_hint}");
+        assert!(!hover_hint.contains("hidden"), "got: {hover_hint}");
+
+        app.active_document_mut().help_popup = Some(default_completion_doc_pane());
+        let help_hint = hint_row(&app);
+        assert!(help_hint.contains("(q/Esc/F1) close"), "got: {help_hint}");
+        assert!(!help_hint.contains("hidden"), "got: {help_hint}");
+
+        app.show_message_request = Some(ShowMessageRequestState {
+            id: 1.into(),
+            message: "Alert".to_string(),
+            actions: vec![],
+            selected: 0,
+        });
+        let msg_hint = hint_row(&app);
+        assert!(msg_hint.contains("(j/k/1-9) select"), "got: {msg_hint}");
+        assert!(!msg_hint.contains("hidden"), "got: {msg_hint}");
+
+        app.explorer.open = true;
+        let exp_hint = hint_row(&app);
+        assert!(exp_hint.contains("collapse/expand"), "got: {exp_hint}");
+        assert!(!exp_hint.contains("hidden"), "got: {exp_hint}");
+
+        app.close_tab_confirm = true;
+        let close_hint = hint_row(&app);
+        assert!(close_hint.contains("save & close"), "got: {close_hint}");
+        assert!(!close_hint.contains("hidden"), "got: {close_hint}");
+
+        // CompletionDocs hint
+        app.close_tab_confirm = false;
+        app.explorer.open = false;
+        app.show_message_request = None;
+        app.active_document_mut().help_popup = None;
+        app.active_document_mut().hover_popup = None;
+        app.active_file_mut().code_actions = CodeActionUiState::Closed;
+        app.active_document_mut().search_input = None;
+        app.active_document_mut().mode = Mode::Insert;
+        app.active_file_mut().completion = CompletionUiState::Open(Box::new(CompletionState {
+            all_items: vec![CompletionItem {
+                label: "foo".to_string(),
+                ..Default::default()
+            }],
+            filtered_indices: vec![0],
+            lowercase_filter_keys: vec!["foo".to_string()],
+            is_incomplete: false,
+            selected: 0,
+            scroll_offset: 0,
+            triggered_by_char: false,
+            doc_pane: default_completion_doc_pane(),
+            doc_focused: true,
+            doc_pane_gen: None,
+            pending_resolve_idx: None,
+            resolved_indices: HashSet::new(),
+        }));
+        let docs_hint = hint_row(&app);
+        assert!(docs_hint.contains("(F2/Esc) list"), "got: {docs_hint}");
     }
 }
