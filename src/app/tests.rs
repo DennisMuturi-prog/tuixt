@@ -505,20 +505,50 @@ fn lsp_diagnostics_navigation_and_rendering() {
     );
 
     // Jump forward (]d) from start -> err 1 -> warn 2 -> wraps to err 1
-    app.jump_to_diagnostic(DiagnosticDirection::Next);
+    app.jump_to_diagnostic(DiagnosticDirection::Next, DiagnosticFilter::All);
     let err1_off = app.lsp_position_to_byte_offset(LspPosition::new(1, 12));
     let warn2_off = app.lsp_position_to_byte_offset(LspPosition::new(2, 12));
     assert_eq!(app.active_viewport().cursor_index(), err1_off);
 
-    app.jump_to_diagnostic(DiagnosticDirection::Next);
+    app.jump_to_diagnostic(DiagnosticDirection::Next, DiagnosticFilter::All);
     assert_eq!(app.active_viewport().cursor_index(), warn2_off);
 
-    app.jump_to_diagnostic(DiagnosticDirection::Next);
+    app.jump_to_diagnostic(DiagnosticDirection::Next, DiagnosticFilter::All);
     assert_eq!(app.active_viewport().cursor_index(), err1_off);
 
     // Jump backward ([d) wraps to warn 2
-    app.jump_to_diagnostic(DiagnosticDirection::Prev);
+    app.jump_to_diagnostic(DiagnosticDirection::Prev, DiagnosticFilter::All);
     assert_eq!(app.active_viewport().cursor_index(), warn2_off);
+
+    // Jump to errors (]e / [e) skips warnings and wraps between errors
+    app.active_viewport_mut().set_cursor_index(0);
+    app.handle_lsp_diagnostics(
+        &doc_uri,
+        None,
+        vec![
+            make_diag(0, 3, 7, DiagnosticSeverity::Warning, "warn 0"),
+            make_diag(1, 12, 13, DiagnosticSeverity::Error, "err 1"),
+            make_diag(2, 12, 13, DiagnosticSeverity::Warning, "warn 2"),
+            make_diag(3, 0, 1, DiagnosticSeverity::Error, "err 3"),
+        ],
+    );
+    let err3_off = app.lsp_position_to_byte_offset(LspPosition::new(3, 0));
+
+    press_key(&mut app, KeyCode::Char(']'));
+    press_key(&mut app, KeyCode::Char('e'));
+    assert_eq!(app.active_viewport().cursor_index(), err1_off);
+
+    press_key(&mut app, KeyCode::Char(']'));
+    press_key(&mut app, KeyCode::Char('e'));
+    assert_eq!(app.active_viewport().cursor_index(), err3_off);
+
+    press_key(&mut app, KeyCode::Char('['));
+    press_key(&mut app, KeyCode::Char('e'));
+    assert_eq!(app.active_viewport().cursor_index(), err1_off);
+
+    press_key(&mut app, KeyCode::Char('['));
+    press_key(&mut app, KeyCode::Char('e'));
+    assert_eq!(app.active_viewport().cursor_index(), err3_off);
 
     // Gutter colors line 1 red and line 2 yellow, and text underlines the diagnostic span
     let buf = app.render_to_buffer();
@@ -532,6 +562,316 @@ fn lsp_diagnostics_navigation_and_rendering() {
             && cell.underline_color == theme::RED
     });
     assert!(has_underlined_red);
+}
+
+#[test]
+fn editing_line_clears_diagnostic_visuals_and_shifts_lower_lines() {
+    let mut app = make_test_app("fn main() {\n    let a = ;\n    let b = ;\n}\n");
+    let doc_uri = app.active_document().lsp.uri().cloned().unwrap();
+    app.handle_lsp_diagnostics(
+        &doc_uri,
+        None,
+        vec![
+            make_diag(1, 12, 13, DiagnosticSeverity::Error, "err 1"),
+            make_diag(2, 12, 13, DiagnosticSeverity::Warning, "warn 2"),
+        ],
+    );
+
+    // Move cursor to line 1 where err 1 lives and confirm visuals are present.
+    let err1_off = app.lsp_position_to_byte_offset(LspPosition::new(1, 12));
+    app.active_viewport_mut().set_cursor_index(err1_off);
+    let before = app.render_to_buffer();
+    let (gutter_rect, text_rect) = app.rendered_editor_rects(before.area);
+    assert_eq!(before[(gutter_rect.x, gutter_rect.y + 1)].fg, theme::RED);
+    assert!((text_rect.x..text_rect.right()).any(|x| {
+        before[(x, text_rect.y + 1)]
+            .modifier
+            .contains(ratatui::style::Modifier::UNDERLINED)
+    }));
+    let before_footer: String = app
+        .build_logs_footer()
+        .spans
+        .iter()
+        .map(|s| s.content.as_ref())
+        .collect();
+    assert!(before_footer.contains("err 1"));
+
+    // Fix line 1 by inserting `1`.
+    app.insert(err1_off, "1");
+    let after = app.render_to_buffer();
+    assert_ne!(after[(gutter_rect.x, gutter_rect.y + 1)].fg, theme::RED);
+    assert!(!(text_rect.x..text_rect.right()).any(|x| {
+        after[(x, text_rect.y + 1)]
+            .modifier
+            .contains(ratatui::style::Modifier::UNDERLINED)
+    }));
+    let after_footer: String = app
+        .build_logs_footer()
+        .spans
+        .iter()
+        .map(|s| s.content.as_ref())
+        .collect();
+    assert!(!after_footer.contains("err 1"));
+    assert_eq!(app.active_document().diagnostics.counts(), (0, 1));
+    assert_eq!(
+        app.active_document().diagnostics.line_severity(2),
+        Some(DiagnosticSeverity::Warning)
+    );
+    assert_eq!(after[(gutter_rect.x, gutter_rect.y + 2)].fg, theme::YELLOW);
+
+    // Inserting a newline on line 0 shifts warn 2 from line 2 to line 3.
+    app.insert(0, "// header\n");
+    assert_eq!(app.active_document().diagnostics.line_severity(2), None);
+    assert_eq!(
+        app.active_document().diagnostics.line_severity(3),
+        Some(DiagnosticSeverity::Warning)
+    );
+}
+
+#[test]
+fn undo_and_redo_restore_diagnostics_across_delete_and_insert() {
+    let mut app = make_test_app("fn main() {\n}\n");
+    let doc_uri = app.active_document().lsp.uri().cloned().unwrap();
+
+    // 1. Insert bad code -> diagnostic arrives -> delete -> undo restores -> redo clears.
+    let insert_off = "fn main() {\n".len();
+    app.insert(insert_off, "    let bad\n");
+    app.handle_lsp_diagnostics(
+        &doc_uri,
+        None,
+        vec![make_diag(
+            1,
+            4,
+            11,
+            DiagnosticSeverity::Error,
+            "expected semicolon",
+        )],
+    );
+    app.active_viewport_mut().set_cursor_index(insert_off + 4);
+    let initial_buf = app.render_to_buffer();
+    let (gutter_rect, text_rect) = app.rendered_editor_rects(initial_buf.area);
+    assert_eq!(
+        initial_buf[(gutter_rect.x, gutter_rect.y + 1)].fg,
+        theme::RED
+    );
+    assert!((text_rect.x..text_rect.right()).any(|x| {
+        initial_buf[(x, text_rect.y + 1)]
+            .modifier
+            .contains(ratatui::style::Modifier::UNDERLINED)
+    }));
+
+    // Delete the offending line -> diagnostic visuals vanish.
+    app.delete(insert_off, "    let bad\n".len());
+    assert!(app.active_document().diagnostics.is_empty());
+    let deleted_buf = app.render_to_buffer();
+    assert_ne!(
+        deleted_buf[(gutter_rect.x, gutter_rect.y + 1)].fg,
+        theme::RED
+    );
+    assert!(!(text_rect.x..text_rect.right()).any(|x| {
+        deleted_buf[(x, text_rect.y + 1)]
+            .modifier
+            .contains(ratatui::style::Modifier::UNDERLINED)
+    }));
+
+    // Undo restores the deleted line AND its diagnostic visuals immediately.
+    app.undo();
+    assert_eq!(app.active_document().diagnostics.counts(), (1, 0));
+    let undone_buf = app.render_to_buffer();
+    assert_eq!(
+        undone_buf[(gutter_rect.x, gutter_rect.y + 1)].fg,
+        theme::RED
+    );
+    assert!((text_rect.x..text_rect.right()).any(|x| {
+        undone_buf[(x, text_rect.y + 1)]
+            .modifier
+            .contains(ratatui::style::Modifier::UNDERLINED)
+    }));
+    let undone_footer: String = app
+        .build_logs_footer()
+        .spans
+        .iter()
+        .map(|s| s.content.as_ref())
+        .collect();
+    assert!(undone_footer.contains("expected semicolon"));
+
+    // Redo re-deletes the line AND clears the diagnostic visuals again.
+    app.redo();
+    assert!(app.active_document().diagnostics.is_empty());
+    let redone_buf = app.render_to_buffer();
+    assert_ne!(
+        redone_buf[(gutter_rect.x, gutter_rect.y + 1)].fg,
+        theme::RED
+    );
+
+    // 2. Undo removing bad code clears diagnostics, then redo restores them.
+    app.undo(); // back to bad line with diagnostic
+    assert_eq!(app.active_document().diagnostics.counts(), (1, 0));
+    app.undo(); // undo the original insert -> clean
+    assert!(app.active_document().diagnostics.is_empty());
+    app.redo(); // redo the original insert -> diagnostic comes back
+    assert_eq!(app.active_document().diagnostics.counts(), (1, 0));
+    assert_eq!(
+        app.active_document().diagnostics.line_severity(1),
+        Some(DiagnosticSeverity::Error)
+    );
+
+    // 3. Multi-edit batch preserves middle untouched diagnostic across undo/redo.
+    let mut batch_app = make_test_app("l0\nl1\nl2\nl3\nl4\n");
+    let batch_uri = batch_app.active_document().lsp.uri().cloned().unwrap();
+    batch_app.handle_lsp_diagnostics(
+        &batch_uri,
+        None,
+        vec![
+            make_diag(0, 0, 2, DiagnosticSeverity::Error, "err-0"),
+            make_diag(2, 0, 2, DiagnosticSeverity::Warning, "mid-2"),
+            make_diag(4, 0, 2, DiagnosticSeverity::Error, "err-4"),
+        ],
+    );
+    let l4_start = batch_app
+        .active_document()
+        .tree()
+        .get_start_offset_of_a_line(4);
+    batch_app.apply_byte_edits(
+        vec![
+            ByteEdit {
+                start: 0,
+                end: 2,
+                new_text: "L0\nnew".to_string(),
+            },
+            ByteEdit {
+                start: l4_start,
+                end: l4_start + 2,
+                new_text: "L4".to_string(),
+            },
+        ],
+        CursorPlacement::TrackByteOffset,
+    );
+    assert_eq!(batch_app.active_document().diagnostics.counts(), (0, 1));
+    assert_eq!(
+        batch_app.active_document().diagnostics.line_severity(3),
+        Some(DiagnosticSeverity::Warning)
+    );
+    batch_app.undo();
+    assert_eq!(batch_app.active_document().diagnostics.counts(), (2, 1));
+    assert_eq!(
+        batch_app.active_document().diagnostics.line_severity(0),
+        Some(DiagnosticSeverity::Error)
+    );
+    assert_eq!(
+        batch_app.active_document().diagnostics.line_severity(2),
+        Some(DiagnosticSeverity::Warning)
+    );
+    assert_eq!(
+        batch_app.active_document().diagnostics.line_severity(4),
+        Some(DiagnosticSeverity::Error)
+    );
+    batch_app.redo();
+    assert_eq!(batch_app.active_document().diagnostics.counts(), (0, 1));
+    assert_eq!(
+        batch_app.active_document().diagnostics.line_severity(3),
+        Some(DiagnosticSeverity::Warning)
+    );
+}
+
+#[test]
+fn code_action_clears_diagnostic_visuals_and_autosaves_with_did_save() {
+    let mem = crate::fs::MemoryFs::with_cwd("/ws");
+    let file_path = "/ws/fix.rs";
+    let initial = "fn main() {\n    let x = 1;\n}\n";
+    mem.add_file(file_path, initial);
+
+    let (_ui_tx, ui_rx) = mpsc::channel();
+    let (lsp_tx, lsp_rx) = mpsc::channel();
+    let mut app = App::with_viewport(initial, 80, 24, false, file_path.to_string(), ui_rx);
+    app.set_fs(mem);
+    app.active_document_mut().compute_line_starts_with_no_wrap();
+    app.lsp.attach_channel_for_test(lsp_tx);
+    app.lsp_did_open();
+    let _ = lsp_rx.try_recv().unwrap(); // didOpen
+    let doc_uri = app.active_document().lsp.uri().cloned().unwrap();
+
+    let diag = make_diag(1, 8, 9, DiagnosticSeverity::Warning, "unused variable `x`");
+    app.handle_lsp_diagnostics(&doc_uri, Some(0), vec![diag.clone()]);
+    let x_off = app.lsp_position_to_byte_offset(LspPosition::new(1, 8));
+    app.active_viewport_mut().set_cursor_index(x_off);
+
+    // Confirm diagnostic visuals exist before running the code action.
+    let before = app.render_to_buffer();
+    let (gutter_rect, text_rect) = app.rendered_editor_rects(before.area);
+    assert_eq!(before[(gutter_rect.x, gutter_rect.y + 1)].fg, theme::YELLOW);
+    assert!((text_rect.x..text_rect.right()).any(|x| {
+        before[(x, text_rect.y + 1)]
+            .modifier
+            .contains(ratatui::style::Modifier::UNDERLINED)
+    }));
+
+    // Code action edits a DIFFERENT line (adds allow attribute on line 0) and attaches `diagnostics`.
+    let mut changes = std::collections::HashMap::new();
+    changes.insert(
+        doc_uri,
+        vec![TextEdit::new(
+            LspRange::new(LspPosition::new(0, 0), LspPosition::new(0, 0)),
+            "#[allow(unused_variables)]\n".to_string(),
+        )],
+    );
+    app.execute_code_action(CodeAction {
+        title: "Allow unused variables".to_string(),
+        kind: Some(gen_lsp_types::CodeActionKind::QuickFix),
+        diagnostics: Some(vec![diag]),
+        edit: Some(WorkspaceEdit {
+            changes: Some(changes),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+
+    // Diagnostic is removed immediately (even though the edit touched line 0, not line 1).
+    assert!(app.active_document().diagnostics.is_empty());
+    assert_eq!(app.active_document().diagnostics.counts(), (0, 0));
+
+    let after = app.render_to_buffer();
+    assert_ne!(after[(gutter_rect.x, gutter_rect.y + 1)].fg, theme::YELLOW);
+    assert_ne!(after[(gutter_rect.x, gutter_rect.y + 2)].fg, theme::YELLOW);
+    assert!(!(text_rect.x..text_rect.right()).any(|x| {
+        after[(x, text_rect.y + 1)]
+            .modifier
+            .contains(ratatui::style::Modifier::UNDERLINED)
+            || after[(x, text_rect.y + 2)]
+                .modifier
+                .contains(ratatui::style::Modifier::UNDERLINED)
+    }));
+    let after_footer: String = app
+        .build_logs_footer()
+        .spans
+        .iter()
+        .map(|s| s.content.as_ref())
+        .collect();
+    assert!(!after_footer.contains("unused variable `x`"));
+    assert!(!after_footer.contains("W:1"));
+    assert!(after_footer.contains("Applied: Allow unused variables"));
+
+    // Document was autosaved and didSave was sent so flycheck-based servers re-check fixed code.
+    assert!(!app.active_document().is_dirty());
+    assert_eq!(
+        app.fs.read_to_string(Path::new(file_path)).unwrap(),
+        "#[allow(unused_variables)]\nfn main() {\n    let x = 1;\n}\n"
+    );
+    let mut saw_did_change = false;
+    let mut saw_did_save = false;
+    while let Ok(msg) = lsp_rx.try_recv() {
+        match msg {
+            ToLspMessage::Notification(n) if n.method == "textDocument/didChange" => {
+                saw_did_change = true;
+            }
+            ToLspMessage::Notification(n) if n.method == "textDocument/didSave" => {
+                saw_did_save = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_did_change, "expected textDocument/didChange");
+    assert!(saw_did_save, "expected textDocument/didSave");
 }
 
 fn press_key(app: &mut App, code: KeyCode) {
@@ -669,6 +1009,10 @@ fn leader_key_triggers_code_actions_and_formatting_and_cancels() {
 
 #[test]
 fn code_actions_popup_navigation_apply_resolve_and_command() {
+    let mem = crate::fs::MemoryFs::with_cwd("/ws");
+    let file_path = "/ws/main.rs";
+    mem.add_file(file_path, "fn main() {\n    let x = 1;\n}\n");
+
     let (_ui_tx, ui_rx) = mpsc::channel();
     let (lsp_tx, lsp_rx) = mpsc::channel();
     let mut app = App::with_viewport(
@@ -676,9 +1020,10 @@ fn code_actions_popup_navigation_apply_resolve_and_command() {
         80,
         24,
         false,
-        "src/main.rs".to_string(),
+        file_path.to_string(),
         ui_rx,
     );
+    app.set_fs(mem);
     app.active_document_mut().compute_line_starts_with_no_wrap();
     app.lsp.attach_channel_for_test(lsp_tx);
     app.lsp_did_open();
@@ -764,14 +1109,29 @@ fn code_actions_popup_navigation_apply_resolve_and_command() {
     let mut text = String::new();
     app.active_document().tree().get_text(&mut text);
     assert_eq!(text, "use std::fmt;\nfn main() {\n    let _x = 1;\n}\n");
+    assert!(!app.active_document().is_dirty());
+    assert_eq!(
+        app.fs.read_to_string(Path::new(file_path)).unwrap(),
+        "use std::fmt;\nfn main() {\n    let _x = 1;\n}\n"
+    );
 
     // Single undo reverts BOTH edits from the code action
     app.undo();
     text.clear();
     app.active_document().tree().get_text(&mut text);
     assert_eq!(text, "fn main() {\n    let x = 1;\n}\n");
-    let _ = lsp_rx.try_recv().unwrap(); // didChange from apply
-    let _ = lsp_rx.try_recv().unwrap(); // didChange from undo
+    match lsp_rx.try_recv().unwrap() {
+        ToLspMessage::Notification(n) => assert_eq!(n.method, "textDocument/didChange"),
+        _ => panic!("expected didChange from apply"),
+    }
+    match lsp_rx.try_recv().unwrap() {
+        ToLspMessage::Notification(n) => assert_eq!(n.method, "textDocument/didSave"),
+        _ => panic!("expected didSave from code action autosave"),
+    }
+    match lsp_rx.try_recv().unwrap() {
+        ToLspMessage::Notification(n) => assert_eq!(n.method, "textDocument/didChange"),
+        _ => panic!("expected didChange from undo"),
+    }
 
     // Command action sends workspace/executeCommand
     let version = app.active_document().lsp.version();

@@ -1,6 +1,6 @@
 use std::{collections::VecDeque, ops::Range, path::Path, rc::Rc};
 
-use gen_lsp_types::{MessageType, Position as LspPosition, Uri};
+use gen_lsp_types::{Diagnostic, MessageType, Position as LspPosition, Uri};
 use tree_sitter::Point;
 use unicode_truncate::UnicodeTruncateStr;
 
@@ -30,6 +30,11 @@ struct UndoRedoState {
     top_visible_line: TopVisibleLine,
     index: usize,
     edit: SyntaxEdit,
+    removed_diagnostics: Vec<Diagnostic>,
+    /// Exact per-edit `(start_line, old_end_line, new_end_line)` triples in
+    /// descending byte order for multi-edit batches. Empty for single-range
+    /// edits, which derive their line span from `edit`.
+    diag_line_edits: Vec<(u32, u32, u32)>,
 }
 
 #[derive(Debug)]
@@ -426,6 +431,8 @@ impl EditorDocument {
             index: self.viewport.cursor_index(),
             top_visible_line: self.viewport.top_visible_line(),
             edit,
+            removed_diagnostics: Vec::new(),
+            diag_line_edits: Vec::new(),
         }
     }
 
@@ -510,8 +517,7 @@ impl EditorDocument {
             old_end_position: start_position,
             new_end_position,
         };
-        let snapshot = self.snapshot(edit);
-        self.push_undo_state(snapshot);
+        let mut snapshot = self.snapshot(edit);
         self.redo_states.clear();
         self.buffer.mark_dirty();
         let previous_lf_count = self.buffer.tree().get_line_feed_count();
@@ -526,6 +532,12 @@ impl EditorDocument {
             new_hard_lines_added,
         );
         self.reparse_syntax(edit);
+        snapshot.removed_diagnostics = self.diagnostics.apply_line_edit(
+            u32::try_from(edit.start_position.row).unwrap_or(u32::MAX),
+            u32::try_from(edit.old_end_position.row).unwrap_or(u32::MAX),
+            u32::try_from(edit.new_end_position.row).unwrap_or(u32::MAX),
+        );
+        self.push_undo_state(snapshot);
         lsp_opened.then(|| DocumentEditDelta::Incremental {
             start: start_pos,
             end: start_pos,
@@ -579,8 +591,7 @@ impl EditorDocument {
             old_end_position,
             new_end_position: start_position,
         };
-        let snapshot = self.snapshot(edit);
-        self.push_undo_state(snapshot);
+        let mut snapshot = self.snapshot(edit);
         self.redo_states.clear();
         self.buffer.mark_dirty();
         let previous_lf_count = self.buffer.tree().get_line_feed_count();
@@ -592,6 +603,12 @@ impl EditorDocument {
         self.viewport
             .sync_after_deletion(self.buffer.tree(), offset, removed_lines_count);
         self.reparse_syntax(edit);
+        snapshot.removed_diagnostics = self.diagnostics.apply_line_edit(
+            u32::try_from(edit.start_position.row).unwrap_or(u32::MAX),
+            u32::try_from(edit.old_end_position.row).unwrap_or(u32::MAX),
+            u32::try_from(edit.new_end_position.row).unwrap_or(u32::MAX),
+        );
+        self.push_undo_state(snapshot);
         lsp_opened.then(|| DocumentEditDelta::Incremental {
             start: start_pos,
             end: end_pos,
@@ -695,6 +712,26 @@ impl EditorDocument {
             new_end_position: Point::new(0, 0),
         };
 
+        let diag_line_edits: Vec<(u32, u32, u32)> = if self.diagnostics.is_empty() {
+            Vec::new()
+        } else {
+            let tree = self.buffer.tree();
+            normalized
+                .iter()
+                .map(|(start, end, new_text, _)| {
+                    let start_line =
+                        u32::try_from(tree.get_line_and_offset_at(*start).0).unwrap_or(u32::MAX);
+                    let old_end_line =
+                        u32::try_from(tree.get_line_and_offset_at(*end).0).unwrap_or(u32::MAX);
+                    let added_lines =
+                        u32::try_from(new_text.bytes().filter(|&b| b == b'\n').count())
+                            .unwrap_or(u32::MAX);
+                    let new_end_line = start_line.saturating_add(added_lines);
+                    (start_line, old_end_line, new_end_line)
+                })
+                .collect()
+        };
+
         let mut snapshot = self.snapshot(batch_byte_edit);
         self.buffer.batch_edit(|tree| {
             for (start, end, new_text, _) in &normalized {
@@ -708,7 +745,6 @@ impl EditorDocument {
         });
         batch_byte_edit.new_end_position = byte_offset_to_ts_point(self.buffer.tree(), max_new_end);
         snapshot.edit.new_end_position = batch_byte_edit.new_end_position;
-        self.push_undo_state(snapshot);
         self.redo_states.clear();
 
         let new_total_lines = self.buffer.tree().get_line_feed_count() + 1;
@@ -767,16 +803,26 @@ impl EditorDocument {
             new_cursor,
         );
         self.reparse_syntax(batch_byte_edit);
+        let mut removed_diagnostics = Vec::new();
+        for &(start_line, old_end_line, new_end_line) in &diag_line_edits {
+            removed_diagnostics.extend(self.diagnostics.apply_line_edit(
+                start_line,
+                old_end_line,
+                new_end_line,
+            ));
+        }
+        snapshot.removed_diagnostics = removed_diagnostics;
+        snapshot.diag_line_edits = diag_line_edits;
+        self.push_undo_state(snapshot);
         ApplyEditsOutcome::Applied
     }
 
-    /// Reverts the most recent edit, keeping undo/redo metadata, viewport, and
-    /// syntax tree in lockstep.
+    /// Reverts the most recent edit, keeping undo/redo metadata, viewport,
+    /// syntax tree, and diagnostics in lockstep.
     pub(super) fn undo(&mut self) -> Option<DocumentEditDelta> {
         let previous = self.undo_states.pop_back()?;
-        let redo_snapshot = self.snapshot(previous.edit);
+        let mut redo_snapshot = self.snapshot(previous.edit);
         let undone = self.buffer.undo();
-        self.push_redo_state(redo_snapshot);
         if !undone {
             // Preserve dirty state if UI undo history ever outlived tree history.
             self.buffer.mark_dirty();
@@ -795,16 +841,36 @@ impl EditorDocument {
             new_end_position: previous.edit.old_end_position,
         };
         self.reparse_syntax(inverse_edit);
+        let redo_removed = if previous.diag_line_edits.is_empty() {
+            self.diagnostics.apply_line_edit(
+                u32::try_from(inverse_edit.start_position.row).unwrap_or(u32::MAX),
+                u32::try_from(inverse_edit.old_end_position.row).unwrap_or(u32::MAX),
+                u32::try_from(inverse_edit.new_end_position.row).unwrap_or(u32::MAX),
+            )
+        } else {
+            let mut removed = Vec::new();
+            for &(start_line, old_end_line, new_end_line) in previous.diag_line_edits.iter().rev() {
+                removed.extend(self.diagnostics.apply_line_edit(
+                    start_line,
+                    new_end_line,
+                    old_end_line,
+                ));
+            }
+            removed
+        };
+        self.diagnostics.restore(previous.removed_diagnostics);
+        redo_snapshot.removed_diagnostics = redo_removed;
+        redo_snapshot.diag_line_edits = previous.diag_line_edits;
+        self.push_redo_state(redo_snapshot);
         self.lsp.is_open().then_some(DocumentEditDelta::Full)
     }
 
     /// Reapplies the most recently undone edit, keeping undo/redo metadata,
-    /// viewport, and syntax tree in lockstep.
+    /// viewport, syntax tree, and diagnostics in lockstep.
     pub(super) fn redo(&mut self) -> Option<DocumentEditDelta> {
         let next = self.redo_states.pop_back()?;
-        let undo_snapshot = self.snapshot(next.edit);
+        let mut undo_snapshot = self.snapshot(next.edit);
         let redone = self.buffer.redo();
-        self.push_undo_state(undo_snapshot);
         if !redone {
             // Preserve dirty state if UI redo history ever outlived tree history.
             self.buffer.mark_dirty();
@@ -812,6 +878,27 @@ impl EditorDocument {
         self.viewport
             .restore_top_and_cursor(self.buffer.tree(), next.top_visible_line, next.index);
         self.reparse_syntax(next.edit);
+        let undo_removed = if next.diag_line_edits.is_empty() {
+            self.diagnostics.apply_line_edit(
+                u32::try_from(next.edit.start_position.row).unwrap_or(u32::MAX),
+                u32::try_from(next.edit.old_end_position.row).unwrap_or(u32::MAX),
+                u32::try_from(next.edit.new_end_position.row).unwrap_or(u32::MAX),
+            )
+        } else {
+            let mut removed = Vec::new();
+            for &(start_line, old_end_line, new_end_line) in &next.diag_line_edits {
+                removed.extend(self.diagnostics.apply_line_edit(
+                    start_line,
+                    old_end_line,
+                    new_end_line,
+                ));
+            }
+            removed
+        };
+        self.diagnostics.restore(next.removed_diagnostics);
+        undo_snapshot.removed_diagnostics = undo_removed;
+        undo_snapshot.diag_line_edits = next.diag_line_edits;
+        self.push_undo_state(undo_snapshot);
         self.lsp.is_open().then_some(DocumentEditDelta::Full)
     }
 

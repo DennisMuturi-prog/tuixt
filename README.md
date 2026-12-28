@@ -32,7 +32,7 @@ A terminal-first text editor written from scratch in Rust, built on low-level te
 - **Languages:** Rust via `rust-analyzer`; C and C++ via `clangd`.
 - **Completion:** triggered automatically while typing or manually with `Ctrl-Space`. The popup filters locally, supports `Up`/`Down` selection, accepts with `Enter`/`Tab`, and dismisses with `Esc`.
 - **Completion documentation:** `F2` focuses the read-only docs pane for the selected item; navigate with Vim motions/page keys, and press `F2` or `Esc` to return. Completion item details are resolved lazily from the server.
-- **Diagnostics:** published diagnostics are underlined inline and sorted by severity/position; jump between them with `]d` and `[d`.
+- **Diagnostics:** published diagnostics are underlined inline and sorted by severity/position; jump between them with `]d` and `[d`, or errors only with `]e` and `[e`.
 - **Go to definition:** `gd` jumps to the definition in the current file or opens another file in a tab.
 - **Hover documentation:** `K` shows a floating read-only documentation pane with Markdown-aware styling.
 - **Code actions:** `Space l a` lists available code actions (including resolve-based actions) and applies the selected one.
@@ -81,6 +81,7 @@ Press `F1` inside the editor for the built-in read-only key reference.
 | `u` / `Ctrl-r` / `Ctrl-s` | Undo / redo / save |
 | `gd` / `K` / `F1` | Go to definition / hover docs / help |
 | `]d` / `[d` | Next / previous diagnostic |
+| `]e` / `[e` | Next / previous error |
 | `Space l a` | Request code actions |
 | `Space l f` | Format document |
 | `Space e` | Open/close file explorer |

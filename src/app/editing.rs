@@ -382,7 +382,7 @@ impl App {
         self.autosave_on_normal_mode();
     }
 
-    fn autosave_on_normal_mode(&mut self) {
+    pub(super) fn autosave_on_normal_mode(&mut self) {
         let should_save = self
             .editor()
             .is_some_and(|ws| ws.active().is_dirty() && !ws.active().file_path.is_empty());
@@ -604,11 +604,19 @@ impl App {
                 None
             }
             EditorInputAction::NextDiagnostic => {
-                self.jump_to_diagnostic(DiagnosticDirection::Next);
+                self.jump_to_diagnostic(DiagnosticDirection::Next, DiagnosticFilter::All);
                 None
             }
             EditorInputAction::PrevDiagnostic => {
-                self.jump_to_diagnostic(DiagnosticDirection::Prev);
+                self.jump_to_diagnostic(DiagnosticDirection::Prev, DiagnosticFilter::All);
+                None
+            }
+            EditorInputAction::NextError => {
+                self.jump_to_diagnostic(DiagnosticDirection::Next, DiagnosticFilter::Errors);
+                None
+            }
+            EditorInputAction::PrevError => {
+                self.jump_to_diagnostic(DiagnosticDirection::Prev, DiagnosticFilter::Errors);
                 None
             }
             EditorInputAction::GotoLine { count } => {
@@ -646,6 +654,7 @@ impl App {
                 KeyCode::Char('r') if key.modifiers == KeyModifiers::CONTROL => {
                     self.redo();
                     self.fix_normal_cursor_after_mutation();
+                    self.autosave_on_normal_mode();
                 }
                 KeyCode::Char('s') if key.modifiers == KeyModifiers::CONTROL => {
                     match self.save_file() {
@@ -668,6 +677,7 @@ impl App {
                 KeyCode::Char('u') => {
                     self.undo();
                     self.fix_normal_cursor_after_mutation();
+                    self.autosave_on_normal_mode();
                 }
                 KeyCode::Char('p') => {
                     self.paste_yank();
@@ -731,9 +741,10 @@ impl App {
                     }
                 }
                 KeyCode::Char('r') if key.modifiers == KeyModifiers::CONTROL => {
-                    self.exit_visual_mode();
+                    self.clear_visual_mode();
                     self.redo();
                     self.fix_normal_cursor_after_mutation();
+                    self.autosave_on_normal_mode();
                 }
                 KeyCode::Backspace => {
                     if let Some(range) = self.yank_visual_selection() {
@@ -1506,7 +1517,7 @@ mod tests {
             app.active_document_mut().mark_clean();
             assert!(!app.active_document().is_dirty());
 
-            press(&mut app, KeyCode::Char('u'));
+            app.undo();
             assert!(
                 app.active_document().is_dirty(),
                 "undo must mark buffer dirty (wrap={wrap})"
@@ -1526,7 +1537,7 @@ mod tests {
             app.active_document_mut().mark_clean();
             assert!(!app.active_document().is_dirty());
 
-            press_mod(&mut app, KeyCode::Char('r'), KeyModifiers::CONTROL);
+            app.redo();
             assert!(
                 app.active_document().is_dirty(),
                 "redo must mark buffer dirty (wrap={wrap})"
@@ -2120,6 +2131,7 @@ mod tests {
     #[test]
     fn normal_undo_and_redo_clamp_cursor_off_newline() {
         let mut app = test_app("ab\ncd");
+        app.set_fs(crate::fs::MemoryFs::new());
         // Insert at end of line 0 (byte offset 2, right before '\n').
         app.active_viewport_mut().set_cursor_index(2);
         app.insert(2, "XYZ");
@@ -2135,6 +2147,87 @@ mod tests {
         press_mod(&mut app, KeyCode::Char('r'), KeyModifiers::CONTROL);
         assert_eq!(buffer_text(&app), "abXYZ\ncd");
         assert_eq!(app.active_viewport().cursor_index(), 4);
+    }
+
+    #[test]
+    fn normal_and_visual_undo_redo_sync_lsp_and_autosave() {
+        let mem = crate::fs::MemoryFs::with_cwd("/ws");
+        let file_path = Path::new("/ws/sample.rs");
+        mem.add_file(file_path, "fn main() {}\n");
+
+        let (lsp_tx, lsp_rx) = mpsc::channel();
+        let (_ui_tx, ui_rx) = mpsc::channel();
+        let mut app = App::with_viewport(
+            "fn main() {}\n",
+            80,
+            24,
+            false,
+            file_path.to_string_lossy().to_string(),
+            ui_rx,
+        );
+        app.set_fs(mem);
+        app.lsp.attach_channel_for_test(lsp_tx);
+        app.active_document_mut()
+            .lsp
+            .set_open_for_test(path_to_uri(file_path).unwrap(), 0);
+        app.active_document_mut().compute_line_starts_with_no_wrap();
+
+        // Make an edit, drain pending notifications, then press `u` in Normal mode.
+        app.insert(0, "// hi\n");
+        while lsp_rx.try_recv().is_ok() {}
+        press(&mut app, KeyCode::Char('u'));
+        assert!(!app.active_document().is_dirty());
+        assert_eq!(app.fs.read_to_string(file_path).unwrap(), "fn main() {}\n");
+        let undo_methods: Vec<String> = std::iter::from_fn(|| lsp_rx.try_recv().ok())
+            .filter_map(|msg| match msg {
+                ToLspMessage::Notification(n) => Some(n.method),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            undo_methods,
+            vec!["textDocument/didChange", "textDocument/didSave"]
+        );
+
+        // Press `Ctrl-r` in Normal mode -> sends didChange + saves + sends didSave.
+        press_mod(&mut app, KeyCode::Char('r'), KeyModifiers::CONTROL);
+        assert!(!app.active_document().is_dirty());
+        assert_eq!(
+            app.fs.read_to_string(file_path).unwrap(),
+            "// hi\nfn main() {}\n"
+        );
+        let redo_methods: Vec<String> = std::iter::from_fn(|| lsp_rx.try_recv().ok())
+            .filter_map(|msg| match msg {
+                ToLspMessage::Notification(n) => Some(n.method),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            redo_methods,
+            vec!["textDocument/didChange", "textDocument/didSave"]
+        );
+
+        // Undo again, enter Visual mode, press `Ctrl-r` -> sends didChange + didSave once.
+        press(&mut app, KeyCode::Char('u'));
+        while lsp_rx.try_recv().is_ok() {}
+        press(&mut app, KeyCode::Char('v'));
+        press_mod(&mut app, KeyCode::Char('r'), KeyModifiers::CONTROL);
+        assert!(matches!(app.active_document().mode, Mode::Normal));
+        assert!(!app.active_document().is_dirty());
+        assert_eq!(
+            app.fs.read_to_string(file_path).unwrap(),
+            "// hi\nfn main() {}\n"
+        );
+        let visual_redo_methods: Vec<String> = std::iter::from_fn(|| lsp_rx.try_recv().ok())
+            .filter_map(|msg| match msg {
+                ToLspMessage::Notification(n) => Some(n.method),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            visual_redo_methods,
+            vec!["textDocument/didChange", "textDocument/didSave"]
+        );
     }
 
     #[test]

@@ -767,13 +767,30 @@ impl App {
     }
     pub(super) fn execute_code_action(&mut self, action: CodeAction) {
         let title = action.title;
-        if let Some(ref edit) = action.edit {
-            self.apply_workspace_edit(edit);
+        // Match pre-edit diagnostic coordinates before `apply_workspace_edit`
+        // removes edited lines and shifts lower diagnostics.
+        let removed_diags = action
+            .diagnostics
+            .as_deref()
+            .filter(|diags| !diags.is_empty())
+            .map(|diags| self.active_document_mut().diagnostics.take_matching(diags))
+            .unwrap_or_default();
+        let applied_edit = action
+            .edit
+            .as_ref()
+            .is_some_and(|edit| self.apply_workspace_edit(edit));
+        if !applied_edit && action.command.is_none() && !removed_diags.is_empty() {
+            self.active_document_mut()
+                .diagnostics
+                .restore(removed_diags);
         }
         if let Some(ref cmd) = action.command {
             self.execute_lsp_command(cmd);
         } else if self.active_document().lsp_status_message.is_none() {
             self.set_lsp_status(format!("Applied: {title}"), MessageType::Info);
+        }
+        if applied_edit && matches!(self.active_document().mode, Mode::Normal) {
+            self.autosave_on_normal_mode();
         }
     }
     pub(super) fn execute_lsp_command(&mut self, command: &Command) {
@@ -800,9 +817,9 @@ impl App {
         }
         self.set_lsp_status(format!("Running: {}", command.title), MessageType::Info);
     }
-    pub(super) fn apply_workspace_edit(&mut self, edit: &WorkspaceEdit) {
+    pub(super) fn apply_workspace_edit(&mut self, edit: &WorkspaceEdit) -> bool {
         let Some(doc_uri) = self.active_document().lsp.uri().cloned() else {
-            return;
+            return false;
         };
         let expected_version = self.active_document().lsp.version();
         let mut edit_groups: Vec<Vec<TextEdit>> = Vec::new();
@@ -867,14 +884,14 @@ impl App {
                 "Code action discarded (buffer changed)",
                 MessageType::Warning,
             );
-            return;
+            return false;
         }
         let mut any_applied = false;
         for group in &edit_groups {
             match self.apply_text_edits_inner(group, CursorPlacement::TrackByteOffset) {
                 ApplyEditsOutcome::Applied => any_applied = true,
                 ApplyEditsOutcome::NoOp => {}
-                ApplyEditsOutcome::OverlappingRejected => return,
+                ApplyEditsOutcome::OverlappingRejected => return false,
             }
         }
         if skipped_other_files > 0 || skipped_file_ops > 0 || skipped_snippet_edits > 0 {
@@ -896,6 +913,7 @@ impl App {
             };
             self.set_lsp_status(msg, MessageType::Warning);
         }
+        any_applied
     }
     /// Converts UTF-16 LSP [`TextEdit`]s into UTF-8 [`ByteEdit`]s against the
     /// active document.
@@ -974,12 +992,16 @@ impl App {
         doc.diagnostics.replace(diagnostics);
         active
     }
-    pub(super) fn jump_to_diagnostic(&mut self, direction: DiagnosticDirection) {
+    pub(super) fn jump_to_diagnostic(
+        &mut self,
+        direction: DiagnosticDirection,
+        filter: DiagnosticFilter,
+    ) {
         let cursor_pos = self.byte_offset_to_lsp_position(self.active_viewport().cursor_index());
         let Some(target) = self
             .active_document()
             .diagnostics
-            .adjacent_position(cursor_pos, direction)
+            .adjacent_position(cursor_pos, direction, filter)
         else {
             return;
         };

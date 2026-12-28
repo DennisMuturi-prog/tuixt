@@ -573,6 +573,8 @@ pub fn help_read_only_text() -> ReadOnlyText {
         ("dd / yy / p", "delete line / yank line / paste"),
         ("u / C-r / C-s", "undo / redo / save"),
         ("gd / K / F1", "definition / hover docs / this help"),
+        ("]d / [d", "next / previous diagnostic"),
+        ("]e / [e", "next / previous error"),
         ("Space e/l/c", "explorer / LSP actions / close tab"),
         ("gt / gT", "next / previous tab"),
     ] {

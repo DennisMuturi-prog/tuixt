@@ -12,6 +12,22 @@ pub(super) enum DiagnosticDirection {
     Prev,
 }
 
+/// Severity filter for stepping through diagnostics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DiagnosticFilter {
+    All,
+    Errors,
+}
+
+impl DiagnosticFilter {
+    fn matches(self, diagnostic: &Diagnostic) -> bool {
+        match self {
+            Self::All => true,
+            Self::Errors => matches!(diagnostic.severity, Some(DiagnosticSeverity::Error) | None),
+        }
+    }
+}
+
 /// Sort rank where lower values represent higher severity.
 #[must_use]
 pub(super) fn severity_rank(severity: Option<DiagnosticSeverity>) -> u8 {
@@ -44,6 +60,18 @@ pub(super) fn message_text(diag: &Diagnostic) -> &str {
     }
 }
 
+fn shift_line(line: u32, delta: i64) -> Option<u32> {
+    let shifted = i64::from(line).checked_add(delta)?;
+    u32::try_from(shifted).ok()
+}
+
+fn diagnostics_match(a: &Diagnostic, b: &Diagnostic) -> bool {
+    a.range == b.range
+        && a.severity == b.severity
+        && a.code == b.code
+        && message_text(a) == message_text(b)
+}
+
 /// Sorted diagnostics with a prefix-max-end index and cached severity counts.
 ///
 /// Invariants maintained by construction:
@@ -66,21 +94,13 @@ impl DiagnosticsStore {
         Self::default()
     }
 
-    pub(super) fn replace(&mut self, mut diagnostics: Vec<Diagnostic>) {
-        diagnostics.sort_by(|a, b| {
-            a.range
-                .start
-                .line
-                .cmp(&b.range.start.line)
-                .then_with(|| a.range.start.character.cmp(&b.range.start.character))
-                .then_with(|| severity_rank(a.severity).cmp(&severity_rank(b.severity)))
-        });
+    fn rebuild_index(&mut self) {
         self.prefix_max_end.clear();
-        self.prefix_max_end.reserve(diagnostics.len());
+        self.prefix_max_end.reserve(self.entries.len());
         let mut max_end = 0u32;
         let mut error_count = 0usize;
         let mut warning_count = 0usize;
-        for diagnostic in &diagnostics {
+        for diagnostic in &self.entries {
             max_end = max_end.max(diagnostic.range.end.line);
             self.prefix_max_end.push(max_end);
             match diagnostic.severity {
@@ -91,7 +111,96 @@ impl DiagnosticsStore {
         }
         self.error_count = error_count;
         self.warning_count = warning_count;
+    }
+
+    pub(super) fn replace(&mut self, mut diagnostics: Vec<Diagnostic>) {
+        diagnostics.sort_by(|a, b| {
+            a.range
+                .start
+                .line
+                .cmp(&b.range.start.line)
+                .then_with(|| a.range.start.character.cmp(&b.range.start.character))
+                .then_with(|| severity_rank(a.severity).cmp(&severity_rank(b.severity)))
+        });
         self.entries = diagnostics;
+        self.rebuild_index();
+    }
+
+    /// Removes diagnostics overlapping `[start_line, old_end_line]`, shifts
+    /// diagnostics strictly after `old_end_line` to stay aligned with the edit,
+    /// and returns the removed diagnostics for undo/redo restoration.
+    pub(super) fn apply_line_edit(
+        &mut self,
+        start_line: u32,
+        old_end_line: u32,
+        new_end_line: u32,
+    ) -> Vec<Diagnostic> {
+        if self.entries.is_empty() {
+            return Vec::new();
+        }
+        let line_delta = i64::from(new_end_line) - i64::from(old_end_line);
+        let mut removed = Vec::new();
+        let mut changed = false;
+        let mut i = 0;
+        while i < self.entries.len() {
+            let d = &mut self.entries[i];
+            if d.range.start.line <= old_end_line && d.range.end.line >= start_line {
+                removed.push(self.entries.remove(i));
+                changed = true;
+                continue;
+            }
+            if d.range.start.line > old_end_line && line_delta != 0 {
+                let (Some(new_start), Some(new_end)) = (
+                    shift_line(d.range.start.line, line_delta),
+                    shift_line(d.range.end.line, line_delta),
+                ) else {
+                    removed.push(self.entries.remove(i));
+                    changed = true;
+                    continue;
+                };
+                d.range.start.line = new_start;
+                d.range.end.line = new_end;
+                changed = true;
+            }
+            i += 1;
+        }
+        if changed {
+            self.rebuild_index();
+        }
+        removed
+    }
+
+    /// Removes and returns diagnostics matching any entry in `targets`.
+    pub(super) fn take_matching(&mut self, targets: &[Diagnostic]) -> Vec<Diagnostic> {
+        if self.entries.is_empty() || targets.is_empty() {
+            return Vec::new();
+        }
+        let mut removed = Vec::new();
+        let mut i = 0;
+        while i < self.entries.len() {
+            if targets
+                .iter()
+                .any(|target| diagnostics_match(&self.entries[i], target))
+            {
+                removed.push(self.entries.remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        if !removed.is_empty() {
+            self.rebuild_index();
+        }
+        removed
+    }
+
+    /// Reinserts diagnostics previously removed by [`Self::take_matching`].
+    pub(super) fn restore(&mut self, diagnostics: Vec<Diagnostic>) {
+        if diagnostics.is_empty() {
+            return;
+        }
+        let mut entries = std::mem::take(&mut self.entries);
+        entries.extend(diagnostics);
+        self.replace(entries);
     }
 
     pub(super) fn clear(&mut self) {
@@ -219,25 +328,44 @@ impl DiagnosticsStore {
         &self,
         cursor_pos: LspPosition,
         direction: DiagnosticDirection,
+        filter: DiagnosticFilter,
     ) -> Option<LspPosition> {
         if self.entries.is_empty() {
             return None;
         }
         let cursor_key = (cursor_pos.line, cursor_pos.character);
         match direction {
-            DiagnosticDirection::Next => self
-                .entries
-                .iter()
-                .map(|d| d.range.start)
-                .find(|pos| (pos.line, pos.character) > cursor_key)
-                .or_else(|| self.entries.first().map(|d| d.range.start)),
-            DiagnosticDirection::Prev => self
-                .entries
-                .iter()
-                .rev()
-                .map(|d| d.range.start)
-                .find(|pos| (pos.line, pos.character) < cursor_key)
-                .or_else(|| self.entries.last().map(|d| d.range.start)),
+            DiagnosticDirection::Next => {
+                let mut positions = self
+                    .entries
+                    .iter()
+                    .filter(|d| filter.matches(d))
+                    .map(|d| d.range.start);
+                let first = positions.next()?;
+                if (first.line, first.character) > cursor_key {
+                    Some(first)
+                } else {
+                    positions
+                        .find(|pos| (pos.line, pos.character) > cursor_key)
+                        .or(Some(first))
+                }
+            }
+            DiagnosticDirection::Prev => {
+                let mut positions = self
+                    .entries
+                    .iter()
+                    .rev()
+                    .filter(|d| filter.matches(d))
+                    .map(|d| d.range.start);
+                let last = positions.next()?;
+                if (last.line, last.character) < cursor_key {
+                    Some(last)
+                } else {
+                    positions
+                        .find(|pos| (pos.line, pos.character) < cursor_key)
+                        .or(Some(last))
+                }
+            }
         }
     }
 }
@@ -390,11 +518,19 @@ mod tests {
     fn adjacent_position_wraps_next_and_prev_and_handles_empty() {
         let mut store = DiagnosticsStore::new();
         assert_eq!(
-            store.adjacent_position(LspPosition::new(0, 0), DiagnosticDirection::Next),
+            store.adjacent_position(
+                LspPosition::new(0, 0),
+                DiagnosticDirection::Next,
+                DiagnosticFilter::All,
+            ),
             None
         );
         assert_eq!(
-            store.adjacent_position(LspPosition::new(0, 0), DiagnosticDirection::Prev),
+            store.adjacent_position(
+                LspPosition::new(0, 0),
+                DiagnosticDirection::Prev,
+                DiagnosticFilter::All,
+            ),
             None
         );
 
@@ -404,24 +540,126 @@ mod tests {
         ]);
 
         assert_eq!(
-            store.adjacent_position(LspPosition::new(0, 0), DiagnosticDirection::Next),
+            store.adjacent_position(
+                LspPosition::new(0, 0),
+                DiagnosticDirection::Next,
+                DiagnosticFilter::All,
+            ),
             Some(LspPosition::new(1, 4))
         );
         assert_eq!(
-            store.adjacent_position(LspPosition::new(1, 4), DiagnosticDirection::Next),
+            store.adjacent_position(
+                LspPosition::new(1, 4),
+                DiagnosticDirection::Next,
+                DiagnosticFilter::All,
+            ),
             Some(LspPosition::new(3, 2))
         );
         assert_eq!(
-            store.adjacent_position(LspPosition::new(3, 2), DiagnosticDirection::Next),
+            store.adjacent_position(
+                LspPosition::new(3, 2),
+                DiagnosticDirection::Next,
+                DiagnosticFilter::All,
+            ),
             Some(LspPosition::new(1, 4))
         );
         assert_eq!(
-            store.adjacent_position(LspPosition::new(1, 4), DiagnosticDirection::Prev),
+            store.adjacent_position(
+                LspPosition::new(1, 4),
+                DiagnosticDirection::Prev,
+                DiagnosticFilter::All,
+            ),
             Some(LspPosition::new(3, 2))
         );
         assert_eq!(
-            store.adjacent_position(LspPosition::new(3, 2), DiagnosticDirection::Prev),
+            store.adjacent_position(
+                LspPosition::new(3, 2),
+                DiagnosticDirection::Prev,
+                DiagnosticFilter::All,
+            ),
             Some(LspPosition::new(1, 4))
+        );
+    }
+
+    #[test]
+    fn adjacent_position_errors_filter_skips_non_errors_and_includes_unspecified() {
+        let mut store = DiagnosticsStore::new();
+        store.replace(vec![
+            diag(0, 0, 0, 2, Some(DiagnosticSeverity::Warning), "warn-only"),
+            diag(2, 0, 2, 2, Some(DiagnosticSeverity::Hint), "hint-only"),
+        ]);
+        assert_eq!(
+            store.adjacent_position(
+                LspPosition::new(0, 0),
+                DiagnosticDirection::Next,
+                DiagnosticFilter::Errors,
+            ),
+            None
+        );
+        assert_eq!(
+            store.adjacent_position(
+                LspPosition::new(2, 0),
+                DiagnosticDirection::Prev,
+                DiagnosticFilter::Errors,
+            ),
+            None
+        );
+
+        store.replace(vec![
+            diag(0, 0, 0, 2, Some(DiagnosticSeverity::Warning), "warn-0"),
+            diag(1, 4, 1, 6, Some(DiagnosticSeverity::Error), "err-1"),
+            diag(2, 0, 2, 2, Some(DiagnosticSeverity::Information), "info-2"),
+            diag(3, 2, 3, 5, None, "unspecified-is-err-3"),
+            diag(4, 0, 4, 2, Some(DiagnosticSeverity::Hint), "hint-4"),
+        ]);
+
+        assert_eq!(
+            store.adjacent_position(
+                LspPosition::new(0, 0),
+                DiagnosticDirection::Next,
+                DiagnosticFilter::Errors,
+            ),
+            Some(LspPosition::new(1, 4))
+        );
+        assert_eq!(
+            store.adjacent_position(
+                LspPosition::new(1, 4),
+                DiagnosticDirection::Next,
+                DiagnosticFilter::Errors,
+            ),
+            Some(LspPosition::new(3, 2))
+        );
+        assert_eq!(
+            store.adjacent_position(
+                LspPosition::new(3, 2),
+                DiagnosticDirection::Next,
+                DiagnosticFilter::Errors,
+            ),
+            Some(LspPosition::new(1, 4))
+        );
+        assert_eq!(
+            store.adjacent_position(
+                LspPosition::new(4, 0),
+                DiagnosticDirection::Prev,
+                DiagnosticFilter::Errors,
+            ),
+            Some(LspPosition::new(3, 2))
+        );
+        assert_eq!(
+            store.adjacent_position(
+                LspPosition::new(3, 2),
+                DiagnosticDirection::Prev,
+                DiagnosticFilter::Errors,
+            ),
+            Some(LspPosition::new(1, 4))
+        );
+        assert_eq!(
+            store.adjacent_position(
+                LspPosition::new(1, 4),
+                DiagnosticDirection::Prev,
+                DiagnosticFilter::Errors,
+            ),
+            Some(LspPosition::new(3, 2))
         );
     }
 
@@ -437,5 +675,83 @@ mod tests {
         };
         assert_eq!(message_text(&string_diag), "plain");
         assert_eq!(message_text(&markup_diag), "**bold**");
+    }
+
+    #[test]
+    fn apply_line_edit_removes_overlapping_and_shifts_trailing_diagnostics() {
+        let mut store = DiagnosticsStore::new();
+        store.replace(vec![
+            diag(0, 0, 0, 2, Some(DiagnosticSeverity::Warning), "before"),
+            diag(1, 4, 2, 1, Some(DiagnosticSeverity::Error), "multiline"),
+            diag(4, 0, 4, 3, Some(DiagnosticSeverity::Error), "after-err"),
+            diag(6, 2, 6, 5, Some(DiagnosticSeverity::Warning), "after-warn"),
+        ]);
+        assert_eq!(store.counts(), (2, 2));
+
+        // Replace lines 1..=2 with a single line (delta = -1).
+        let removed_multiline = store.apply_line_edit(1, 2, 1);
+        assert_eq!(removed_multiline.len(), 1);
+        assert_eq!(message_text(&removed_multiline[0]), "multiline");
+        assert_eq!(store.counts(), (1, 2));
+        assert_eq!(store.line_severity(0), Some(DiagnosticSeverity::Warning));
+        assert_eq!(store.line_severity(1), None);
+        assert_eq!(store.line_severity(2), None);
+        assert_eq!(store.line_severity(3), Some(DiagnosticSeverity::Error));
+        assert_eq!(store.line_severity(5), Some(DiagnosticSeverity::Warning));
+
+        // Insert two newlines at line 3 (delta = +2): removes line 3, shifts line 5 -> 7.
+        let removed_after = store.apply_line_edit(3, 3, 5);
+        assert_eq!(removed_after.len(), 1);
+        assert_eq!(message_text(&removed_after[0]), "after-err");
+        assert_eq!(store.counts(), (0, 2));
+        assert_eq!(store.line_severity(3), None);
+        assert_eq!(store.line_severity(5), None);
+        assert_eq!(store.line_severity(7), Some(DiagnosticSeverity::Warning));
+
+        // Edit on an untouched line with no diagnostics after it is a no-op.
+        assert!(store.apply_line_edit(10, 10, 11).is_empty());
+        assert_eq!(store.counts(), (0, 2));
+    }
+
+    #[test]
+    fn remove_matching_clears_exact_diagnostics_and_updates_counts() {
+        let d_err = diag(1, 0, 1, 5, Some(DiagnosticSeverity::Error), "fixed error");
+        let d_warn = diag(1, 0, 1, 5, Some(DiagnosticSeverity::Warning), "other warn");
+        let d_keep = diag(3, 0, 3, 2, Some(DiagnosticSeverity::Error), "keep error");
+        let mut store = DiagnosticsStore::new();
+        store.replace(vec![d_err.clone(), d_warn, d_keep]);
+        assert_eq!(store.counts(), (2, 1));
+
+        assert_eq!(store.take_matching(&[d_err]).len(), 1);
+        assert_eq!(store.counts(), (1, 1));
+        assert_eq!(store.line_severity(1), Some(DiagnosticSeverity::Warning));
+        assert_eq!(store.line_severity(3), Some(DiagnosticSeverity::Error));
+
+        // Non-matching target returns empty and preserves remaining entries.
+        assert!(
+            store
+                .take_matching(&[diag(
+                    1,
+                    0,
+                    1,
+                    5,
+                    Some(DiagnosticSeverity::Warning),
+                    "different message"
+                )])
+                .is_empty()
+        );
+        assert_eq!(store.counts(), (1, 1));
+
+        // Restore puts diagnostics back sorted with accurate counts.
+        store.restore(vec![diag(
+            0,
+            0,
+            0,
+            1,
+            Some(DiagnosticSeverity::Error),
+            "restored",
+        )]);
+        assert_eq!(store.counts(), (2, 1));
+        assert_eq!(store.line_severity(0), Some(DiagnosticSeverity::Error));
     }
 }

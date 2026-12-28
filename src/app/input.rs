@@ -38,6 +38,8 @@ pub(super) enum EditorInputAction {
     YankLine,
     NextDiagnostic,
     PrevDiagnostic,
+    NextError,
+    PrevError,
     GotoLine { count: Option<usize> },
     Normal(NormalAction),
 }
@@ -67,8 +69,13 @@ fn pending_operator_hint(op: PendingOperator) -> (&'static str, Color) {
         PendingOperator::LeaderLsp => ("<Space>l ... (a) actions / (f) format", theme::YELLOW),
         PendingOperator::Delete => ("d ... (d) delete line", theme::YELLOW),
         PendingOperator::Yank => ("y ... (y) yank line", theme::YELLOW),
-        PendingOperator::NextBracket => ("] ... (d) next diagnostic", theme::YELLOW),
-        PendingOperator::PrevBracket => ("[ ... (d) previous diagnostic", theme::YELLOW),
+        PendingOperator::NextBracket => {
+            ("] ... (d) next diagnostic / (e) next error", theme::YELLOW)
+        }
+        PendingOperator::PrevBracket => (
+            "[ ... (d) previous diagnostic / (e) previous error",
+            theme::YELLOW,
+        ),
     }
 }
 
@@ -179,6 +186,16 @@ impl EditorInputParser {
                 if plain && ctx == OperatorContext::Normal =>
             {
                 EditorInputAction::PrevDiagnostic
+            }
+            (PendingOperator::NextBracket, KeyCode::Char('e'))
+                if plain && ctx == OperatorContext::Normal =>
+            {
+                EditorInputAction::NextError
+            }
+            (PendingOperator::PrevBracket, KeyCode::Char('e'))
+                if plain && ctx == OperatorContext::Normal =>
+            {
+                EditorInputAction::PrevError
             }
             (PendingOperator::Leader, KeyCode::Char('l')) if plain => {
                 self.pending_operator = Some(PendingOperator::LeaderLsp);
@@ -521,6 +538,34 @@ mod tests {
         assert_eq!(
             parser.feed(&key(KeyCode::Char('d')), OperatorContext::Normal),
             EditorInputAction::PrevDiagnostic
+        );
+
+        // ]e
+        assert_eq!(
+            parser.feed(&key(KeyCode::Char(']')), OperatorContext::Normal),
+            EditorInputAction::None
+        );
+        assert_eq!(
+            parser.pending_operator(),
+            Some(PendingOperator::NextBracket)
+        );
+        assert_eq!(
+            parser.feed(&key(KeyCode::Char('e')), OperatorContext::Normal),
+            EditorInputAction::NextError
+        );
+
+        // [e
+        assert_eq!(
+            parser.feed(&key(KeyCode::Char('[')), OperatorContext::Normal),
+            EditorInputAction::None
+        );
+        assert_eq!(
+            parser.pending_operator(),
+            Some(PendingOperator::PrevBracket)
+        );
+        assert_eq!(
+            parser.feed(&key(KeyCode::Char('e')), OperatorContext::Normal),
+            EditorInputAction::PrevError
         );
 
         // K and Shift+k request hover in Normal mode.

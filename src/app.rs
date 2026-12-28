@@ -36,7 +36,7 @@ use completion::{
     CompletionEditOutcome, CompletionListKeyOutcome, CompletionReceiveOutcome,
     CompletionResolvePlan, CompletionTriggerSource,
 };
-use diagnostics::DiagnosticDirection;
+use diagnostics::{DiagnosticDirection, DiagnosticFilter};
 use document::{ApplyEditsOutcome, ByteEdit, CursorPlacement, DocumentEditDelta, EditorDocument};
 use explorer::FileExplorer;
 use init_screen::InitScreenState;
