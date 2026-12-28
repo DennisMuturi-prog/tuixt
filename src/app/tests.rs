@@ -11,6 +11,7 @@ use ratatui::style::Color;
 
 use super::completion::CompletionSession;
 use super::document::file_path_to_uri;
+use super::input::PendingOperator;
 use super::*;
 use crate::{
     lsp::{LspProgressKind, ToLspMessage},
@@ -579,22 +580,22 @@ fn leader_key_triggers_code_actions_and_formatting_and_cancels() {
     // Unrelated key after <Space> cancels cleanly
     press_key(&mut app, KeyCode::Char(' '));
     assert_eq!(
-        app.active_document().pending_operator,
+        app.active_document().input.pending_operator(),
         Some(PendingOperator::Leader)
     );
     press_key(&mut app, KeyCode::Char('x'));
-    assert_eq!(app.active_document().pending_operator, None);
+    assert_eq!(app.active_document().input.pending_operator(), None);
     assert!(lsp_rx.try_recv().is_err());
 
     // <Space>la sends textDocument/codeAction with the diagnostic on line 1
     press_key(&mut app, KeyCode::Char(' '));
     press_key(&mut app, KeyCode::Char('l'));
     assert_eq!(
-        app.active_document().pending_operator,
+        app.active_document().input.pending_operator(),
         Some(PendingOperator::LeaderLsp)
     );
     press_key(&mut app, KeyCode::Char('a'));
-    assert_eq!(app.active_document().pending_operator, None);
+    assert_eq!(app.active_document().input.pending_operator(), None);
     assert!(app.active_document().code_actions.pending_kind().is_some());
     match lsp_rx.try_recv().unwrap() {
         ToLspMessage::Request {
@@ -2088,11 +2089,11 @@ fn goto_definition_and_hover_requests_and_handlers() {
     // gd sends textDocument/definition at the cursor.
     press_key(&mut app, KeyCode::Char('g'));
     assert_eq!(
-        app.active_document().pending_operator,
+        app.active_document().input.pending_operator(),
         Some(PendingOperator::Goto)
     );
     press_key(&mut app, KeyCode::Char('d'));
-    assert_eq!(app.active_document().pending_operator, None);
+    assert_eq!(app.active_document().input.pending_operator(), None);
     match lsp_rx.try_recv().unwrap() {
         ToLspMessage::Request {
             method,

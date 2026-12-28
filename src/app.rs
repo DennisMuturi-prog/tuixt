@@ -37,6 +37,7 @@ use diagnostics::DiagnosticDirection;
 use document::{ApplyEditsOutcome, ByteEdit, CursorPlacement, DocumentEditDelta, EditorDocument};
 use explorer::FileExplorer;
 use init_screen::InitScreenState;
+use input::{EditorInputAction, EditorInputParser, OperatorContext};
 pub use layout::{EDITOR_CHROME_ROWS, MIN_TERMINAL_SIZE};
 use layout::{EditorLayout, ExplorerVisibility, INIT_MIN_CONTENT_WIDTH, explorer_width_for};
 use lsp_coordinator::{LspCoordinator, LspEventOutcome, SessionTransition};
@@ -50,7 +51,7 @@ use crate::{
     scheduler::{EventRedrawKind, EventScheduler},
     surface::{FloatingPane, PaneKeyOutcome},
     theme,
-    view::{Motion, NormalAction, NormalKeyParser, SearchInput, SearchInputOutcome, Viewport},
+    view::{Motion, NormalAction, SearchInput, SearchInputOutcome, Viewport},
 };
 
 const SPACES_POOL: &str = "                                                                                                                                                                                                                                                                ";
@@ -230,35 +231,6 @@ impl LeaderToggle {
             return Some(false);
         }
         None
-    }
-}
-
-#[derive(Default)]
-pub(super) struct EditorKeyParser {
-    inner: NormalKeyParser,
-    goto_count: Option<usize>,
-}
-
-impl EditorKeyParser {
-    pub(super) fn clear(&mut self) {
-        self.inner.clear();
-        self.goto_count = None;
-    }
-
-    pub(super) fn has_pending_find(&self) -> bool {
-        self.inner.has_pending_find()
-    }
-
-    pub(super) fn stash_goto_count(&mut self) {
-        self.goto_count = self.inner.take_pending_count();
-    }
-
-    pub(super) fn take_goto_count(&mut self) -> Option<usize> {
-        self.goto_count.take()
-    }
-
-    pub(super) fn feed(&mut self, key: &KeyEvent) -> NormalAction {
-        self.inner.feed(key)
     }
 }
 
@@ -738,17 +710,6 @@ fn sanitize_single_line_paste(pasted: &str) -> String {
     pasted.chars().filter(|c| !c.is_control()).collect()
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PendingOperator {
-    Delete,
-    Yank,
-    NextBracket,
-    PrevBracket,
-    Leader,
-    LeaderLsp,
-    Goto,
-}
-
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 enum Mode {
     #[default]
@@ -774,6 +735,7 @@ mod document;
 mod editing;
 mod explorer;
 mod init_screen;
+mod input;
 mod layout;
 mod lsp_client;
 mod lsp_coordinator;

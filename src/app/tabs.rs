@@ -106,10 +106,9 @@ impl App {
             doc.code_actions.close();
             doc.formatting_pending_version = None;
             doc.lsp_status_message = None;
-            doc.pending_operator = None;
             doc.hover_popup = None;
             doc.help_popup = None;
-            doc.keymap.clear();
+            doc.input.clear();
             doc.search_input = None;
         }
         self.lsp.cancel_auto_cancel_kinds();

@@ -2,7 +2,7 @@ use std::{io, ops::Range, path::Path};
 
 use gen_lsp_types::{CompletionItemTextEdit, CompletionTriggerKind};
 
-use super::*;
+use super::{input::has_ctrl_or_alt, *};
 use crate::text::SearchDirection;
 
 /// Maximum visible rows in completion and code-action popups.
@@ -18,17 +18,6 @@ const INDENT_UNIT_SPACES: &str = "    ";
 enum FloatingPaneKind {
     Help,
     Hover,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum OperatorContext {
-    Normal,
-    Visual,
-}
-
-fn has_ctrl_or_alt(key: &event::KeyEvent) -> bool {
-    key.modifiers
-        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
 }
 
 fn search_direction_from_forward(forward: bool) -> SearchDirection {
@@ -376,13 +365,13 @@ impl App {
 
     fn clear_visual_mode(&mut self) {
         self.active_viewport_mut().clear_visual_anchor();
-        self.active_document_mut().keymap.clear();
+        self.active_document_mut().input.clear();
         self.active_document_mut().mode = Mode::Normal;
     }
 
     fn exit_visual_mode(&mut self) {
         self.active_viewport_mut().clear_visual_anchor();
-        self.active_document_mut().keymap.clear();
+        self.active_document_mut().input.clear();
         self.enter_normal_mode();
     }
 
@@ -444,13 +433,6 @@ impl App {
         }
     }
 
-    fn is_hover_key(key: &event::KeyEvent) -> bool {
-        !has_ctrl_or_alt(key)
-            && (matches!(key.code, KeyCode::Char('K'))
-                || (matches!(key.code, KeyCode::Char('k'))
-                    && key.modifiers.contains(KeyModifiers::SHIFT)))
-    }
-
     pub(super) fn handle_key_event(&mut self, key: event::KeyEvent) {
         if key.kind == event::KeyEventKind::Release {
             return;
@@ -470,7 +452,7 @@ impl App {
                     .hover_popup
                     .as_ref()
                     .is_some_and(|pane| pane.search_prompt().is_none());
-                if not_searching && Self::is_hover_key(&key) {
+                if not_searching && input::is_hover_key(&key) {
                     self.active_document_mut().hover_popup = None;
                 } else {
                     self.handle_floating_pane_key(&key, FloatingPaneKind::Hover);
@@ -518,85 +500,6 @@ impl App {
         }
     }
 
-    fn handle_pending_operator(
-        &mut self,
-        op: PendingOperator,
-        key: &event::KeyEvent,
-        ctx: OperatorContext,
-    ) {
-        let plain = !has_ctrl_or_alt(key);
-        let goto_line = if op == PendingOperator::Goto {
-            self.active_document_mut().keymap.take_goto_count()
-        } else {
-            None
-        };
-        match (op, key.code) {
-            (PendingOperator::Delete, KeyCode::Char('d'))
-                if plain && ctx == OperatorContext::Normal =>
-            {
-                self.delete_current_line();
-            }
-            (PendingOperator::Yank, KeyCode::Char('y'))
-                if plain && ctx == OperatorContext::Normal =>
-            {
-                self.yank_current_line();
-            }
-            (PendingOperator::NextBracket, KeyCode::Char('d'))
-                if plain && ctx == OperatorContext::Normal =>
-            {
-                self.jump_to_diagnostic(DiagnosticDirection::Next);
-            }
-            (PendingOperator::PrevBracket, KeyCode::Char('d'))
-                if plain && ctx == OperatorContext::Normal =>
-            {
-                self.jump_to_diagnostic(DiagnosticDirection::Prev);
-            }
-            (PendingOperator::Leader, KeyCode::Char('l')) if plain => {
-                self.active_document_mut().pending_operator = Some(PendingOperator::LeaderLsp);
-            }
-            (PendingOperator::Leader, KeyCode::Char('e')) if plain => {
-                if ctx == OperatorContext::Visual {
-                    self.clear_visual_mode();
-                }
-                self.open_file_explorer();
-            }
-            (PendingOperator::Leader, KeyCode::Char('c')) if plain => {
-                self.request_close_current_tab();
-            }
-            (PendingOperator::LeaderLsp, KeyCode::Char('a')) if plain => {
-                self.request_code_actions();
-            }
-            (PendingOperator::LeaderLsp, KeyCode::Char('f')) if plain => {
-                self.request_formatting();
-                if ctx == OperatorContext::Visual {
-                    self.exit_visual_mode();
-                }
-            }
-            (PendingOperator::Goto, KeyCode::Char('d')) if plain => {
-                self.request_definition();
-                if ctx == OperatorContext::Visual {
-                    self.exit_visual_mode();
-                }
-            }
-            (PendingOperator::Goto, KeyCode::Char('g')) if key.modifiers.is_empty() => {
-                self.apply_editor_motion(Motion::DocumentStart(goto_line), 1);
-            }
-            (PendingOperator::Goto, KeyCode::Char('t')) if plain => {
-                if ctx == OperatorContext::Visual {
-                    self.clear_visual_mode();
-                }
-                self.next_tab();
-            }
-            (PendingOperator::Goto, KeyCode::Char('T')) if plain => {
-                if ctx == OperatorContext::Visual {
-                    self.clear_visual_mode();
-                }
-                self.prev_tab();
-            }
-            _ => {}
-        }
-    }
-
     fn step_normal_or_visual_keymap(
         &mut self,
         key: &event::KeyEvent,
@@ -607,27 +510,77 @@ impl App {
             return None;
         }
         self.active_document_mut().lsp_status_message = None;
-        if let Some(op) = self.active_document_mut().pending_operator.take() {
-            self.handle_pending_operator(op, key, ctx);
-            return None;
+        match self.active_document_mut().input.feed(key, ctx) {
+            EditorInputAction::None => None,
+            EditorInputAction::RequestHover => {
+                self.request_hover();
+                None
+            }
+            EditorInputAction::ToggleExplorer => {
+                if ctx == OperatorContext::Visual {
+                    self.clear_visual_mode();
+                }
+                self.open_file_explorer();
+                None
+            }
+            EditorInputAction::RequestCodeActions => {
+                self.request_code_actions();
+                None
+            }
+            EditorInputAction::RequestFormatting => {
+                self.request_formatting();
+                if ctx == OperatorContext::Visual {
+                    self.exit_visual_mode();
+                }
+                None
+            }
+            EditorInputAction::CloseTab => {
+                self.request_close_current_tab();
+                None
+            }
+            EditorInputAction::GotoDefinition => {
+                self.request_definition();
+                if ctx == OperatorContext::Visual {
+                    self.exit_visual_mode();
+                }
+                None
+            }
+            EditorInputAction::NextTab => {
+                if ctx == OperatorContext::Visual {
+                    self.clear_visual_mode();
+                }
+                self.next_tab();
+                None
+            }
+            EditorInputAction::PrevTab => {
+                if ctx == OperatorContext::Visual {
+                    self.clear_visual_mode();
+                }
+                self.prev_tab();
+                None
+            }
+            EditorInputAction::DeleteLine => {
+                self.delete_current_line();
+                None
+            }
+            EditorInputAction::YankLine => {
+                self.yank_current_line();
+                None
+            }
+            EditorInputAction::NextDiagnostic => {
+                self.jump_to_diagnostic(DiagnosticDirection::Next);
+                None
+            }
+            EditorInputAction::PrevDiagnostic => {
+                self.jump_to_diagnostic(DiagnosticDirection::Prev);
+                None
+            }
+            EditorInputAction::GotoLine { count } => {
+                self.apply_editor_motion(Motion::DocumentStart(count), 1);
+                None
+            }
+            EditorInputAction::Normal(action) => Some(action),
         }
-        let pending_find = self.active_document().keymap.has_pending_find();
-        if !pending_find && key.modifiers.is_empty() && key.code == KeyCode::Char(' ') {
-            self.active_document_mut().keymap.clear();
-            self.active_document_mut().pending_operator = Some(PendingOperator::Leader);
-            return None;
-        }
-        if !pending_find && key.modifiers.is_empty() && key.code == KeyCode::Char('g') {
-            self.active_document_mut().keymap.stash_goto_count();
-            self.active_document_mut().pending_operator = Some(PendingOperator::Goto);
-            return None;
-        }
-        if ctx == OperatorContext::Normal && !pending_find && Self::is_hover_key(key) {
-            self.active_document_mut().keymap.clear();
-            self.request_hover();
-            return None;
-        }
-        Some(self.active_document_mut().keymap.feed(key))
     }
 
     fn handle_normal_mode_key(&mut self, key: event::KeyEvent) {
@@ -641,9 +594,6 @@ impl App {
             NormalAction::ToggleVisual => {
                 self.enter_visual_mode();
             }
-            NormalAction::Yank => {
-                self.active_document_mut().pending_operator = Some(PendingOperator::Yank);
-            }
             NormalAction::SearchStart { forward } => {
                 self.active_document_mut().search_input = Some(SearchInput::new(forward));
             }
@@ -655,10 +605,7 @@ impl App {
                     self.active_document_mut().search_query = Some(query);
                 }
             }
-            NormalAction::Cancel => {
-                self.active_document_mut().pending_operator = None;
-            }
-            NormalAction::Pending => {}
+            NormalAction::Yank | NormalAction::Cancel | NormalAction::Pending => {}
             NormalAction::Unhandled => match key.code {
                 KeyCode::Char('r') if key.modifiers == KeyModifiers::CONTROL => {
                     self.redo();
@@ -681,17 +628,6 @@ impl App {
                     let (viewport, tree) = doc.viewport_and_tree_mut();
                     viewport.step_append_right(tree);
                     doc.mode = Mode::Insert;
-                }
-                KeyCode::Char('d') => {
-                    self.active_document_mut().pending_operator = Some(PendingOperator::Delete);
-                }
-                KeyCode::Char(']') => {
-                    self.active_document_mut().pending_operator =
-                        Some(PendingOperator::NextBracket);
-                }
-                KeyCode::Char('[') => {
-                    self.active_document_mut().pending_operator =
-                        Some(PendingOperator::PrevBracket);
                 }
                 KeyCode::Char('u') => {
                     self.undo();
@@ -1930,26 +1866,26 @@ mod tests {
         // `f ` must find the space (col 3), not enter PendingOperator::Leader.
         press(&mut app, KeyCode::Char('f'));
         press(&mut app, KeyCode::Char(' '));
-        assert!(app.active_document().pending_operator.is_none());
+        assert!(app.active_document().input.pending_operator().is_none());
         assert_eq!(app.active_viewport().cursor_index(), 3);
 
         // `fg` must find `'g'` (col 4), not enter PendingOperator::Goto.
         press(&mut app, KeyCode::Char('f'));
         press(&mut app, KeyCode::Char('g'));
-        assert!(app.active_document().pending_operator.is_none());
+        assert!(app.active_document().input.pending_operator().is_none());
         assert_eq!(app.active_viewport().cursor_index(), 4);
 
         // `fK` must find `'K'` (col 10), not trigger hover.
         press(&mut app, KeyCode::Char('f'));
         press(&mut app, KeyCode::Char('K'));
-        assert!(app.active_document().pending_operator.is_none());
+        assert!(app.active_document().input.pending_operator().is_none());
         assert_eq!(app.active_viewport().cursor_index(), 10);
 
         // `Ctrl+g` and `Alt+g` must NOT enter PendingOperator::Goto.
         press_mod(&mut app, KeyCode::Char('g'), KeyModifiers::CONTROL);
-        assert!(app.active_document().pending_operator.is_none());
+        assert!(app.active_document().input.pending_operator().is_none());
         press_mod(&mut app, KeyCode::Char('g'), KeyModifiers::ALT);
-        assert!(app.active_document().pending_operator.is_none());
+        assert!(app.active_document().input.pending_operator().is_none());
 
         // `5gg` jumps to 1-based line 5 (0-based line 4) and consumes the count.
         press(&mut app, KeyCode::Char('5'));
@@ -1964,7 +1900,7 @@ mod tests {
         // Unhandled `gx` clears pending_g so a later `gg` works cleanly.
         press(&mut app, KeyCode::Char('g'));
         press(&mut app, KeyCode::Char('x'));
-        assert!(app.active_document().pending_operator.is_none());
+        assert!(app.active_document().input.pending_operator().is_none());
         press(&mut app, KeyCode::Char('g'));
         press(&mut app, KeyCode::Char('g'));
         assert_eq!(app.active_document().current_hard_line(), 0);
@@ -2161,13 +2097,13 @@ mod tests {
         press(&mut app, KeyCode::Char('f'));
         press(&mut app, KeyCode::Char(' '));
         assert_eq!(app.active_viewport().cursor_index(), 2);
-        assert!(app.active_document().pending_operator.is_none());
+        assert!(app.active_document().input.pending_operator().is_none());
 
         // `fg` finds 'g' instead of entering Goto.
         press(&mut app, KeyCode::Char('f'));
         press(&mut app, KeyCode::Char('g'));
         assert_eq!(app.active_viewport().cursor_index(), 3);
-        assert!(app.active_document().pending_operator.is_none());
+        assert!(app.active_document().input.pending_operator().is_none());
 
         // `fK` finds 'K' instead of triggering hover.
         press(&mut app, KeyCode::Char('f'));
@@ -2179,8 +2115,8 @@ mod tests {
         press(&mut app, KeyCode::Char('3'));
         press(&mut app, KeyCode::Char('g'));
         assert_eq!(
-            app.active_document().pending_operator,
-            Some(PendingOperator::Goto)
+            app.active_document().input.pending_operator(),
+            Some(input::PendingOperator::Goto)
         );
         press(&mut app, KeyCode::Char('g'));
         assert_eq!(app.active_document().current_hard_line(), 2);

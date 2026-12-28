@@ -48,24 +48,6 @@ struct ConfirmDialog<'a> {
     accent: Color,
 }
 
-fn pending_operator_hint(op: PendingOperator) -> (&'static str, Color) {
-    match op {
-        PendingOperator::Leader => (
-            "<Space> ... (e) explorer / (l) lsp / (c) close tab",
-            theme::YELLOW,
-        ),
-        PendingOperator::Goto => (
-            "g ... (d) definition / (t) next tab / (T) previous tab",
-            theme::YELLOW,
-        ),
-        PendingOperator::LeaderLsp => ("<Space>l ... (a) actions / (f) format", theme::YELLOW),
-        PendingOperator::Delete => ("d ... (d) delete line", theme::YELLOW),
-        PendingOperator::Yank => ("y ... (y) yank line", theme::YELLOW),
-        PendingOperator::NextBracket => ("] ... (d) next diagnostic", theme::YELLOW),
-        PendingOperator::PrevBracket => ("[ ... (d) previous diagnostic", theme::YELLOW),
-    }
-}
-
 /// Computes the number of visual rows `text` occupies when word-wrapped to
 /// `max_width` terminal columns (matching `Paragraph::wrap(Wrap { trim: false })`).
 fn wrapped_line_count(text: &str, max_width: usize) -> usize {
@@ -937,22 +919,16 @@ impl App {
             }
             FocusTarget::ModeExiting => ("(y) save & quit / (n/q) quit", theme::RED),
             FocusTarget::Editor => match self.active_document().mode {
-                Mode::Normal => match self.active_document().pending_operator {
-                    Some(op) => pending_operator_hint(op),
-                    None => (
-                        "(i) insert / (v) visual / (<Space>e) files / (gt) tabs / (C-s) save",
-                        theme::ACCENT,
-                    ),
-                },
+                Mode::Normal => self.active_document().input.pending_hint().unwrap_or((
+                    "(i) insert / (v) visual / (<Space>e) files / (gt) tabs / (C-s) save",
+                    theme::ACCENT,
+                )),
                 Mode::Insert => ("(Esc) normal / (Ctrl+Space) complete", theme::GREEN),
                 Mode::Exiting => ("(y) save & quit / (n/q) quit", theme::RED),
-                Mode::Visual => match self.active_document().pending_operator {
-                    Some(op) => pending_operator_hint(op),
-                    None => (
-                        "(d) delete / (y) yank / (c) change / (<Space>l) lsp / (Esc) normal",
-                        theme::PURPLE,
-                    ),
-                },
+                Mode::Visual => self.active_document().input.pending_hint().unwrap_or((
+                    "(d) delete / (y) yank / (c) change / (<Space>l) lsp / (Esc) normal",
+                    theme::PURPLE,
+                )),
             },
             FocusTarget::InitInput | FocusTarget::InitMenu => {
                 return;

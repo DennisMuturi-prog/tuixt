@@ -15,7 +15,7 @@ use crate::{
 };
 
 use super::{
-    DocLinesCache, EditorKeyParser, Mode, PendingOperator, code_actions::CodeActionMenu,
+    DocLinesCache, EditorInputParser, Mode, code_actions::CodeActionMenu,
     completion::CompletionSession, diagnostics::DiagnosticsStore,
 };
 
@@ -94,10 +94,9 @@ pub(super) struct EditorDocument {
     pub(super) viewport: Viewport,
     pub(super) yank_buffer: String,
     pub(super) yank_is_linewise: bool,
-    pub(super) pending_operator: Option<PendingOperator>,
     pub(super) hover_popup: Option<FloatingPane>,
     pub(super) help_popup: Option<FloatingPane>,
-    pub(super) keymap: EditorKeyParser,
+    pub(super) input: EditorInputParser,
     pub(super) search_query: Option<String>,
     pub(super) search_direction_forward: bool,
     pub(super) search_input: Option<SearchInput>,
@@ -134,10 +133,9 @@ impl EditorDocument {
             viewport,
             yank_buffer: String::new(),
             yank_is_linewise: false,
-            pending_operator: None,
             hover_popup: None,
             help_popup: None,
-            keymap: EditorKeyParser::default(),
+            input: EditorInputParser::new(),
             search_query: None,
             search_direction_forward: true,
             search_input: None,
