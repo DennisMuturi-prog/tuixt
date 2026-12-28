@@ -5,12 +5,12 @@ use tree_sitter::Point;
 use unicode_truncate::UnicodeTruncateStr;
 
 use crate::{
-    buffer::{Buffer, BufferId},
+    buffer::{Buffer, BufferId, Editable},
     lsp::path_to_uri,
     piece_tree::{MAX_UNDO_HISTORY, PieceTree},
     render::IndexedStyleLayer,
     surface::FloatingPane,
-    syntax::{SyntaxEdit, SyntaxHighlighter, SyntaxWindow},
+    syntax::{SyntaxEdit, SyntaxHighlighter},
     view::{CursorMode, SearchInput, TopVisibleLine, Viewport},
 };
 
@@ -32,11 +32,186 @@ struct UndoRedoState {
     edit: SyntaxEdit,
 }
 
+#[derive(Debug)]
+pub(super) struct OpenLspDocument {
+    uri: Uri,
+    version: i32,
+    formatting_pending_version: Option<i32>,
+}
+
+impl OpenLspDocument {
+    #[must_use]
+    pub(super) fn uri(&self) -> &Uri {
+        &self.uri
+    }
+
+    #[must_use]
+    pub(super) fn version(&self) -> i32 {
+        self.version
+    }
+
+    #[must_use]
+    pub(super) fn next_version(&self) -> i32 {
+        self.version + 1
+    }
+
+    pub(super) fn set_version(&mut self, version: i32) {
+        self.version = version;
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(super) fn formatting_pending_version(&self) -> Option<i32> {
+        self.formatting_pending_version
+    }
+
+    pub(super) fn set_formatting_pending(&mut self, version: i32) {
+        self.formatting_pending_version = Some(version);
+    }
+
+    pub(super) fn take_formatting_pending(&mut self) -> Option<i32> {
+        self.formatting_pending_version.take()
+    }
+
+    pub(super) fn clear_formatting_pending(&mut self) {
+        self.formatting_pending_version = None;
+    }
+}
+
+#[derive(Debug)]
+pub(super) enum DocumentLspState {
+    NoUri,
+    Closed { uri: Uri, version: i32 },
+    Open(OpenLspDocument),
+}
+
+impl DocumentLspState {
+    #[must_use]
+    pub(super) fn from_file_path(file_path: &str) -> Self {
+        match file_path_to_uri(file_path) {
+            Some(uri) => Self::Closed { uri, version: 0 },
+            None => Self::NoUri,
+        }
+    }
+
+    #[must_use]
+    pub(super) fn uri(&self) -> Option<&Uri> {
+        match self {
+            Self::NoUri => None,
+            Self::Closed { uri, .. } => Some(uri),
+            Self::Open(open) => Some(&open.uri),
+        }
+    }
+
+    #[must_use]
+    pub(super) fn version(&self) -> i32 {
+        match self {
+            Self::NoUri => 0,
+            Self::Closed { version, .. } => *version,
+            Self::Open(open) => open.version,
+        }
+    }
+
+    #[must_use]
+    pub(super) fn is_open(&self) -> bool {
+        matches!(self, Self::Open(_))
+    }
+
+    #[must_use]
+    pub(super) fn as_open(&self) -> Option<&OpenLspDocument> {
+        match self {
+            Self::Open(open) => Some(open),
+            Self::NoUri | Self::Closed { .. } => None,
+        }
+    }
+
+    pub(super) fn as_open_mut(&mut self) -> Option<&mut OpenLspDocument> {
+        match self {
+            Self::Open(open) => Some(open),
+            Self::NoUri | Self::Closed { .. } => None,
+        }
+    }
+
+    #[must_use]
+    pub(super) fn open_params(&self) -> Option<(&Uri, i32)> {
+        match self {
+            Self::Closed { uri, version } => Some((uri, *version)),
+            Self::NoUri | Self::Open(_) => None,
+        }
+    }
+
+    pub(super) fn mark_opened(&mut self) {
+        match std::mem::replace(self, Self::NoUri) {
+            Self::Closed { uri, version } => {
+                *self = Self::Open(OpenLspDocument {
+                    uri,
+                    version,
+                    formatting_pending_version: None,
+                });
+            }
+            other => *self = other,
+        }
+    }
+
+    pub(super) fn mark_closed(&mut self) -> Option<Uri> {
+        match std::mem::replace(self, Self::NoUri) {
+            Self::Open(open) => {
+                let closed_uri = open.uri.clone();
+                *self = Self::Closed {
+                    uri: open.uri,
+                    version: open.version,
+                };
+                Some(closed_uri)
+            }
+            other => {
+                *self = other;
+                None
+            }
+        }
+    }
+
+    pub(super) fn clear_formatting_pending(&mut self) {
+        if let Some(open) = self.as_open_mut() {
+            open.clear_formatting_pending();
+        }
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(super) fn formatting_pending_version(&self) -> Option<i32> {
+        self.as_open()
+            .and_then(OpenLspDocument::formatting_pending_version)
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_open_for_test(&mut self, uri: Uri, version: i32) {
+        *self = Self::Open(OpenLspDocument {
+            uri,
+            version,
+            formatting_pending_version: None,
+        });
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_closed_for_test(&mut self, uri: Uri, version: i32) {
+        *self = Self::Closed { uri, version };
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_version_for_test(&mut self, version: i32) {
+        match self {
+            Self::Closed { version: v, .. } => *v = version,
+            Self::Open(open) => open.version = version,
+            Self::NoUri => panic!("cannot set version on NoUri document"),
+        }
+    }
+}
+
 /// Delta describing an edit committed to an [`EditorDocument`] for optional
 /// language-server synchronization.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum DocumentEditDelta {
-    /// Pre-edit UTF-16 range and replacement text (emitted when `document_opened` is true).
+    /// Pre-edit UTF-16 range and replacement text (emitted when `lsp.is_open()` is true).
     Incremental {
         start: LspPosition,
         end: LspPosition,
@@ -86,7 +261,7 @@ fn byte_offset_to_ts_point(tree: &PieceTree, byte_offset: usize) -> Point {
 /// [`EditorDocument::undo`], and [`EditorDocument::redo`], keeping the piece
 /// tree, dirty flag, undo/redo stacks, viewport, and syntax tree in lockstep.
 pub(super) struct EditorDocument {
-    buffer: Buffer,
+    buffer: Buffer<Editable>,
     undo_states: VecDeque<UndoRedoState>,
     redo_states: VecDeque<UndoRedoState>,
     syntax: Option<SyntaxHighlighter>,
@@ -102,19 +277,16 @@ pub(super) struct EditorDocument {
     pub(super) search_input: Option<SearchInput>,
     pub(super) doc_lines_cache: Option<DocLinesCache>,
     pub(super) file_path: String,
-    pub(super) document_uri: Option<Uri>,
-    pub(super) document_version: i32,
-    pub(super) document_opened: bool,
+    pub(super) lsp: DocumentLspState,
     pub(super) completion: CompletionSession,
     pub(super) code_actions: CodeActionMenu,
-    pub(super) formatting_pending_version: Option<i32>,
     pub(super) lsp_status_message: Option<(String, MessageType)>,
     pub(super) diagnostics: DiagnosticsStore,
 }
 
 impl EditorDocument {
     pub(super) fn new(
-        buffer: Buffer,
+        buffer: Buffer<Editable>,
         initial_content: &str,
         window_width: usize,
         window_height: usize,
@@ -123,7 +295,7 @@ impl EditorDocument {
     ) -> Self {
         let viewport = Viewport::new(window_width, window_height, wrap);
         let syntax = SyntaxHighlighter::for_path(&file_path, initial_content);
-        let document_uri = file_path_to_uri(&file_path);
+        let lsp = DocumentLspState::from_file_path(&file_path);
         let mut doc = Self {
             buffer,
             undo_states: VecDeque::with_capacity(100),
@@ -141,12 +313,9 @@ impl EditorDocument {
             search_input: None,
             doc_lines_cache: None,
             file_path,
-            document_uri,
-            document_version: 0,
-            document_opened: false,
+            lsp,
             completion: CompletionSession::new(),
             code_actions: CodeActionMenu::new(),
-            formatting_pending_version: None,
             lsp_status_message: None,
             diagnostics: DiagnosticsStore::new(),
         };
@@ -280,21 +449,6 @@ impl EditorDocument {
         }
     }
 
-    pub(super) fn ensure_syntax_window_for_viewport(&mut self) {
-        if self
-            .syntax
-            .as_ref()
-            .is_none_or(|s| s.window() == SyntaxWindow::FullDocument)
-        {
-            return;
-        }
-        let visible_start = self.visible_start_byte();
-        let query_range = self.query_range(visible_start);
-        if let Some(ref mut syntax) = self.syntax {
-            syntax.ensure_window_for_range(self.buffer.text(), query_range);
-        }
-    }
-
     pub(super) fn is_cursor_in_comment_or_string(&mut self) -> bool {
         let Some(ref mut syntax) = self.syntax else {
             return false;
@@ -304,23 +458,23 @@ impl EditorDocument {
     }
 
     #[must_use]
-    pub(super) fn highlight_visible(
-        &self,
+    pub(super) fn highlight_visible_prepared(
+        &mut self,
         query_range: Range<usize>,
     ) -> Option<Rc<IndexedStyleLayer>> {
-        self.syntax
-            .as_ref()
-            .map(|syntax| syntax.highlight_range(self.buffer.text(), query_range))
+        let syntax = self.syntax.as_mut()?;
+        let text = self.buffer.text();
+        Some(syntax.prepare_window(text, query_range).highlight(text))
     }
 
     /// Inserts `new_content` at byte `offset` (clamped to the end of the buffer).
     ///
-    /// Returns an incremental [`DocumentEditDelta`] when `document_opened` is true.
+    /// Returns an incremental [`DocumentEditDelta`] when `lsp.is_open()` is true.
     pub(super) fn insert(&mut self, offset: usize, new_content: &str) -> Option<DocumentEditDelta> {
         if new_content.is_empty() {
             return None;
         }
-        let lsp_opened = self.document_opened;
+        let lsp_opened = self.lsp.is_open();
         let (offset, start_pos, start_position) = {
             let tree = self.buffer.tree();
             let offset = offset.min(tree.get_tree_len());
@@ -363,7 +517,7 @@ impl EditorDocument {
         let previous_lf_count = self.buffer.tree().get_line_feed_count();
         self.buffer
             .insert_text(offset, new_content)
-            .expect("editor buffer must be modifiable");
+            .expect("offset clamped to buffer length");
         let current_lf_count = self.buffer.tree().get_line_feed_count();
         let new_hard_lines_added = current_lf_count - previous_lf_count;
         self.viewport.sync_after_insertion(
@@ -381,14 +535,14 @@ impl EditorDocument {
 
     /// Deletes up to `length` bytes starting at byte `offset`.
     ///
-    /// Returns an incremental [`DocumentEditDelta`] when `document_opened` is true.
+    /// Returns an incremental [`DocumentEditDelta`] when `lsp.is_open()` is true.
     pub(super) fn delete(&mut self, offset: usize, length: usize) -> Option<DocumentEditDelta> {
         let tree_len = self.buffer.tree().get_tree_len();
         if length == 0 || offset >= tree_len {
             return None;
         }
         let length = length.min(tree_len - offset);
-        let lsp_opened = self.document_opened;
+        let lsp_opened = self.lsp.is_open();
         let (start_pos, end_pos, start_position, old_end_position) = {
             let tree = self.buffer.tree();
             let (s_line, s_line_start) = tree.get_line_and_offset_at(offset);
@@ -432,7 +586,7 @@ impl EditorDocument {
         let previous_lf_count = self.buffer.tree().get_line_feed_count();
         self.buffer
             .delete_range(offset, offset + length)
-            .expect("editor buffer must be modifiable");
+            .expect("offset clamped to buffer length");
         let current_lf_count = self.buffer.tree().get_line_feed_count();
         let removed_lines_count = previous_lf_count - current_lf_count;
         self.viewport
@@ -542,22 +696,16 @@ impl EditorDocument {
         };
 
         let mut snapshot = self.snapshot(batch_byte_edit);
-        if self
-            .buffer
-            .batch_edit(|tree| {
-                for (start, end, new_text, _) in &normalized {
-                    if end > start {
-                        tree.delete(*start, end - start);
-                    }
-                    if !new_text.is_empty() {
-                        tree.insert(new_text, *start);
-                    }
+        self.buffer.batch_edit(|tree| {
+            for (start, end, new_text, _) in &normalized {
+                if end > start {
+                    tree.delete(*start, end - start);
                 }
-            })
-            .is_err()
-        {
-            return ApplyEditsOutcome::NoOp;
-        }
+                if !new_text.is_empty() {
+                    tree.insert(new_text, *start);
+                }
+            }
+        });
         batch_byte_edit.new_end_position = byte_offset_to_ts_point(self.buffer.tree(), max_new_end);
         snapshot.edit.new_end_position = batch_byte_edit.new_end_position;
         self.push_undo_state(snapshot);
@@ -627,10 +775,7 @@ impl EditorDocument {
     pub(super) fn undo(&mut self) -> Option<DocumentEditDelta> {
         let previous = self.undo_states.pop_back()?;
         let redo_snapshot = self.snapshot(previous.edit);
-        let undone = self
-            .buffer
-            .undo()
-            .expect("editor buffer must be modifiable");
+        let undone = self.buffer.undo();
         self.push_redo_state(redo_snapshot);
         if !undone {
             // Preserve dirty state if UI undo history ever outlived tree history.
@@ -650,7 +795,7 @@ impl EditorDocument {
             new_end_position: previous.edit.old_end_position,
         };
         self.reparse_syntax(inverse_edit);
-        self.document_opened.then_some(DocumentEditDelta::Full)
+        self.lsp.is_open().then_some(DocumentEditDelta::Full)
     }
 
     /// Reapplies the most recently undone edit, keeping undo/redo metadata,
@@ -658,10 +803,7 @@ impl EditorDocument {
     pub(super) fn redo(&mut self) -> Option<DocumentEditDelta> {
         let next = self.redo_states.pop_back()?;
         let undo_snapshot = self.snapshot(next.edit);
-        let redone = self
-            .buffer
-            .redo()
-            .expect("editor buffer must be modifiable");
+        let redone = self.buffer.redo();
         self.push_undo_state(undo_snapshot);
         if !redone {
             // Preserve dirty state if UI redo history ever outlived tree history.
@@ -670,7 +812,7 @@ impl EditorDocument {
         self.viewport
             .restore_top_and_cursor(self.buffer.tree(), next.top_visible_line, next.index);
         self.reparse_syntax(next.edit);
-        self.document_opened.then_some(DocumentEditDelta::Full)
+        self.lsp.is_open().then_some(DocumentEditDelta::Full)
     }
 
     #[cfg(test)]
@@ -795,7 +937,7 @@ mod tests {
         assert_eq!(doc.undo_len(), 1);
 
         // Open document emits Incremental/Full deltas with UTF-16 positions.
-        doc.document_opened = true;
+        doc.lsp.mark_opened();
         assert_eq!(
             doc.insert(3, "🦀 "),
             Some(DocumentEditDelta::Incremental {
@@ -835,7 +977,7 @@ mod tests {
         // New edit clears redo stack.
         assert_eq!(doc.undo(), Some(DocumentEditDelta::Full));
         assert_eq!(doc.redo_len(), 1);
-        doc.document_opened = false;
+        doc.lsp.mark_closed();
         assert_eq!(doc.insert(0, "/*ok*/"), None);
         assert_eq!(doc.redo_len(), 0);
 
@@ -946,13 +1088,17 @@ mod tests {
     fn syntax_reparse_and_highlight_cache_update_on_edit() {
         let mut doc = make_doc("highlight.rs", "fn main() { let x = 1; }\n");
         let range = doc.query_range(doc.visible_start_byte());
-        let first = doc.highlight_visible(range.clone()).expect("rust syntax");
-        let second = doc.highlight_visible(range).expect("rust syntax");
+        let first = doc
+            .highlight_visible_prepared(range.clone())
+            .expect("rust syntax");
+        let second = doc.highlight_visible_prepared(range).expect("rust syntax");
         assert!(Rc::ptr_eq(&first, &second));
 
         doc.insert(0, "// comment\n");
         let after_range = doc.query_range(doc.visible_start_byte());
-        let after = doc.highlight_visible(after_range).expect("rust syntax");
+        let after = doc
+            .highlight_visible_prepared(after_range)
+            .expect("rust syntax");
         assert!(!Rc::ptr_eq(&first, &after));
 
         // Cursor inside comment is detected accurately after incremental reparse.

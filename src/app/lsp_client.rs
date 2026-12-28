@@ -30,10 +30,8 @@ const HOVER_MIN_HEIGHT: usize = 1;
 
 impl App {
     pub(super) fn pending_doc_loading_deadline(&self) -> Option<Instant> {
-        if self.documents.is_empty() || self.screen != Screen::Editor {
-            return None;
-        }
-        self.active_document().completion.loading_deadline()
+        self.editor()
+            .and_then(|ws| ws.active().completion.loading_deadline())
     }
     pub(super) fn byte_offset_to_lsp_position(&self, byte_offset: usize) -> LspPosition {
         let tree = self.active_document().tree();
@@ -70,38 +68,37 @@ impl App {
         true
     }
     pub(super) fn lsp_did_open(&mut self) {
-        if self.documents.is_empty() || self.screen != Screen::Editor {
+        let Some(ws) = self.editor() else {
             return;
-        }
-        let Some(language) = Language::from_path(&self.active_document().file_path) else {
+        };
+        let doc = ws.active();
+        let Some(language) = Language::from_path(&doc.file_path) else {
             return;
         };
         if !self.lsp.matches_server_command(language) {
             return;
         }
-        if self.active_document().document_opened {
-            return;
-        }
-        let Some(ref uri) = self.active_document().document_uri else {
+        let Some((uri, version)) = doc.lsp.open_params() else {
             return;
         };
         if !self.lsp.is_ready() {
             return;
         }
-        let mut text = String::with_capacity(self.active_document().tree().get_tree_len());
-        self.active_document().tree().get_text(&mut text);
+        let uri = uri.clone();
+        let mut text = String::with_capacity(doc.tree().get_tree_len());
+        doc.tree().get_text(&mut text);
         let params = DidOpenTextDocumentParams {
             text_document: TextDocumentItem {
-                uri: uri.clone(),
+                uri,
                 language_id: language.lsp_id().into(),
-                version: self.active_document().document_version,
+                version,
                 text,
             },
         };
         if serde_json::to_value(params)
             .is_ok_and(|params| self.send_lsp_notification("textDocument/didOpen", params))
         {
-            self.active_document_mut().document_opened = true;
+            self.active_document_mut().lsp.mark_opened();
         }
     }
     pub(super) fn lsp_did_change_incremental(
@@ -110,9 +107,9 @@ impl App {
         end: LspPosition,
         text: String,
     ) {
-        if !self.active_document().document_opened {
+        let Some(open) = self.active_document().lsp.as_open() else {
             return;
-        }
+        };
         match self.document_sync_kind() {
             TextDocumentSyncKind::None => return,
             TextDocumentSyncKind::Full => {
@@ -121,10 +118,8 @@ impl App {
             }
             _ => {}
         }
-        let Some(uri) = self.active_document().document_uri.clone() else {
-            return;
-        };
-        let next_version = self.active_document().document_version + 1;
+        let uri = open.uri().clone();
+        let next_version = open.next_version();
         let change = TextDocumentContentChangeEvent::TextDocumentContentChangePartial(
             TextDocumentContentChangePartial::new(LspRange::new(start, end), None, text),
         );
@@ -137,18 +132,20 @@ impl App {
         };
         if serde_json::to_value(params)
             .is_ok_and(|params| self.send_lsp_notification("textDocument/didChange", params))
+            && let Some(open) = self.active_document_mut().lsp.as_open_mut()
         {
-            self.active_document_mut().document_version = next_version;
+            open.set_version(next_version);
         }
     }
     pub(super) fn lsp_did_change_full(&mut self) {
-        if !self.active_document().document_opened || !self.supports_document_sync() {
-            return;
-        }
-        let Some(uri) = self.active_document().document_uri.clone() else {
+        let Some(open) = self.active_document().lsp.as_open() else {
             return;
         };
-        let next_version = self.active_document().document_version + 1;
+        if !self.supports_document_sync() {
+            return;
+        }
+        let uri = open.uri().clone();
+        let next_version = open.next_version();
         let mut text = String::with_capacity(self.active_document().tree().get_tree_len());
         self.active_document().tree().get_text(&mut text);
         let change = TextDocumentContentChangeEvent::TextDocumentContentChangeWholeDocument(
@@ -163,33 +160,21 @@ impl App {
         };
         if serde_json::to_value(params)
             .is_ok_and(|params| self.send_lsp_notification("textDocument/didChange", params))
+            && let Some(open) = self.active_document_mut().lsp.as_open_mut()
         {
-            self.active_document_mut().document_version = next_version;
+            open.set_version(next_version);
         }
     }
     pub(super) fn lsp_did_save(&self, text: String) {
-        self.lsp_did_save_document(
-            self.active_document().document_opened,
-            self.active_document().document_uri.as_ref(),
-            text,
-        );
-    }
-    pub(super) fn lsp_did_save_document(
-        &self,
-        document_opened: bool,
-        uri: Option<&Uri>,
-        text: String,
-    ) {
-        if !document_opened {
-            return;
+        if let Some(open) = self.active_document().lsp.as_open() {
+            self.lsp_did_save_document(open.uri(), text);
         }
+    }
+    pub(super) fn lsp_did_save_document(&self, uri: &Uri, text: String) {
         let include_text = match self.lsp.save_notification_mode() {
             SaveNotificationMode::Skip => return,
             SaveNotificationMode::WithoutText => false,
             SaveNotificationMode::IncludeText => true,
-        };
-        let Some(uri) = uri else {
-            return;
         };
         let params = DidSaveTextDocumentParams {
             text_document: TextDocumentIdentifier { uri: uri.clone() },
@@ -200,31 +185,27 @@ impl App {
         }
     }
     pub(super) fn lsp_did_close(&mut self) {
-        if self.documents.is_empty() || !self.active_document().document_opened {
+        let Some(ws) = self.editor_mut() else {
             return;
-        }
-        let Some(ref uri) = self.active_document().document_uri else {
+        };
+        let Some(uri) = ws.active_mut().lsp.mark_closed() else {
             return;
         };
         let params = DidCloseTextDocumentParams {
-            text_document: TextDocumentIdentifier { uri: uri.clone() },
+            text_document: TextDocumentIdentifier { uri },
         };
         if let Ok(params) = serde_json::to_value(params) {
             self.send_lsp_notification("textDocument/didClose", params);
         }
-        self.active_document_mut().document_opened = false;
     }
     pub(super) fn lsp_did_close_all(&mut self) {
-        let uris: Vec<Uri> = self
-            .documents
+        let Some(ws) = self.editor_mut() else {
+            return;
+        };
+        let uris: Vec<Uri> = ws
+            .documents_mut()
             .iter_mut()
-            .filter_map(|doc| {
-                if !doc.document_opened {
-                    return None;
-                }
-                doc.document_opened = false;
-                doc.document_uri.clone()
-            })
+            .filter_map(|doc| doc.lsp.mark_closed())
             .collect();
         for uri in uris {
             let params = DidCloseTextDocumentParams {
@@ -240,15 +221,13 @@ impl App {
         trigger_kind: CompletionTriggerKind,
         trigger_character: Option<String>,
     ) {
-        if !self.active_document().document_opened {
+        let Some(open) = self.active_document().lsp.as_open() else {
             return;
-        }
+        };
         if !self.lsp.is_ready() {
             return;
         }
-        let Some(uri) = self.active_document().document_uri.clone() else {
-            return;
-        };
+        let uri = open.uri().clone();
         let source = if trigger_character.is_some() {
             CompletionTriggerSource::Character
         } else {
@@ -298,7 +277,7 @@ impl App {
         }
         if !self.active_document().completion.is_active() {
             if self.lsp.is_ready()
-                && self.active_document().document_opened
+                && self.active_document().lsp.is_open()
                 && !self.is_cursor_in_comment_or_string()
             {
                 self.request_completions(CompletionTriggerKind::Invoked, None);
@@ -368,7 +347,7 @@ impl App {
         }
     }
     pub(super) fn handle_lsp_completion_item_resolved(&mut self, resolved: CompletionItem) -> bool {
-        self.documents[self.active_document]
+        self.active_document_mut()
             .completion
             .on_item_resolved(resolved)
     }
@@ -394,11 +373,9 @@ impl App {
         completion::trailing_identifier(&before).to_string()
     }
     pub(super) fn latest_visible_server_log(&self) -> Option<&ServerLog> {
-        if self.documents.is_empty() {
-            return None;
-        }
+        let ws = self.editor()?;
         self.lsp
-            .latest_visible_log(self.active_document().id(), Instant::now())
+            .latest_visible_log(ws.active().id(), Instant::now())
     }
     pub(super) fn pending_server_log_expiry(&self) -> Option<Instant> {
         if !self.logs_footer_shows_server_logs() {
@@ -433,13 +410,16 @@ impl App {
         self.reconcile_completion_cancels(cancels);
     }
     fn prepare_lsp_request(&mut self, capability: LspCapability) -> Option<Uri> {
-        if !self.active_document().document_opened || !self.lsp.is_ready() {
+        if !self.lsp.is_ready() {
             self.set_lsp_status("LSP not ready", MessageType::Warning);
             return None;
         }
-        let Some(uri) = self.active_document().document_uri.clone() else {
-            self.set_lsp_status("No document URI", MessageType::Warning);
-            return None;
+        let uri = match &self.active_document().lsp {
+            document::DocumentLspState::Open(open) => open.uri().clone(),
+            document::DocumentLspState::Closed { .. } | document::DocumentLspState::NoUri => {
+                self.set_lsp_status("LSP not ready", MessageType::Warning);
+                return None;
+            }
         };
         if let Err(unsupported_msg) = self.lsp.check_capability(capability) {
             self.set_lsp_status(unsupported_msg, MessageType::Warning);
@@ -495,7 +475,7 @@ impl App {
         ) {
             return;
         }
-        let version = self.active_document().document_version;
+        let version = self.active_document().lsp.version();
         self.active_document_mut().code_actions.begin_fetch(version);
         self.set_lsp_status("Requesting code actions...", MessageType::Info);
     }
@@ -601,12 +581,14 @@ impl App {
         ) {
             return;
         }
-        self.active_document_mut().formatting_pending_version =
-            Some(self.active_document().document_version);
+        if let Some(open) = self.active_document_mut().lsp.as_open_mut() {
+            let version = open.version();
+            open.set_formatting_pending(version);
+        }
         self.set_lsp_status("Formatting...", MessageType::Info);
     }
     pub(super) fn handle_lsp_code_actions(&mut self, actions: Vec<CodeActionResponse>) {
-        let current_version = self.active_document().document_version;
+        let current_version = self.active_document().lsp.version();
         let lsp_activity = if self.lsp.is_progress_empty() {
             LspActivity::Idle
         } else {
@@ -633,7 +615,7 @@ impl App {
         }
     }
     pub(super) fn handle_lsp_code_action_resolved(&mut self, action: CodeAction) {
-        let current_version = self.active_document().document_version;
+        let current_version = self.active_document().lsp.version();
         match self
             .active_document_mut()
             .code_actions
@@ -658,11 +640,13 @@ impl App {
         }
     }
     pub(super) fn handle_lsp_formatting_edits(&mut self, edits: Vec<TextEdit>) {
-        let Some(pending_version) = self.active_document_mut().formatting_pending_version.take()
-        else {
+        let Some(open) = self.active_document_mut().lsp.as_open_mut() else {
             return;
         };
-        if pending_version != self.active_document().document_version {
+        let Some(pending_version) = open.take_formatting_pending() else {
+            return;
+        };
+        if pending_version != open.version() {
             self.set_lsp_status(
                 "Formatting discarded (buffer changed)",
                 MessageType::Warning,
@@ -681,7 +665,7 @@ impl App {
     }
     #[cfg(test)]
     pub(super) fn apply_selected_code_action(&mut self) {
-        let version = self.active_document().document_version;
+        let version = self.active_document().lsp.version();
         let selection = self
             .active_document_mut()
             .code_actions
@@ -721,7 +705,7 @@ impl App {
                 ) {
                     return;
                 }
-                let version = self.active_document().document_version;
+                let version = self.active_document().lsp.version();
                 self.active_document_mut()
                     .code_actions
                     .begin_resolve(version);
@@ -762,10 +746,10 @@ impl App {
         self.set_lsp_status(format!("Running: {}", command.title), MessageType::Info);
     }
     pub(super) fn apply_workspace_edit(&mut self, edit: &WorkspaceEdit) {
-        let Some(doc_uri) = self.active_document().document_uri.clone() else {
+        let Some(doc_uri) = self.active_document().lsp.uri().cloned() else {
             return;
         };
-        let expected_version = self.active_document().document_version;
+        let expected_version = self.active_document().lsp.version();
         let mut edit_groups: Vec<Vec<TextEdit>> = Vec::new();
         let mut skipped_other_files = 0usize;
         let mut skipped_file_ops = 0usize;
@@ -917,16 +901,19 @@ impl App {
         version: Option<i32>,
         diagnostics: Vec<Diagnostic>,
     ) -> bool {
-        let Some(idx) = self
-            .documents
+        let Some(ws) = self.editor_mut() else {
+            return false;
+        };
+        let Some(idx) = ws
+            .documents()
             .iter()
-            .position(|doc| doc.document_uri.as_ref() == Some(&uri))
+            .position(|doc| doc.lsp.uri() == Some(&uri))
         else {
             return false;
         };
-        let active = idx == self.active_document;
-        let doc = &mut self.documents[idx];
-        if version.is_some_and(|v| v < doc.document_version) {
+        let active = idx == ws.active_index();
+        let doc = &mut ws.documents_mut()[idx];
+        if version.is_some_and(|v| v < doc.lsp.version()) {
             return false;
         }
         doc.diagnostics.replace(diagnostics);
@@ -957,7 +944,7 @@ impl App {
             self.set_lsp_status("No definition found", MessageType::Info);
             return;
         };
-        let same_document = self.active_document().document_uri.as_ref() == Some(&location.uri);
+        let same_document = self.active_document().lsp.uri() == Some(&location.uri);
         if !same_document {
             let uri_str: &str = location.uri.as_ref();
             let Ok(url) = Url::parse(uri_str) else {
@@ -1147,7 +1134,7 @@ mod tests {
             .set_session_for_test(1, Language::Rust, None, handle);
 
         app.lsp_did_open();
-        assert!(!app.active_document().document_opened);
+        assert!(!app.active_document().lsp.is_open());
         assert!(matches!(lsp_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
     }
 
@@ -1290,9 +1277,9 @@ mod tests {
         app.active_document_mut().compute_line_starts_with_no_wrap();
         let doc_uri = file_path_to_uri("/tmp/ws.rs").unwrap();
         let other_uri = file_path_to_uri("/tmp/other.rs").unwrap();
-        app.active_document_mut().document_uri = Some(doc_uri.clone());
-        app.active_document_mut().document_opened = true;
-        app.active_document_mut().document_version = 1;
+        app.active_document_mut()
+            .lsp
+            .set_open_for_test(doc_uri.clone(), 1);
 
         // Two sequential TextDocumentEdits where the second depends on coordinates created by the first.
         let ws_edit = WorkspaceEdit {
@@ -1543,8 +1530,9 @@ mod tests {
         let (lsp_tx, lsp_rx) = mpsc::channel();
         let mut app = App::with_viewport("hello\n", 80, 24, false, "sync.rs".to_string(), ui_rx);
         app.lsp.attach_channel_for_test(lsp_tx);
-        app.active_document_mut().document_opened = true;
-        app.active_document_mut().document_uri = Some(file_path_to_uri("/tmp/sync.rs").unwrap());
+        app.active_document_mut()
+            .lsp
+            .set_open_for_test(file_path_to_uri("/tmp/sync.rs").unwrap(), 0);
 
         // TextDocumentSyncKind::None suppresses didChange and didSave.
         app.lsp.set_capabilities_for_test(ServerCapabilities {
@@ -1640,8 +1628,9 @@ mod tests {
             ui_rx,
         );
         app.lsp.attach_channel_for_test(lsp_tx);
-        app.active_document_mut().document_uri = Some(file_path_to_uri("/tmp/closed.rs").unwrap());
-        app.active_document_mut().document_opened = true;
+        app.active_document_mut()
+            .lsp
+            .set_open_for_test(file_path_to_uri("/tmp/closed.rs").unwrap(), 0);
         app.lsp.set_capabilities_for_test(ServerCapabilities {
             completion_provider: Some(gen_lsp_types::CompletionOptions {
                 resolve_provider: Some(true),
@@ -1700,7 +1689,7 @@ mod tests {
 
         // Code action resolve on closed channel must not stick in Pending.
         app.active_document_mut().lsp_status_message = None;
-        let version = app.active_document().document_version;
+        let version = app.active_document().lsp.version();
         app.active_document_mut().code_actions.begin_fetch(version);
         app.active_document_mut().code_actions.on_actions_received(
             vec![CodeActionResponse::CodeAction(CodeAction {
@@ -1722,7 +1711,12 @@ mod tests {
         // Formatting request on closed channel must not set formatting_pending_version.
         app.active_document_mut().lsp_status_message = None;
         app.request_formatting();
-        assert!(app.active_document().formatting_pending_version.is_none());
+        assert!(
+            app.active_document()
+                .lsp
+                .formatting_pending_version()
+                .is_none()
+        );
         assert!(!app.lsp.has_pending_request(LspRequestKind::Formatting));
         assert_eq!(
             app.active_document()
@@ -1733,15 +1727,15 @@ mod tests {
         );
 
         // didChange must not bump document_version when send fails.
-        let before_version = app.active_document().document_version;
+        let before_version = app.active_document().lsp.version();
         app.lsp_did_change_full();
-        assert_eq!(app.active_document().document_version, before_version);
+        assert_eq!(app.active_document().lsp.version(), before_version);
         app.lsp_did_change_incremental(
             LspPosition::new(0, 0),
             LspPosition::new(0, 0),
             "x".to_string(),
         );
-        assert_eq!(app.active_document().document_version, before_version);
+        assert_eq!(app.active_document().lsp.version(), before_version);
     }
 
     #[test]
@@ -1796,7 +1790,7 @@ mod tests {
             })),
             ..Default::default()
         });
-        app.lsp_did_save_document(true, Some(&uri), "hello\n".to_string());
+        app.lsp_did_save_document(&uri, "hello\n".to_string());
         assert!(lsp_rx.try_recv().is_err());
 
         // SaveOptions { include_text: Some(false) } omits text field.
@@ -1808,7 +1802,7 @@ mod tests {
             })),
             ..Default::default()
         });
-        app.lsp_did_save_document(true, Some(&uri), "hello\n".to_string());
+        app.lsp_did_save_document(&uri, "hello\n".to_string());
         match lsp_rx.try_recv().unwrap() {
             ToLspMessage::Notification(n) => {
                 assert_eq!(n.method, "textDocument/didSave");
@@ -1839,18 +1833,24 @@ mod tests {
         let uri1 = file_path_to_uri(first).unwrap();
         let uri2 = file_path_to_uri(second).unwrap();
         let uri3 = file_path_to_uri(third).unwrap();
-        app.documents[0].document_uri = Some(uri1.clone());
-        app.documents[0].document_opened = true;
-        app.documents[1].document_uri = Some(uri2);
-        app.documents[1].document_opened = false;
-        app.documents[2].document_uri = Some(uri3.clone());
-        app.documents[2].document_opened = true;
+        {
+            let ws = app.editor_mut().unwrap();
+            ws.get_mut(0)
+                .unwrap()
+                .lsp
+                .set_open_for_test(uri1.clone(), 0);
+            ws.get_mut(1).unwrap().lsp.set_closed_for_test(uri2, 0);
+            ws.get_mut(2)
+                .unwrap()
+                .lsp
+                .set_open_for_test(uri3.clone(), 0);
+        }
         while lsp_rx.try_recv().is_ok() {}
 
         app.lsp_did_close_all();
 
-        for doc in &app.documents {
-            assert!(!doc.document_opened);
+        for doc in app.editor().unwrap().documents() {
+            assert!(!doc.lsp.is_open());
         }
         let mut closed_uris = Vec::new();
         while let Ok(msg) = lsp_rx.try_recv() {
@@ -1886,9 +1886,9 @@ mod tests {
         let mut app = App::with_viewport("hello\n", 80, 24, false, "snip.rs".to_string(), rx);
         app.active_document_mut().compute_line_starts_with_no_wrap();
         let doc_uri = file_path_to_uri("/tmp/snip.rs").unwrap();
-        app.active_document_mut().document_uri = Some(doc_uri.clone());
-        app.active_document_mut().document_opened = true;
-        app.active_document_mut().document_version = 1;
+        app.active_document_mut()
+            .lsp
+            .set_open_for_test(doc_uri.clone(), 1);
 
         let ws_edit = WorkspaceEdit {
             document_changes: Some(vec![DocumentChange::TextDocumentEdit(TextDocumentEdit {

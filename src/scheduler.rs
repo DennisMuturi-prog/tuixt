@@ -29,11 +29,17 @@ impl EventRedrawKind {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RedrawState {
+    Clean,
+    Throttled(Instant),
+    Immediate,
+}
+
 /// Pure redraw and wake-deadline scheduler parameterized by caller-supplied timestamps.
 #[derive(Debug)]
 pub struct EventScheduler {
-    needs_redraw: bool,
-    throttled_redraw_at: Option<Instant>,
+    redraw: RedrawState,
     last_draw: Instant,
 }
 
@@ -42,8 +48,7 @@ impl EventScheduler {
     #[must_use]
     pub fn new(now: Instant) -> Self {
         Self {
-            needs_redraw: true,
-            throttled_redraw_at: None,
+            redraw: RedrawState::Immediate,
             last_draw: now,
         }
     }
@@ -51,14 +56,17 @@ impl EventScheduler {
     /// Returns `true` when a frame should be drawn at `now`.
     #[must_use]
     pub fn should_draw(&self, now: Instant) -> bool {
-        self.needs_redraw || self.throttled_redraw_at.is_some_and(|t| now >= t)
+        match self.redraw {
+            RedrawState::Clean => false,
+            RedrawState::Throttled(deadline) => now >= deadline,
+            RedrawState::Immediate => true,
+        }
     }
 
     /// Records that a frame finished drawing at `now` and clears pending redraw flags.
     pub fn mark_drawn(&mut self, now: Instant) {
         self.last_draw = now;
-        self.needs_redraw = false;
-        self.throttled_redraw_at = None;
+        self.redraw = RedrawState::Clean;
     }
 
     /// Returns the earliest wake deadline across the internal throttle timer and `extra_deadlines`.
@@ -67,9 +75,13 @@ impl EventScheduler {
         &self,
         extra_deadlines: impl IntoIterator<Item = Option<Instant>>,
     ) -> Option<Instant> {
+        let throttle = match self.redraw {
+            RedrawState::Throttled(deadline) => Some(deadline),
+            RedrawState::Clean | RedrawState::Immediate => None,
+        };
         extra_deadlines
             .into_iter()
-            .chain(std::iter::once(self.throttled_redraw_at))
+            .chain(std::iter::once(throttle))
             .flatten()
             .min()
     }
@@ -80,14 +92,13 @@ impl EventScheduler {
         now: Instant,
         extra_deadlines: impl IntoIterator<Item = Option<Instant>>,
     ) {
-        let throttle_expired = self.throttled_redraw_at.is_some_and(|t| now >= t);
+        let throttle_expired = matches!(self.redraw, RedrawState::Throttled(t) if now >= t);
         let extra_expired = extra_deadlines
             .into_iter()
             .flatten()
             .any(|deadline| now >= deadline);
         if throttle_expired || extra_expired {
-            self.needs_redraw = true;
-            self.throttled_redraw_at = None;
+            self.redraw = RedrawState::Immediate;
         }
     }
 
@@ -95,15 +106,13 @@ impl EventScheduler {
     pub fn on_events(&mut self, kind: EventRedrawKind, now: Instant) {
         match kind {
             EventRedrawKind::Immediate => {
-                self.needs_redraw = true;
-                self.throttled_redraw_at = None;
+                self.redraw = RedrawState::Immediate;
             }
             EventRedrawKind::Throttled => {
                 if now.saturating_duration_since(self.last_draw) >= LOG_REDRAW_INTERVAL {
-                    self.needs_redraw = true;
-                    self.throttled_redraw_at = None;
-                } else if self.throttled_redraw_at.is_none() {
-                    self.throttled_redraw_at = Some(self.last_draw + LOG_REDRAW_INTERVAL);
+                    self.redraw = RedrawState::Immediate;
+                } else if matches!(self.redraw, RedrawState::Clean) {
+                    self.redraw = RedrawState::Throttled(self.last_draw + LOG_REDRAW_INTERVAL);
                 }
             }
             EventRedrawKind::None => {}

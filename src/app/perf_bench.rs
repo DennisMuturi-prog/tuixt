@@ -284,10 +284,9 @@ fn run_perf_benchmarks() {
         let prep = t0.elapsed();
 
         let prepared = app.prepare_frame(area);
-        let app_ref: &App = &app;
         let t0 = Instant::now();
         for _ in 0..200 {
-            terminal.draw(|f| app_ref.render(f, &prepared)).unwrap();
+            terminal.draw(|f| prepared.render_ref(f)).unwrap();
         }
         let render_only = t0.elapsed();
 
@@ -445,6 +444,7 @@ fn windowed_syntax_highlighting_and_direct_draw_work_on_large_files() {
     let SyntaxWindow::Window {
         start: win_start,
         end: win_end,
+        ..
     } = app.active_document().syntax().unwrap().window()
     else {
         panic!("expected windowed syntax state after jumping deep into large file");

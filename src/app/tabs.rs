@@ -34,11 +34,8 @@ impl App {
     }
 
     pub(super) fn active_line_count(&self) -> usize {
-        if self.documents.is_empty() {
-            1
-        } else {
-            self.active_document().tree().get_line_feed_count() + 1
-        }
+        self.editor()
+            .map_or(1, |ws| ws.active().tree().get_line_feed_count() + 1)
     }
 
     pub(super) fn current_editor_layout(&self) -> EditorLayout {
@@ -60,11 +57,11 @@ impl App {
     }
 
     pub(super) fn maybe_start_lsp(&mut self) {
-        if self.documents.is_empty() {
+        let Some(ws) = self.editor() else {
             return;
-        }
+        };
         let (language, root_path) = {
-            let file_path = &self.active_document().file_path;
+            let file_path = &ws.active().file_path;
             let Some(language) = Language::from_path(file_path) else {
                 return;
             };
@@ -94,17 +91,21 @@ impl App {
     }
 
     pub(super) fn clear_documents_lsp_state(&mut self) {
-        for doc in &mut self.documents {
-            doc.document_opened = false;
+        let Some(ws) = self.editor_mut() else {
+            return;
+        };
+        for doc in ws.documents_mut() {
+            let _ = doc.lsp.mark_closed();
             doc.diagnostics.clear();
         }
     }
 
     pub(super) fn reset_active_transient_state(&mut self) {
-        if let Some(doc) = self.documents.get_mut(self.active_document) {
+        if let Some(ws) = self.editor_mut() {
+            let doc = ws.active_mut();
             doc.completion.clear();
             doc.code_actions.close();
-            doc.formatting_pending_version = None;
+            doc.lsp.clear_formatting_pending();
             doc.lsp_status_message = None;
             doc.hover_popup = None;
             doc.help_popup = None;
@@ -128,7 +129,7 @@ impl App {
     }
 
     pub(super) fn sync_active_document_size(&mut self) {
-        if self.documents.is_empty()
+        if self.editor().is_none()
             || self.terminal_width < MIN_TERMINAL_SIZE
             || self.terminal_height < MIN_TERMINAL_SIZE
         {
@@ -143,38 +144,49 @@ impl App {
     }
 
     pub(super) fn switch_tab(&mut self, index: usize) {
-        if index >= self.documents.len() || index == self.active_document {
+        let Some(ws) = self.editor() else {
+            return;
+        };
+        if index >= ws.len() || index == ws.active_index() {
             return;
         }
         self.reset_active_transient_state();
-        self.active_document = index;
+        if let Some(ws) = self.editor_mut() {
+            ws.switch(index);
+        }
         self.sync_active_document_size();
         self.maybe_start_lsp();
         self.lsp_did_open();
     }
 
     pub(super) fn next_tab(&mut self) {
-        if self.documents.len() <= 1 {
+        let Some(ws) = self.editor() else {
+            return;
+        };
+        if ws.len() <= 1 {
             return;
         }
-        let next = (self.active_document + 1) % self.documents.len();
+        let next = (ws.active_index() + 1) % ws.len();
         self.switch_tab(next);
     }
 
     pub(super) fn prev_tab(&mut self) {
-        if self.documents.len() <= 1 {
+        let Some(ws) = self.editor() else {
+            return;
+        };
+        if ws.len() <= 1 {
             return;
         }
-        let prev = if self.active_document == 0 {
-            self.documents.len() - 1
+        let prev = if ws.active_index() == 0 {
+            ws.len() - 1
         } else {
-            self.active_document - 1
+            ws.active_index() - 1
         };
         self.switch_tab(prev);
     }
 
     fn find_tab_by_identity(&self, identity: &std::path::Path) -> Option<usize> {
-        self.documents.iter().position(|doc| {
+        self.editor()?.documents().iter().position(|doc| {
             !doc.file_path.is_empty() && file_identity(&*self.fs, &doc.file_path) == *identity
         })
     }
@@ -206,9 +218,8 @@ impl App {
         };
 
         let wrap = self
-            .documents
-            .get(self.active_document)
-            .map(|doc| doc.viewport.wrap())
+            .editor()
+            .map(|ws| ws.active().viewport.wrap())
             .unwrap_or(true);
         let buffer = Buffer::editable(path.to_string(), &content);
         let line_count = buffer.tree().get_line_feed_count() + 1;
@@ -226,12 +237,17 @@ impl App {
             path.to_string(),
         );
 
-        if !self.documents.is_empty() {
-            self.reset_active_transient_state();
+        match &mut self.screen {
+            AppScreen::Init(_) => {
+                self.screen = AppScreen::Editor(EditorWorkspace::new(doc));
+            }
+            AppScreen::Editor(_) => {
+                self.reset_active_transient_state();
+                if let Some(ws) = self.editor_mut() {
+                    ws.push_and_activate(doc);
+                }
+            }
         }
-        self.documents.push(doc);
-        self.active_document = self.documents.len() - 1;
-        self.screen = Screen::Editor;
         self.sync_active_document_size();
         self.maybe_start_lsp();
         self.lsp_did_open();
@@ -239,11 +255,11 @@ impl App {
     }
 
     pub(super) fn request_close_current_tab(&mut self) {
-        if self.documents.is_empty() {
+        let Some(ws) = self.editor_mut() else {
             return;
-        }
-        if self.active_document().is_dirty() {
-            self.close_tab_confirm = true;
+        };
+        if ws.active().is_dirty() {
+            ws.set_close_tab_confirm(true);
         } else {
             self.close_current_tab();
         }
@@ -254,43 +270,58 @@ impl App {
             KeyCode::Char('y') => {
                 if let Err(err) = self.save_file() {
                     self.set_lsp_status(format!("Save failed: {err}"), MessageType::Error);
-                    self.close_tab_confirm = false;
+                    if let Some(ws) = self.editor_mut() {
+                        ws.set_close_tab_confirm(false);
+                    }
                     return;
                 }
-                self.close_tab_confirm = false;
+                if let Some(ws) = self.editor_mut() {
+                    ws.set_close_tab_confirm(false);
+                }
                 self.close_current_tab();
             }
             KeyCode::Char('n') | KeyCode::Char('q') => {
-                self.close_tab_confirm = false;
+                if let Some(ws) = self.editor_mut() {
+                    ws.set_close_tab_confirm(false);
+                }
                 self.close_current_tab();
             }
             KeyCode::Esc => {
-                self.close_tab_confirm = false;
+                if let Some(ws) = self.editor_mut() {
+                    ws.set_close_tab_confirm(false);
+                }
             }
             _ => {}
         }
     }
 
     pub(super) fn close_current_tab(&mut self) {
-        if self.documents.is_empty() {
+        if self.editor().is_none() {
             return;
         }
         self.lsp_did_close();
         self.reset_active_transient_state();
-        let removed = self.active_document.min(self.documents.len() - 1);
-        self.documents.remove(removed);
-        if self.documents.is_empty() {
-            self.stop_lsp();
-            self.screen = Screen::Init;
-            self.active_document = 0;
-            self.explorer.reset();
-            self.init_screen.reset();
-            return;
+        let prev = std::mem::replace(
+            &mut self.screen,
+            AppScreen::Init(InitScreenState::default()),
+        );
+        match prev {
+            AppScreen::Init(_) => {
+                self.screen = prev;
+            }
+            AppScreen::Editor(ws) => match ws.close_active() {
+                None => {
+                    self.stop_lsp();
+                    self.explorer.reset();
+                }
+                Some(next_ws) => {
+                    self.screen = AppScreen::Editor(next_ws);
+                    self.sync_active_document_size();
+                    self.maybe_start_lsp();
+                    self.lsp_did_open();
+                }
+            },
         }
-        self.active_document = removed.min(self.documents.len() - 1);
-        self.sync_active_document_size();
-        self.maybe_start_lsp();
-        self.lsp_did_open();
     }
 }
 
@@ -459,7 +490,7 @@ mod tests {
         assert!(!app.lsp.has_session());
         assert!(!app.lsp.is_ready());
         assert!(!app.lsp.has_show_message_request());
-        assert!(!app.active_document().document_opened);
+        assert!(!app.active_document().lsp.is_open());
     }
 
     #[test]
@@ -474,21 +505,21 @@ mod tests {
         let mut app = App::with_viewport("aaa\n", 80, 24, false, first.to_string(), rx);
         app.set_fs(mem);
         app.active_document_mut().compute_line_starts_with_no_wrap();
-        assert_eq!(app.documents.len(), 1);
-        let first_id = app.documents[0].id();
+        assert_eq!(app.editor().unwrap().len(), 1);
+        let first_id = app.editor().unwrap().get(0).unwrap().id();
         assert_eq!(app.active_document().title(), first);
 
         app.open_file_in_tab(second, OpenMode::ExistingOnly)
             .unwrap();
-        assert_eq!(app.documents.len(), 2);
-        let second_id = app.documents[1].id();
+        assert_eq!(app.editor().unwrap().len(), 2);
+        let second_id = app.editor().unwrap().get(1).unwrap().id();
         assert_ne!(first_id, second_id);
         assert_eq!(app.active_document().title(), second);
         assert_eq!(app.active_document().text().to_text(), "bbb\n");
 
         app.close_current_tab();
-        assert_eq!(app.documents.len(), 1);
-        assert_eq!(app.documents[0].id(), first_id);
+        assert_eq!(app.editor().unwrap().len(), 1);
+        assert_eq!(app.editor().unwrap().get(0).unwrap().id(), first_id);
         assert_eq!(app.active_document().text().to_text(), "aaa\n");
     }
 
@@ -746,7 +777,7 @@ mod tests {
             .expect_err("opening '.' must return a directory error");
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         assert_eq!(err.to_string(), "path is a directory");
-        assert_eq!(app.documents.len(), 1);
+        assert_eq!(app.editor().unwrap().len(), 1);
         assert!(app.active_document().file_path.is_empty());
     }
 }

@@ -69,44 +69,181 @@ pub struct App {
     exit: bool,
     terminal_width: u16,
     terminal_height: u16,
-    screen: Screen,
-    documents: Vec<EditorDocument>,
-    active_document: usize,
+    screen: AppScreen,
     ui_event_rx: Receiver<UIEvent>,
     lsp: LspCoordinator,
     fs: Box<dyn WorkspaceFs>,
     explorer: FileExplorer,
-    init_screen: InitScreenState,
-    close_tab_confirm: bool,
     last_cursor_style: Option<SetCursorStyle>,
 }
 
 impl fmt::Debug for App {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("App")
-            .field("exit", &self.exit)
+        let mut s = f.debug_struct("App");
+        s.field("exit", &self.exit)
             .field(
                 "terminal_size",
                 &(self.terminal_width, self.terminal_height),
             )
             .field("screen", &self.screen)
-            .field("documents", &self.documents.len())
-            .field("active_document", &self.active_document)
             .field("has_lsp_session", &self.lsp.has_session())
             .field("pending_lsp_requests", &self.lsp.pending_request_count())
-            .field("explorer_open", &self.explorer.open)
+            .field("explorer_open", &self.explorer.open);
+        s.finish_non_exhaustive()
+    }
+}
+
+struct EditorWorkspace {
+    documents: Vec<EditorDocument>, // invariant: !documents.is_empty()
+    active: usize,                  // invariant: active < documents.len()
+    close_tab_confirm: bool,
+}
+
+impl fmt::Debug for EditorWorkspace {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EditorWorkspace")
+            .field("documents", &self.documents.len())
+            .field("active", &self.active)
             .field("close_tab_confirm", &self.close_tab_confirm)
-            .finish_non_exhaustive()
+            .finish()
+    }
+}
+
+impl EditorWorkspace {
+    fn new(doc: EditorDocument) -> Self {
+        Self {
+            documents: vec![doc],
+            active: 0,
+            close_tab_confirm: false,
+        }
+    }
+
+    fn active(&self) -> &EditorDocument {
+        &self.documents[self.active]
+    }
+
+    fn active_mut(&mut self) -> &mut EditorDocument {
+        &mut self.documents[self.active]
+    }
+
+    fn documents(&self) -> &[EditorDocument] {
+        &self.documents
+    }
+
+    fn documents_mut(&mut self) -> &mut [EditorDocument] {
+        &mut self.documents
+    }
+
+    fn active_index(&self) -> usize {
+        self.active
+    }
+
+    fn len(&self) -> usize {
+        self.documents.len()
+    }
+
+    fn close_tab_confirm(&self) -> bool {
+        self.close_tab_confirm
+    }
+
+    fn set_close_tab_confirm(&mut self, value: bool) {
+        self.close_tab_confirm = value;
+    }
+
+    fn push_and_activate(&mut self, doc: EditorDocument) {
+        self.documents.push(doc);
+        self.active = self.documents.len() - 1;
+    }
+
+    fn switch(&mut self, index: usize) -> bool {
+        if index >= self.documents.len() || index == self.active {
+            return false;
+        }
+        self.active = index;
+        true
+    }
+
+    fn close_active(mut self) -> Option<Self> {
+        let removed = self.active;
+        self.documents.remove(removed);
+        if self.documents.is_empty() {
+            return None;
+        }
+        self.active = removed.min(self.documents.len() - 1);
+        self.close_tab_confirm = false;
+        Some(self)
+    }
+
+    #[cfg(test)]
+    fn push(&mut self, doc: EditorDocument) {
+        self.documents.push(doc);
+    }
+
+    #[cfg(test)]
+    fn get(&self, idx: usize) -> Option<&EditorDocument> {
+        self.documents.get(idx)
+    }
+
+    #[cfg(test)]
+    fn get_mut(&mut self, idx: usize) -> Option<&mut EditorDocument> {
+        self.documents.get_mut(idx)
+    }
+}
+
+enum AppScreen {
+    Init(InitScreenState),
+    Editor(EditorWorkspace),
+}
+
+impl fmt::Debug for AppScreen {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Init(_) => f.write_str("Init"),
+            Self::Editor(ws) => f.debug_tuple("Editor").field(ws).finish(),
+        }
     }
 }
 
 impl App {
+    fn editor(&self) -> Option<&EditorWorkspace> {
+        match &self.screen {
+            AppScreen::Editor(ws) => Some(ws),
+            AppScreen::Init(_) => None,
+        }
+    }
+
+    fn editor_mut(&mut self) -> Option<&mut EditorWorkspace> {
+        match &mut self.screen {
+            AppScreen::Editor(ws) => Some(ws),
+            AppScreen::Init(_) => None,
+        }
+    }
+
+    #[cfg(test)]
+    fn init_screen(&self) -> Option<&InitScreenState> {
+        match &self.screen {
+            AppScreen::Init(init) => Some(init),
+            AppScreen::Editor(_) => None,
+        }
+    }
+
+    fn init_screen_mut(&mut self) -> Option<&mut InitScreenState> {
+        match &mut self.screen {
+            AppScreen::Init(init) => Some(init),
+            AppScreen::Editor(_) => None,
+        }
+    }
+
     fn active_document(&self) -> &EditorDocument {
-        &self.documents[self.active_document]
+        self.editor()
+            .expect("App::active_document called on Init screen")
+            .active()
     }
 
     fn active_document_mut(&mut self) -> &mut EditorDocument {
-        &mut self.documents[self.active_document]
+        self.editor_mut()
+            .expect("App::active_document_mut called on Init screen")
+            .active_mut()
     }
 
     fn active_viewport(&self) -> &Viewport {
@@ -118,56 +255,61 @@ impl App {
     }
 
     pub(super) fn focus_target(&self) -> FocusTarget {
-        if self.close_tab_confirm {
-            return FocusTarget::CloseTabConfirm;
-        }
-        if self.explorer.open {
-            return FocusTarget::Explorer;
-        }
-        if self.screen == Screen::Init {
-            return if self.init_screen.input_mode.is_some() {
-                FocusTarget::InitInput
-            } else {
-                FocusTarget::InitMenu
-            };
-        }
-        if self.lsp.has_show_message_request() {
-            return FocusTarget::ShowMessageRequest;
-        }
-        if !self.documents.is_empty() {
-            let doc = self.active_document();
-            if doc.help_popup.is_some() {
-                return FocusTarget::HelpPopup;
-            }
-            if matches!(doc.mode, Mode::Exiting) {
-                return FocusTarget::ModeExiting;
-            }
-            if doc.hover_popup.is_some() {
-                return FocusTarget::HoverPopup;
-            }
-            if matches!(doc.mode, Mode::Normal | Mode::Visual) && doc.code_actions.is_active() {
-                return FocusTarget::CodeActions;
-            }
-            if matches!(doc.mode, Mode::Normal | Mode::Visual) && doc.search_input.is_some() {
-                return FocusTarget::EditorSearch;
-            }
-            if matches!(doc.mode, Mode::Insert) && doc.completion.is_open() {
-                return if doc.completion.is_docs_focused() {
-                    FocusTarget::CompletionDocs
+        match &self.screen {
+            AppScreen::Init(init) => {
+                if self.explorer.open {
+                    FocusTarget::Explorer
+                } else if init.is_input_active() {
+                    FocusTarget::InitInput
                 } else {
-                    FocusTarget::CompletionList
-                };
+                    FocusTarget::InitMenu
+                }
+            }
+            AppScreen::Editor(ws) => {
+                if ws.close_tab_confirm() {
+                    return FocusTarget::CloseTabConfirm;
+                }
+                if self.explorer.open {
+                    return FocusTarget::Explorer;
+                }
+                if self.lsp.has_show_message_request() {
+                    return FocusTarget::ShowMessageRequest;
+                }
+                let doc = ws.active();
+                if doc.help_popup.is_some() {
+                    return FocusTarget::HelpPopup;
+                }
+                if matches!(doc.mode, Mode::Exiting) {
+                    return FocusTarget::ModeExiting;
+                }
+                if doc.hover_popup.is_some() {
+                    return FocusTarget::HoverPopup;
+                }
+                if matches!(doc.mode, Mode::Normal | Mode::Visual) && doc.code_actions.is_active() {
+                    return FocusTarget::CodeActions;
+                }
+                if matches!(doc.mode, Mode::Normal | Mode::Visual) && doc.search_input.is_some() {
+                    return FocusTarget::EditorSearch;
+                }
+                if matches!(doc.mode, Mode::Insert) && doc.completion.is_open() {
+                    return if doc.completion.is_docs_focused() {
+                        FocusTarget::CompletionDocs
+                    } else {
+                        FocusTarget::CompletionList
+                    };
+                }
+                FocusTarget::Editor
             }
         }
-        FocusTarget::Editor
     }
 
     pub(super) fn desired_cursor_style(&self) -> SetCursorStyle {
         match self.focus_target() {
             FocusTarget::InitInput => SetCursorStyle::BlinkingBar,
             FocusTarget::Editor | FocusTarget::CompletionList
-                if !self.documents.is_empty()
-                    && matches!(self.active_document().mode, Mode::Insert) =>
+                if self
+                    .editor()
+                    .is_some_and(|ws| matches!(ws.active().mode, Mode::Insert)) =>
             {
                 SetCursorStyle::BlinkingBar
             }
@@ -234,12 +376,6 @@ impl LeaderToggle {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Screen {
-    Init,
-    Editor,
-}
-
 struct DocLinesCache {
     raw: String,
     format: crate::render::DocFormat,
@@ -248,8 +384,7 @@ struct DocLinesCache {
 
 impl App {
     fn with_screen(
-        screen: Screen,
-        documents: Vec<EditorDocument>,
+        screen: AppScreen,
         terminal_width: u16,
         terminal_height: u16,
         ui_event_rx: Receiver<UIEvent>,
@@ -259,14 +394,10 @@ impl App {
             terminal_width,
             terminal_height,
             screen,
-            documents,
-            active_document: 0,
             ui_event_rx,
             lsp: LspCoordinator::new(),
             fs: Box::new(RealFs),
             explorer: FileExplorer::default(),
-            init_screen: InitScreenState::default(),
-            close_tab_confirm: false,
             last_cursor_style: None,
         }
     }
@@ -296,8 +427,7 @@ impl App {
             file_path,
         );
         Self::with_screen(
-            Screen::Editor,
-            vec![document],
+            AppScreen::Editor(EditorWorkspace::new(document)),
             terminal_width,
             terminal_height,
             ui_event_rx,
@@ -337,8 +467,7 @@ impl App {
         ui_event_rx: Receiver<UIEvent>,
     ) -> Self {
         Self::with_screen(
-            Screen::Init,
-            Vec::new(),
+            AppScreen::Init(InitScreenState::default()),
             terminal_width,
             terminal_height,
             ui_event_rx,
@@ -358,8 +487,8 @@ impl App {
     }
 
     pub fn run(&mut self, terminal: &mut DefaultTerminal) -> Result<(), Box<dyn Error>> {
-        if self.screen == Screen::Editor && !self.documents.is_empty() {
-            self.active_document_mut().refresh_window();
+        if let Some(ws) = self.editor_mut() {
+            ws.active_mut().refresh_window();
         }
         let mut scheduler = EventScheduler::new(Instant::now());
 
@@ -417,7 +546,9 @@ impl App {
             UIEvent::KeyPressEvent(key_event) => self.handle_key_event(key_event),
             UIEvent::PasteEvent(pasted_string) => match self.focus_target() {
                 FocusTarget::InitInput => {
-                    if !self.init_screen.handle_paste(&pasted_string) {
+                    if let Some(init) = self.init_screen_mut()
+                        && !init.handle_paste(&pasted_string)
+                    {
                         return Ok(EventRedrawKind::None);
                     }
                 }
@@ -433,8 +564,9 @@ impl App {
                     }
                 }
                 FocusTarget::CompletionList | FocusTarget::Editor
-                    if !self.documents.is_empty()
-                        && matches!(self.active_document().mode, Mode::Insert) =>
+                    if self
+                        .editor()
+                        .is_some_and(|ws| matches!(ws.active().mode, Mode::Insert)) =>
                 {
                     let normalized = normalize_pasted_multiline(&pasted_string);
                     if normalized.is_empty() {
@@ -486,7 +618,7 @@ impl App {
             UIEvent::ResizeEvent { width, height } => {
                 self.terminal_width = width;
                 self.terminal_height = height;
-                if self.screen == Screen::Editor && !self.documents.is_empty() {
+                if self.editor().is_some() {
                     self.sync_active_document_size();
                 }
             }
@@ -496,11 +628,7 @@ impl App {
     }
 
     fn process_lsp_event(&mut self, event: LspEvent) -> EventRedrawKind {
-        let active_doc_id = if self.documents.is_empty() || self.screen != Screen::Editor {
-            None
-        } else {
-            Some(self.active_document().id())
-        };
+        let active_doc_id = self.editor().map(|ws| ws.active().id());
         match self.lsp.handle_event(event, active_doc_id) {
             LspEventOutcome::Ignored => return EventRedrawKind::None,
             LspEventOutcome::Initialized => {
@@ -545,10 +673,9 @@ impl App {
                 items,
                 is_incomplete,
             } => {
-                if self.documents.is_empty() || self.screen != Screen::Editor {
+                let Some(mode) = self.editor().map(|ws| ws.active().mode) else {
                     return EventRedrawKind::None;
-                }
-                let mode = self.active_document().mode;
+                };
                 let prefix = self.identifier_prefix_at_cursor();
                 match self.active_document_mut().completion.on_items_received(
                     items,
@@ -566,7 +693,7 @@ impl App {
                 }
             }
             LspEventOutcome::CompletionItemResolved { item } => {
-                if self.documents.is_empty() || self.screen != Screen::Editor {
+                if self.editor().is_none() {
                     return EventRedrawKind::None;
                 }
                 return if self.handle_lsp_completion_item_resolved(*item) {
@@ -576,50 +703,44 @@ impl App {
                 };
             }
             LspEventOutcome::CodeActions { actions } => {
-                if self.documents.is_empty() || self.screen != Screen::Editor {
+                if self.editor().is_none() {
                     return EventRedrawKind::None;
                 }
                 self.handle_lsp_code_actions(actions);
             }
             LspEventOutcome::CodeActionResolved { action } => {
-                if self.documents.is_empty() || self.screen != Screen::Editor {
+                if self.editor().is_none() {
                     return EventRedrawKind::None;
                 }
                 self.handle_lsp_code_action_resolved(*action);
             }
             LspEventOutcome::FormattingEdits { edits } => {
-                if self.documents.is_empty() || self.screen != Screen::Editor {
+                if self.editor().is_none() {
                     return EventRedrawKind::None;
                 }
                 self.handle_lsp_formatting_edits(edits);
             }
             LspEventOutcome::Definition { locations } => {
-                if self.documents.is_empty()
-                    || self.screen != Screen::Editor
-                    || self.close_tab_confirm
-                    || matches!(self.active_document().mode, Mode::Exiting)
-                {
+                if self.editor().is_none_or(|ws| {
+                    ws.close_tab_confirm() || matches!(ws.active().mode, Mode::Exiting)
+                }) {
                     return EventRedrawKind::None;
                 }
                 self.handle_lsp_definition(locations);
             }
             LspEventOutcome::Hover { hover } => {
-                if self.documents.is_empty() || self.screen != Screen::Editor {
+                if self.editor().is_none() {
                     return EventRedrawKind::None;
                 }
                 self.handle_lsp_hover(hover);
             }
             LspEventOutcome::RequestCancelled { kind } => {
-                if self.documents.is_empty() || self.screen != Screen::Editor {
+                let Some(ws) = self.editor_mut() else {
                     return EventRedrawKind::None;
-                }
+                };
                 match kind {
                     LspRequestKind::Completion | LspRequestKind::CompletionResolve => {
-                        return match self
-                            .active_document_mut()
-                            .completion
-                            .on_cancelled_or_failed(kind)
-                        {
+                        return match ws.active_mut().completion.on_cancelled_or_failed(kind) {
                             CompletionCancelOutcome::ResolveCleared {
                                 had_visible_loading: true,
                             } => EventRedrawKind::Immediate,
@@ -631,7 +752,7 @@ impl App {
                         };
                     }
                     LspRequestKind::CodeAction | LspRequestKind::CodeActionResolve => {
-                        let was_open = self.active_document_mut().code_actions.close();
+                        let was_open = ws.active_mut().code_actions.close();
                         return if was_open {
                             EventRedrawKind::Immediate
                         } else {
@@ -639,7 +760,7 @@ impl App {
                         };
                     }
                     LspRequestKind::Formatting => {
-                        self.active_document_mut().formatting_pending_version = None;
+                        ws.active_mut().lsp.clear_formatting_pending();
                         return EventRedrawKind::None;
                     }
                     LspRequestKind::Definition
@@ -650,7 +771,7 @@ impl App {
                 }
             }
             LspEventOutcome::RequestFailed { kind, message } => {
-                if self.documents.is_empty() || self.screen != Screen::Editor {
+                if self.editor().is_none() {
                     return EventRedrawKind::None;
                 }
                 match kind {
@@ -677,7 +798,7 @@ impl App {
                         self.active_document_mut().code_actions.close();
                     }
                     LspRequestKind::Formatting => {
-                        self.active_document_mut().formatting_pending_version = None;
+                        self.active_document_mut().lsp.clear_formatting_pending();
                     }
                     LspRequestKind::Definition
                     | LspRequestKind::Hover
@@ -851,13 +972,19 @@ mod event_routing_tests {
 
         // 4. Formatting, Hover, Definition, ExecuteCommand clear pending tokens silently
         let fmt_token = app.lsp.track_request_for_test(LspRequestKind::Formatting);
-        app.active_document_mut().formatting_pending_version = Some(1);
+        let doc_uri = app.active_document().lsp.uri().cloned().expect("doc uri");
+        app.active_document_mut().lsp.set_open_for_test(doc_uri, 1);
+        app.active_document_mut()
+            .lsp
+            .as_open_mut()
+            .expect("open doc")
+            .set_formatting_pending(1);
         app.process_ui_event(UIEvent::Lsp(LspEvent::RequestCancelled {
             token: fmt_token,
             kind: LspRequestKind::Formatting,
         }))
         .unwrap();
-        assert_eq!(app.active_document().formatting_pending_version, None);
+        assert_eq!(app.active_document().lsp.formatting_pending_version(), None);
         assert!(!app.lsp.has_pending_request(LspRequestKind::Formatting));
 
         for kind in [
@@ -878,7 +1005,7 @@ mod event_routing_tests {
         let mut app = test_editor_app("fn main() {}\n", "stale_test.rs");
         let (active_id, _lsp_rx) = attach_dummy_lsp_session(&mut app);
         let stale_id = active_id + 99;
-        let doc_uri = app.active_document().document_uri.clone().expect("doc uri");
+        let doc_uri = app.active_document().lsp.uri().cloned().expect("doc uri");
 
         app.process_ui_event(UIEvent::Lsp(LspEvent::Log {
             session_id: stale_id,
@@ -1023,18 +1150,18 @@ mod event_routing_tests {
             LspRange::new(LspPosition::new(0, 0), LspPosition::new(0, 2)),
         );
 
-        app.close_tab_confirm = true;
+        app.editor_mut().unwrap().set_close_tab_confirm(true);
         let token1 = app.lsp.track_request_for_test(LspRequestKind::Definition);
         app.process_ui_event(UIEvent::Lsp(LspEvent::Definition {
             token: token1,
             locations: vec![loc.clone()],
         }))
         .unwrap();
-        assert_eq!(app.documents.len(), 1);
-        assert_eq!(app.active_document, 0);
+        assert_eq!(app.editor().unwrap().len(), 1);
+        assert_eq!(app.editor().unwrap().active_index(), 0);
         assert!(!app.lsp.has_pending_request(LspRequestKind::Definition));
 
-        app.close_tab_confirm = false;
+        app.editor_mut().unwrap().set_close_tab_confirm(false);
         app.active_document_mut().mode = Mode::Exiting;
         let token2 = app.lsp.track_request_for_test(LspRequestKind::Definition);
         app.process_ui_event(UIEvent::Lsp(LspEvent::Definition {
@@ -1042,8 +1169,8 @@ mod event_routing_tests {
             locations: vec![loc],
         }))
         .unwrap();
-        assert_eq!(app.documents.len(), 1);
-        assert_eq!(app.active_document, 0);
+        assert_eq!(app.editor().unwrap().len(), 1);
+        assert_eq!(app.editor().unwrap().active_index(), 0);
     }
 
     #[test]
@@ -1062,12 +1189,12 @@ mod event_routing_tests {
         assert_eq!(buf, "line1\nline2\nline3");
 
         // 2. Blocked when close_tab_confirm or show_message_request is active
-        app.close_tab_confirm = true;
+        app.editor_mut().unwrap().set_close_tab_confirm(true);
         let redraw = app
             .process_ui_event(UIEvent::PasteEvent("blocked".to_string()))
             .unwrap();
         assert_eq!(redraw, EventRedrawKind::None);
-        app.close_tab_confirm = false;
+        app.editor_mut().unwrap().set_close_tab_confirm(false);
         app.lsp
             .set_show_message_request_for_test(ShowMessageRequestState::new_for_test(
                 1.into(),
@@ -1100,13 +1227,19 @@ mod event_routing_tests {
         // 4. Init screen NewFile/OpenFile prompt receives sanitized single-line paste
         let (_tx, rx) = mpsc::channel();
         let mut init_app = App::new_init(80, 24, rx);
-        init_app.init_screen.input_mode = Some(InitInputMode::OpenFile);
-        init_app.init_screen.set_error("previous error".to_string());
+        init_app
+            .init_screen_mut()
+            .unwrap()
+            .start_input_for_test(InitInputMode::OpenFile);
+        init_app
+            .init_screen_mut()
+            .unwrap()
+            .set_error("previous error".to_string());
         init_app
             .process_ui_event(UIEvent::PasteEvent("/tmp/hello.rs\r\n".to_string()))
             .unwrap();
-        assert_eq!(init_app.init_screen.input(), "/tmp/hello.rs");
-        assert!(init_app.init_screen.error().is_none());
+        assert_eq!(init_app.init_screen().unwrap().input(), "/tmp/hello.rs");
+        assert!(init_app.init_screen().unwrap().error().is_none());
     }
 
     #[test]
@@ -1337,7 +1470,10 @@ mod event_routing_tests {
         let mut init_app = App::new_init(80, 24, rx);
         assert_eq!(init_app.focus_target(), FocusTarget::InitMenu);
         assert_eq!(init_app.desired_cursor_style(), SetCursorStyle::SteadyBlock);
-        init_app.init_screen.input_mode = Some(InitInputMode::OpenFile);
+        init_app
+            .init_screen_mut()
+            .unwrap()
+            .start_input_for_test(InitInputMode::OpenFile);
         assert_eq!(init_app.focus_target(), FocusTarget::InitInput);
         assert_eq!(init_app.desired_cursor_style(), SetCursorStyle::BlinkingBar);
         init_app.explorer.open = true;
@@ -1395,7 +1531,7 @@ mod event_routing_tests {
         assert_eq!(app.focus_target(), FocusTarget::Explorer);
         assert_eq!(app.desired_cursor_style(), SetCursorStyle::SteadyBlock);
 
-        app.close_tab_confirm = true;
+        app.editor_mut().unwrap().set_close_tab_confirm(true);
         assert_eq!(app.focus_target(), FocusTarget::CloseTabConfirm);
         assert_eq!(app.desired_cursor_style(), SetCursorStyle::SteadyBlock);
     }

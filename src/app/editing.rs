@@ -183,11 +183,20 @@ impl App {
     }
 
     pub(super) fn dirty_tab_count(&self) -> usize {
-        self.documents.iter().filter(|doc| doc.is_dirty()).count()
+        self.editor().map_or(0, |ws| {
+            ws.documents().iter().filter(|doc| doc.is_dirty()).count()
+        })
     }
 
     pub(super) fn save_file_for_tab(&mut self, tab_idx: usize) -> io::Result<()> {
-        let Some(doc) = self.documents.get(tab_idx) else {
+        let Some(ws) = self.editor() else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid tab index",
+            ));
+        };
+        let is_active = tab_idx == ws.active_index();
+        let Some(doc) = ws.documents().get(tab_idx) else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "invalid tab index",
@@ -200,8 +209,7 @@ impl App {
             ));
         }
         let file_path = doc.file_path.clone();
-        let doc_opened = doc.document_opened;
-        let doc_uri = doc.document_uri.clone();
+        let doc_open_uri = doc.lsp.as_open().map(|open| open.uri().clone());
 
         let content = {
             let tree = doc.tree();
@@ -212,34 +220,46 @@ impl App {
 
         self.fs.write_atomic(Path::new(&file_path), &content)?;
 
-        if let Some(doc) = self.documents.get_mut(tab_idx) {
+        if let Some(ws) = self.editor_mut()
+            && let Some(doc) = ws.documents_mut().get_mut(tab_idx)
+        {
             doc.mark_clean();
         }
-        if tab_idx == self.active_document {
+        if is_active {
             self.lsp_did_save(content);
-        } else {
-            self.lsp_did_save_document(doc_opened, doc_uri.as_ref(), content);
+        } else if let Some(ref uri) = doc_open_uri {
+            self.lsp_did_save_document(uri, content);
         }
         Ok(())
     }
 
     pub fn save_file(&mut self) -> io::Result<()> {
-        self.save_file_for_tab(self.active_document)
+        let Some(active) = self.editor().map(EditorWorkspace::active_index) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "no active document",
+            ));
+        };
+        self.save_file_for_tab(active)
     }
 
     pub(super) fn save_all_dirty_tabs(&mut self) -> io::Result<()> {
-        let dirty_indices: Vec<usize> = self
-            .documents
+        let Some(ws) = self.editor() else {
+            return Ok(());
+        };
+        let dirty_indices: Vec<usize> = ws
+            .documents()
             .iter()
             .enumerate()
             .filter_map(|(idx, doc)| doc.is_dirty().then_some(idx))
             .collect();
-        if dirty_indices.is_empty() && !self.documents.is_empty() {
+        if dirty_indices.is_empty() {
             return self.save_file();
         }
         for tab_idx in dirty_indices {
             if let Err(err) = self.save_file_for_tab(tab_idx) {
-                if tab_idx != self.active_document {
+                let is_other = self.editor().is_some_and(|ws| tab_idx != ws.active_index());
+                if is_other {
                     if matches!(self.active_document().mode, Mode::Exiting) {
                         self.active_document_mut().mode = Mode::Normal;
                     }
@@ -347,10 +367,10 @@ impl App {
     }
 
     fn autosave_on_normal_mode(&mut self) {
-        if self.documents.is_empty()
-            || !self.active_document().is_dirty()
-            || self.active_document().file_path.is_empty()
-        {
+        let should_save = self
+            .editor()
+            .is_some_and(|ws| ws.active().is_dirty() && !ws.active().file_path.is_empty());
+        if !should_save {
             return;
         }
         match self.save_file() {
@@ -479,7 +499,7 @@ impl App {
     }
 
     fn handle_code_action_key(&mut self, key: event::KeyEvent, ctx: OperatorContext) {
-        let version = self.active_document().document_version;
+        let version = self.active_document().lsp.version();
         match self
             .active_document_mut()
             .code_actions
@@ -758,7 +778,7 @@ impl App {
     }
 
     fn handle_completion_docs_key(&mut self, key: event::KeyEvent) {
-        let doc = &mut self.documents[self.active_document];
+        let doc = self.active_document_mut();
         doc.lsp_status_message = None;
         let outcome = doc
             .completion
@@ -775,7 +795,7 @@ impl App {
     }
 
     fn handle_completion_list_key(&mut self, key: event::KeyEvent) {
-        let doc = &mut self.documents[self.active_document];
+        let doc = self.active_document_mut();
         doc.lsp_status_message = None;
         let outcome = doc
             .completion
@@ -869,13 +889,6 @@ impl App {
     pub(super) fn visual_selection_range(&self) -> Option<Range<usize>> {
         let doc = self.active_document();
         doc.viewport.selection_range(doc.tree(), doc.cursor_mode())
-    }
-    pub(super) fn ensure_syntax_window_for_viewport(&mut self) {
-        if self.documents.is_empty() {
-            return;
-        }
-        self.active_document_mut()
-            .ensure_syntax_window_for_viewport();
     }
 
     /// Forwards a committed document edit to the language server, if any.
@@ -1334,8 +1347,9 @@ mod tests {
         );
         app.set_fs(mem);
         app.lsp.attach_channel_for_test(lsp_tx);
-        app.active_document_mut().document_opened = true;
-        app.active_document_mut().document_uri = Some(path_to_uri(file_path).unwrap());
+        app.active_document_mut()
+            .lsp
+            .set_open_for_test(path_to_uri(file_path).unwrap(), 0);
         app.active_document_mut().compute_line_starts_with_no_wrap();
 
         // Clean buffer exiting insert mode does not set Saved status or send didSave.
@@ -1589,7 +1603,7 @@ mod tests {
         app.set_fs(mem);
         app.active_document_mut().compute_line_starts_with_no_wrap();
         app.open_file_in_tab(file1, OpenMode::ExistingOnly).unwrap();
-        assert_eq!(app.active_document, 1);
+        assert_eq!(app.editor().unwrap().active_index(), 1);
 
         // Make Tab 0 dirty while Tab 1 (active) stays clean.
         app.switch_tab(0);
@@ -1619,7 +1633,7 @@ mod tests {
         assert!(matches!(app.active_document().mode, Mode::Exiting));
         press(&mut app, KeyCode::Char('y'));
         assert!(app.exit);
-        assert_eq!(app.active_document, 1);
+        assert_eq!(app.editor().unwrap().active_index(), 1);
         assert_eq!(app.dirty_tab_count(), 0);
         assert_eq!(
             app.fs.read_to_string(Path::new(file0)).unwrap(),
@@ -1645,15 +1659,23 @@ mod tests {
         // Unnamed dirty Tab 0 causes `q` -> `Enter` to fail save, switch to Tab 0, and NOT exit.
         app.exit = false;
         app.active_document_mut().mode = Mode::Normal;
-        app.documents[0].file_path.clear();
+        app.editor_mut()
+            .unwrap()
+            .get_mut(0)
+            .unwrap()
+            .file_path
+            .clear();
         app.switch_tab(1);
         press(&mut app, KeyCode::Char('q'));
         assert!(matches!(app.active_document().mode, Mode::Exiting));
         press(&mut app, KeyCode::Enter);
         assert!(!app.exit);
-        assert_eq!(app.active_document, 0);
+        assert_eq!(app.editor().unwrap().active_index(), 0);
         assert!(matches!(app.active_document().mode, Mode::Normal));
-        assert!(matches!(app.documents[1].mode, Mode::Normal));
+        assert!(matches!(
+            app.editor().unwrap().get(1).unwrap().mode,
+            Mode::Normal
+        ));
         assert!(matches!(
             app.active_document().lsp_status_message,
             Some((ref msg, MessageType::Error)) if msg.starts_with("Save failed:")
@@ -1773,12 +1795,18 @@ mod tests {
         // Jump back to line 0 and verify next viewport refresh performs a fresh parse
         // (`old_tree = None`) with valid highlights.
         app.jump_to_document_line(0);
-        app.ensure_syntax_window_for_viewport();
+        let query_range = app
+            .active_document()
+            .query_range(app.active_document().visible_start_byte());
+        let _ = app
+            .active_document_mut()
+            .highlight_visible_prepared(query_range);
         let syntax = app.active_document().syntax().unwrap();
         assert!(!syntax.is_dirty());
         let SyntaxWindow::Window {
             start: w_start,
             end: w_end,
+            ..
         } = syntax.window()
         else {
             panic!("expected syntax window after reparsing large file");
@@ -1820,7 +1848,12 @@ mod tests {
             .get_line_feed_count()
             .saturating_sub(1);
         app.jump_to_document_line(last_line);
-        app.ensure_syntax_window_for_viewport();
+        let query_range = app
+            .active_document()
+            .query_range(app.active_document().visible_start_byte());
+        let _ = app
+            .active_document_mut()
+            .highlight_visible_prepared(query_range);
         let syntax = app.active_document().syntax().unwrap();
         assert!(!syntax.is_dirty());
         assert!(
@@ -2116,7 +2149,7 @@ mod tests {
         press(&mut app, KeyCode::Char('g'));
         assert_eq!(
             app.active_document().input.pending_operator(),
-            Some(input::PendingOperator::Goto)
+            Some(input::PendingOperator::Goto { count: Some(3) })
         );
         press(&mut app, KeyCode::Char('g'));
         assert_eq!(app.active_document().current_hard_line(), 2);
@@ -2127,9 +2160,10 @@ mod tests {
         // `gd` invokes definition request (and reports unsupported capability when disabled).
         let (lsp_tx, _lsp_rx) = mpsc::channel();
         app.lsp.attach_channel_for_test(lsp_tx);
-        app.active_document_mut().document_opened = true;
-        app.active_document_mut().document_uri =
-            Some(path_to_uri(&std::env::temp_dir().join("test.txt")).unwrap());
+        app.active_document_mut().lsp.set_open_for_test(
+            path_to_uri(&std::env::temp_dir().join("test.txt")).unwrap(),
+            0,
+        );
         app.lsp.set_capabilities_for_test(ServerCapabilities {
             definition_provider: Some(DefinitionProvider::Bool(false)),
             ..Default::default()
@@ -2153,11 +2187,11 @@ mod tests {
             false,
             "second.txt".to_string(),
         );
-        app.documents.push(second_doc);
-        assert_eq!(app.active_document, 0);
+        app.editor_mut().unwrap().push(second_doc);
+        assert_eq!(app.editor().unwrap().active_index(), 0);
         press(&mut app, KeyCode::Char('g'));
         press(&mut app, KeyCode::Char('t'));
-        assert_eq!(app.active_document, 1);
+        assert_eq!(app.editor().unwrap().active_index(), 1);
     }
 
     fn type_chars(app: &mut App, text: &str) {

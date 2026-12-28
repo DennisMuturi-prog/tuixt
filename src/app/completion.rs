@@ -219,7 +219,9 @@ struct CompletionList {
     doc_focused: bool,
     doc_pane_gen: Option<u64>,
     pending_resolve_idx: Option<usize>,
+    resolve_started_at: Option<Instant>,
     resolved_indices: HashSet<usize>,
+    popup_inner_width: usize,
 }
 
 impl CompletionList {
@@ -254,6 +256,11 @@ impl CompletionList {
     fn selected_item_index(&self) -> Option<usize> {
         self.filtered_indices.get(self.selected).copied()
     }
+
+    fn had_visible_loading(&self) -> bool {
+        self.resolve_started_at
+            .is_some_and(|started| started.elapsed() >= DOC_LOADING_DELAY)
+    }
 }
 
 fn default_completion_doc_pane() -> FloatingPane {
@@ -263,8 +270,6 @@ fn default_completion_doc_pane() -> FloatingPane {
 /// Self-contained completion state machine, filtering, input handler, doc cache, and renderer.
 pub(super) struct CompletionSession {
     state: CompletionState,
-    resolve_started_at: Option<Instant>,
-    popup_inner_width: Option<usize>,
     doc_cache: Option<CompletionDocCacheEntry>,
     next_doc_gen: u64,
 }
@@ -273,8 +278,6 @@ impl Default for CompletionSession {
     fn default() -> Self {
         Self {
             state: CompletionState::Closed,
-            resolve_started_at: None,
-            popup_inner_width: None,
             doc_cache: None,
             next_doc_gen: 1,
         }
@@ -328,7 +331,7 @@ impl CompletionSession {
         if list.pending_resolve_idx != Some(selected_idx) {
             return None;
         }
-        let started = self.resolve_started_at?;
+        let started = list.resolve_started_at?;
         let deadline = started + DOC_LOADING_DELAY;
         (Instant::now() < deadline).then_some(deadline)
     }
@@ -377,13 +380,11 @@ impl CompletionSession {
     /// Drops completion state without emitting LSP cancel notifications.
     pub(super) fn clear(&mut self) {
         self.state = CompletionState::Closed;
-        self.resolve_started_at = None;
-        self.popup_inner_width = None;
     }
 
     /// Closes the completion session and reports which in-flight LSP requests to cancel.
     pub(super) fn close(&mut self) -> CompletionCancels {
-        let cancels = match std::mem::replace(&mut self.state, CompletionState::Closed) {
+        match std::mem::replace(&mut self.state, CompletionState::Closed) {
             CompletionState::Closed => CompletionCancels::NONE,
             CompletionState::Pending { .. } => CompletionCancels {
                 cancel_completion: true,
@@ -393,10 +394,7 @@ impl CompletionSession {
                 cancel_completion: false,
                 cancel_resolve: list.pending_resolve_idx.is_some(),
             },
-        };
-        self.resolve_started_at = None;
-        self.popup_inner_width = None;
-        cancels
+        }
     }
 
     pub(super) fn on_items_received(
@@ -410,8 +408,6 @@ impl CompletionSession {
             return CompletionReceiveOutcome::Ignored;
         }
         let old_state = std::mem::replace(&mut self.state, CompletionState::Closed);
-        self.resolve_started_at = None;
-        self.popup_inner_width = None;
 
         let prev = match old_state {
             CompletionState::Pending { triggered_by_char } => PreviousCompletion {
@@ -510,10 +506,7 @@ impl CompletionSession {
             (default_completion_doc_pane(), false, None, 0)
         };
 
-        self.popup_inner_width = Some(compute_completion_popup_inner_width(
-            &items,
-            &filtered_indices,
-        ));
+        let popup_inner_width = compute_completion_popup_inner_width(&items, &filtered_indices);
         self.state = CompletionState::Open(Box::new(CompletionList {
             all_items: items,
             filtered_indices,
@@ -526,20 +519,22 @@ impl CompletionSession {
             doc_focused,
             doc_pane_gen,
             pending_resolve_idx: None,
+            resolve_started_at: None,
             resolved_indices,
+            popup_inner_width,
         }));
         CompletionReceiveOutcome::Opened
     }
 
     pub(super) fn on_item_resolved(&mut self, resolved: CompletionItem) -> bool {
-        let had_visible_loading = self.had_visible_loading();
         let CompletionState::Open(ref mut list) = self.state else {
             return false;
         };
+        let had_visible_loading = list.had_visible_loading();
         let Some(item_idx) = list.pending_resolve_idx.take() else {
             return false;
         };
-        self.resolve_started_at = None;
+        list.resolve_started_at = None;
         let Some(item) = list.all_items.get_mut(item_idx) else {
             return had_visible_loading;
         };
@@ -581,11 +576,14 @@ impl CompletionSession {
                 }
             }
             LspRequestKind::CompletionResolve => {
-                let had_visible_loading = self.had_visible_loading();
-                self.resolve_started_at = None;
-                if let CompletionState::Open(ref mut list) = self.state {
+                let had_visible_loading = if let CompletionState::Open(ref mut list) = self.state {
+                    let had = list.had_visible_loading();
                     list.pending_resolve_idx = None;
-                }
+                    list.resolve_started_at = None;
+                    had
+                } else {
+                    false
+                };
                 CompletionCancelOutcome::ResolveCleared {
                     had_visible_loading,
                 }
@@ -629,7 +627,7 @@ impl CompletionSession {
     }
 
     fn refilter_outcome(&mut self, prefix: &str) -> CompletionEditOutcome {
-        let new_width = {
+        let should_close = {
             let CompletionState::Open(ref mut list) = self.state else {
                 return CompletionEditOutcome::None;
             };
@@ -638,15 +636,18 @@ impl CompletionSession {
             list.selected = 0;
             list.scroll_offset = 0;
             list.reset_doc_view();
-            (!list.filtered_indices.is_empty()).then(|| {
-                compute_completion_popup_inner_width(&list.all_items, &list.filtered_indices)
-            })
+            if list.filtered_indices.is_empty() {
+                true
+            } else {
+                list.popup_inner_width =
+                    compute_completion_popup_inner_width(&list.all_items, &list.filtered_indices);
+                false
+            }
         };
-        if let Some(width) = new_width {
-            self.popup_inner_width = Some(width);
-            CompletionEditOutcome::Refiltered
-        } else {
+        if should_close {
             CompletionEditOutcome::Close(self.close())
+        } else {
+            CompletionEditOutcome::Refiltered
         }
     }
 
@@ -692,19 +693,21 @@ impl CompletionSession {
     pub(super) fn begin_resolve(&mut self, item_idx: usize) {
         if let CompletionState::Open(ref mut list) = self.state {
             list.pending_resolve_idx = Some(item_idx);
+            list.resolve_started_at = Some(Instant::now());
         }
-        self.resolve_started_at = Some(Instant::now());
     }
 
     pub(super) fn abort_resolve(&mut self) {
         if let CompletionState::Open(ref mut list) = self.state {
             list.pending_resolve_idx = None;
+            list.resolve_started_at = None;
         }
-        self.resolve_started_at = None;
     }
 
     pub(super) fn finish_resolve_without_request(&mut self) {
-        self.resolve_started_at = None;
+        if let CompletionState::Open(ref mut list) = self.state {
+            list.resolve_started_at = None;
+        }
     }
 
     /// Closes the completion session for acceptance, returning the selected item
@@ -712,8 +715,6 @@ impl CompletionSession {
     /// Does not request cancellation of `textDocument/completion`.
     pub(super) fn accept_selected(&mut self) -> CompletionAcceptOutcome {
         let old = std::mem::replace(&mut self.state, CompletionState::Closed);
-        self.resolve_started_at = None;
-        self.popup_inner_width = None;
         let CompletionState::Open(list) = old else {
             return CompletionAcceptOutcome {
                 item: None,
@@ -847,10 +848,7 @@ impl CompletionSession {
             return false;
         };
         let is_resolving = list.pending_resolve_idx == Some(item_idx);
-        let show_loading = is_resolving
-            && self
-                .resolve_started_at
-                .is_some_and(|started| started.elapsed() >= DOC_LOADING_DELAY);
+        let show_loading = is_resolving && list.had_visible_loading();
         if item.documentation.is_none() && item.detail.is_none() && !show_loading {
             return false;
         }
@@ -905,18 +903,7 @@ impl CompletionSession {
             .unwrap_or(u16::MAX)
             .min(area.height);
 
-        let max_inner_width = u16::try_from(self.popup_inner_width.unwrap_or_else(|| {
-            list.filtered_indices
-                .iter()
-                .skip(list.scroll_offset)
-                .take(visible_count)
-                .filter_map(|&idx| list.all_items.get(idx))
-                .map(completion_item_inner_width)
-                .max()
-                .unwrap_or(18)
-                .clamp(22, 62)
-        }))
-        .unwrap_or(u16::MAX);
+        let max_inner_width = u16::try_from(list.popup_inner_width).unwrap_or(u16::MAX);
         let popup_width = max_inner_width.saturating_add(2).min(area.width);
 
         let cursor_x = anchor
@@ -1231,11 +1218,6 @@ impl CompletionSession {
         }
     }
 
-    fn had_visible_loading(&self) -> bool {
-        self.resolve_started_at
-            .is_some_and(|started| started.elapsed() >= DOC_LOADING_DELAY)
-    }
-
     #[cfg(test)]
     pub(super) fn cached_doc_buffer(
         &mut self,
@@ -1271,8 +1253,7 @@ impl CompletionSession {
     ) {
         let filtered_indices: Vec<usize> = (0..items.len()).collect();
         let lowercase_filter_keys = completion_filter_keys(&items);
-        self.popup_inner_width = None;
-        self.resolve_started_at = None;
+        let popup_inner_width = compute_completion_popup_inner_width(&items, &filtered_indices);
         self.state = CompletionState::Open(Box::new(CompletionList {
             all_items: items,
             filtered_indices,
@@ -1285,7 +1266,9 @@ impl CompletionSession {
             doc_focused,
             doc_pane_gen: None,
             pending_resolve_idx: None,
+            resolve_started_at: None,
             resolved_indices: HashSet::new(),
+            popup_inner_width,
         }));
     }
 
@@ -1345,12 +1328,17 @@ impl CompletionSession {
 
     #[cfg(test)]
     pub(super) fn has_resolve_started_at(&self) -> bool {
-        self.resolve_started_at.is_some()
+        matches!(
+            self.state,
+            CompletionState::Open(ref list) if list.resolve_started_at.is_some()
+        )
     }
 
     #[cfg(test)]
     pub(super) fn set_resolve_started_at_for_test(&mut self, started: Option<Instant>) {
-        self.resolve_started_at = started;
+        if let CompletionState::Open(ref mut list) = self.state {
+            list.resolve_started_at = started;
+        }
     }
 
     #[cfg(test)]

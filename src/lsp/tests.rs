@@ -218,14 +218,11 @@ fn initialize_lsp_completes_handshake_and_writes_initialized_notification() {
 
     let (sink, rx) = event_sink_channel();
     let lifecycle = LspLifecycle::with_session(0);
-    let connection = initialize_lsp(
+    let connection = UninitializedLspWire::new(
         BufWriter::new(Vec::<u8>::new()),
         BufReader::new(io::Cursor::new(server_input)),
-        None,
-        "test-project".to_string(),
-        &sink,
-        &lifecycle,
     )
+    .initialize(None, "test-project".to_string(), &sink, &lifecycle)
     .expect("initialize should succeed");
 
     assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
@@ -244,26 +241,29 @@ fn initialize_lsp_completes_handshake_and_writes_initialized_notification() {
 }
 
 #[test]
-fn install_connection_and_notify_skips_initialized_event_when_shutdown_requested() {
+fn install_and_split_skips_initialized_event_when_shutdown_requested() {
     let (sink, rx) = event_sink_channel();
-    let (to_lsp_tx, _to_lsp_rx) = mpsc::channel();
     let lifecycle = LspLifecycle::with_session(99);
     lifecycle.shutdown_requested.store(true, Ordering::Release);
 
-    let installed =
-        install_connection_and_notify(&lifecycle, &to_lsp_tx, InitializeResult::default(), &sink);
-    assert!(!installed);
+    let wire = InitializedLspWire {
+        writer: BufWriter::new(Vec::<u8>::new()),
+        reader: BufReader::new(io::Cursor::new(Vec::<u8>::new())),
+        init_result: InitializeResult::default(),
+    };
+    let installed = wire.install_and_split(&lifecycle, &sink);
+    assert!(installed.is_none());
     assert!(lifecycle.to_lsp_tx.lock().unwrap().is_none());
     assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
 
     let lifecycle_ok = LspLifecycle::with_session(100);
-    let installed_ok = install_connection_and_notify(
-        &lifecycle_ok,
-        &to_lsp_tx,
-        InitializeResult::default(),
-        &sink,
-    );
-    assert!(installed_ok);
+    let wire_ok = InitializedLspWire {
+        writer: BufWriter::new(Vec::<u8>::new()),
+        reader: BufReader::new(io::Cursor::new(Vec::<u8>::new())),
+        init_result: InitializeResult::default(),
+    };
+    let installed_ok = wire_ok.install_and_split(&lifecycle_ok, &sink);
+    assert!(installed_ok.is_some());
     assert!(lifecycle_ok.to_lsp_tx.lock().unwrap().is_some());
     assert!(matches!(
         rx.try_recv().unwrap(),
@@ -279,14 +279,11 @@ fn initialize_lsp_aborts_when_shutdown_already_requested() {
     let (sink, rx) = event_sink_channel();
     let lifecycle = LspLifecycle::with_session(0);
     lifecycle.shutdown_requested.store(true, Ordering::Release);
-    let result = initialize_lsp(
+    let result = UninitializedLspWire::new(
         BufWriter::new(Vec::<u8>::new()),
         BufReader::new(io::Cursor::new(Vec::<u8>::new())),
-        None,
-        "test-project".to_string(),
-        &sink,
-        &lifecycle,
-    );
+    )
+    .initialize(None, "test-project".to_string(), &sink, &lifecycle);
     assert!(result.is_none());
     assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
 }
@@ -618,14 +615,11 @@ fn handles_definition_and_hover_responses() {
 fn initialize_lsp_emits_setup_failed_on_eof_or_read_error() {
     let (sink, rx) = event_sink_channel();
     let lifecycle = LspLifecycle::with_session(9);
-    let result = initialize_lsp(
+    let result = UninitializedLspWire::new(
         BufWriter::new(Vec::<u8>::new()),
         BufReader::new(io::Cursor::new(Vec::<u8>::new())),
-        None,
-        "test-project".to_string(),
-        &sink,
-        &lifecycle,
-    );
+    )
+    .initialize(None, "test-project".to_string(), &sink, &lifecycle);
     assert!(result.is_none());
     assert!(matches!(
         rx.try_recv().unwrap(),
@@ -636,14 +630,11 @@ fn initialize_lsp_emits_setup_failed_on_eof_or_read_error() {
 
     let (sink, rx) = event_sink_channel();
     let lifecycle = LspLifecycle::with_session(10);
-    let result = initialize_lsp(
+    let result = UninitializedLspWire::new(
         BufWriter::new(Vec::<u8>::new()),
         BufReader::new(FailingReader),
-        None,
-        "test-project".to_string(),
-        &sink,
-        &lifecycle,
-    );
+    )
+    .initialize(None, "test-project".to_string(), &sink, &lifecycle);
     assert!(result.is_none());
     assert!(matches!(
         rx.try_recv().unwrap(),
@@ -658,14 +649,11 @@ fn initialize_lsp_emits_setup_failed_on_eof_or_read_error() {
         .unwrap();
     let (sink, rx) = event_sink_channel();
     let lifecycle = LspLifecycle::with_session(11);
-    let result = initialize_lsp(
+    let result = UninitializedLspWire::new(
         BufWriter::new(Vec::<u8>::new()),
         BufReader::new(io::Cursor::new(err_input)),
-        None,
-        "test-project".to_string(),
-        &sink,
-        &lifecycle,
-    );
+    )
+    .initialize(None, "test-project".to_string(), &sink, &lifecycle);
     assert!(result.is_none());
     assert!(matches!(
         rx.try_recv().unwrap(),
@@ -838,14 +826,9 @@ fn shutdown_during_initialize_kills_process_group_promptly_without_hanging() {
         thread_lifecycle.set_child_control(Arc::new(ProcessChildControl::new(child)));
         thread_spawned.store(true, Ordering::Release);
 
-        let _ = initialize_lsp(
-            BufWriter::new(child_stdin),
-            BufReader::new(child_stdout),
-            None,
-            "hang-test".to_string(),
-            &sink,
-            &thread_lifecycle,
-        );
+        let _ =
+            UninitializedLspWire::new(BufWriter::new(child_stdin), BufReader::new(child_stdout))
+                .initialize(None, "hang-test".to_string(), &sink, &thread_lifecycle);
         thread_lifecycle.cleanup_child();
     });
 
@@ -855,7 +838,7 @@ fn shutdown_during_initialize_kills_process_group_promptly_without_hanging() {
     }
     assert!(spawned.load(Ordering::Acquire));
 
-    let mut handle = LspHandle {
+    let handle = LspHandle {
         lifecycle,
         join_handle: Some(join_handle),
         shut_down: false,
@@ -1053,7 +1036,7 @@ fn in_memory_transport_runs_full_handshake_request_and_shutdown() {
 
     let (sink, rx) = event_sink_channel();
     let transport = InMemoryTransport::new(client_to_server_w, client_from_server_r);
-    let mut handle = start_lsp_with_transport(
+    let handle = start_lsp_with_transport(
         77,
         Language::Rust,
         None,

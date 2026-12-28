@@ -1,7 +1,7 @@
 use crossterm::event::{KeyCode, KeyEvent};
 
 use crate::{
-    buffer::Buffer,
+    buffer::{Buffer, ReadOnly},
     text::ReadOnlyText,
     view::{
         BufferView, Motion, NormalAction, NormalKeyParser, SearchDirection, SearchInput,
@@ -22,7 +22,7 @@ pub enum PaneKeyOutcome {
 /// panes are read-only instances of the same view machinery used for files.
 #[derive(Debug)]
 pub struct FloatingPane {
-    pub buffer: Buffer,
+    pub buffer: Buffer<ReadOnly>,
     pub view: BufferView,
     pub title: String,
     keymap: NormalKeyParser,
@@ -48,7 +48,7 @@ impl FloatingPane {
     #[must_use]
     pub fn from_buffer(
         title: impl Into<String>,
-        buffer: Buffer,
+        buffer: Buffer<ReadOnly>,
         width: usize,
         height: usize,
         wrap: bool,
@@ -152,18 +152,16 @@ impl FloatingPane {
             }
             return PaneKeyOutcome::Handled;
         }
-        if self.view.mode == ViewMode::Visual {
+        if matches!(self.view.mode, ViewMode::Visual { .. }) {
             let action = self.keymap.feed(key);
             return match action {
                 NormalAction::ToggleVisual => {
                     self.view.mode = ViewMode::Normal;
-                    self.view.visual_anchor = None;
                     PaneKeyOutcome::Handled
                 }
                 NormalAction::Yank => {
                     let range = self.view.selection_range(self.buffer.text());
                     self.view.mode = ViewMode::Normal;
-                    self.view.visual_anchor = None;
                     if let Some(range) = range {
                         let mut copied = String::new();
                         self.buffer
@@ -193,7 +191,6 @@ impl FloatingPane {
                 }
                 NormalAction::Cancel => {
                     self.view.mode = ViewMode::Normal;
-                    self.view.visual_anchor = None;
                     PaneKeyOutcome::Handled
                 }
                 NormalAction::Pending | NormalAction::Unhandled => PaneKeyOutcome::Handled,
@@ -208,8 +205,9 @@ impl FloatingPane {
                 PaneKeyOutcome::Handled
             }
             NormalAction::ToggleVisual => {
-                self.view.mode = ViewMode::Visual;
-                self.view.visual_anchor = Some(self.view.cursor.index);
+                self.view.mode = ViewMode::Visual {
+                    anchor: self.view.cursor.index,
+                };
                 PaneKeyOutcome::Handled
             }
             NormalAction::Yank => PaneKeyOutcome::Handled,
@@ -430,9 +428,8 @@ mod tests {
             press(&mut pane, KeyCode::Char('v')),
             PaneKeyOutcome::Handled
         );
-        assert_eq!(pane.view.mode, ViewMode::Visual);
+        assert_eq!(pane.view.mode, ViewMode::Visual { anchor: 0 });
         assert_eq!(press(&mut pane, KeyCode::Esc), PaneKeyOutcome::Handled);
         assert_eq!(pane.view.mode, ViewMode::Normal);
-        assert_eq!(pane.view.visual_anchor, None);
     }
 }

@@ -27,11 +27,333 @@ const MAX_SERVER_LOGS: usize = 100;
 
 type LspStarter = Box<dyn FnMut(Language, Option<&Path>, u64) -> LspHandle>;
 
-struct ActiveLspSession {
+struct StartingSession {
     id: u64,
     language: Language,
     root_path: Option<PathBuf>,
     handle: LspHandle,
+}
+
+impl StartingSession {
+    fn into_ready(
+        self,
+        tx: Sender<ToLspMessage>,
+        capabilities: ServerCapabilities,
+        server_info: Option<ServerInfo>,
+    ) -> ReadySession {
+        ReadySession {
+            meta: self,
+            tx,
+            capabilities,
+            server_info,
+            pending_requests: HashMap::new(),
+            progress: Vec::new(),
+            show_message_request: None,
+        }
+    }
+}
+
+struct ReadySession {
+    meta: StartingSession,
+    tx: Sender<ToLspMessage>,
+    capabilities: ServerCapabilities,
+    server_info: Option<ServerInfo>,
+    pending_requests: HashMap<LspRequestKind, u64>,
+    progress: Vec<LspProgressItem>,
+    show_message_request: Option<ShowMessageRequestState>,
+}
+
+impl ReadySession {
+    fn document_sync_kind(&self) -> TextDocumentSyncKind {
+        match self.capabilities.text_document_sync.as_ref() {
+            Some(TextDocumentSync::Kind(kind)) => *kind,
+            Some(TextDocumentSync::Options(opts)) => {
+                opts.change.unwrap_or(TextDocumentSyncKind::None)
+            }
+            None => TextDocumentSyncKind::Incremental,
+        }
+    }
+
+    fn save_notification_mode(&self) -> SaveNotificationMode {
+        match self.capabilities.text_document_sync.as_ref() {
+            Some(TextDocumentSync::Kind(TextDocumentSyncKind::None)) => SaveNotificationMode::Skip,
+            Some(TextDocumentSync::Options(opts)) => match opts.save.as_ref() {
+                Some(Save::Bool(false)) => SaveNotificationMode::Skip,
+                Some(Save::Bool(true)) => SaveNotificationMode::WithoutText,
+                Some(Save::SaveOptions(save_opts)) => {
+                    if save_opts.include_text == Some(true) {
+                        SaveNotificationMode::IncludeText
+                    } else {
+                        SaveNotificationMode::WithoutText
+                    }
+                }
+                None => {
+                    if opts.change == Some(TextDocumentSyncKind::None) {
+                        SaveNotificationMode::Skip
+                    } else {
+                        SaveNotificationMode::WithoutText
+                    }
+                }
+            },
+            Some(TextDocumentSync::Kind(_)) | None => SaveNotificationMode::WithoutText,
+        }
+    }
+
+    fn is_completion_trigger_char(&self, ch: char) -> bool {
+        let server_triggers = self
+            .capabilities
+            .completion_provider
+            .as_ref()
+            .and_then(|provider| provider.trigger_characters.as_deref());
+        CompletionSession::is_trigger_char(ch, server_triggers)
+    }
+
+    fn completion_resolve_supported(&self) -> bool {
+        self.capabilities
+            .completion_provider
+            .as_ref()
+            .and_then(|provider| provider.resolve_provider)
+            .unwrap_or(false)
+    }
+
+    fn check_capability(&self, capability: LspCapability) -> Result<(), &'static str> {
+        let caps = &self.capabilities;
+        let (supported, err_msg) = match capability {
+            LspCapability::CodeAction => (
+                !matches!(
+                    caps.code_action_provider,
+                    None | Some(CodeActionProvider::Bool(false))
+                ),
+                "Code actions not supported by server",
+            ),
+            LspCapability::Formatting => (
+                !matches!(
+                    caps.document_formatting_provider,
+                    None | Some(DocumentFormattingProvider::Bool(false))
+                ),
+                "Formatting not supported by server",
+            ),
+            LspCapability::Definition => (
+                !matches!(
+                    caps.definition_provider,
+                    None | Some(DefinitionProvider::Bool(false))
+                ),
+                "Definition not supported by server",
+            ),
+            LspCapability::Hover => (
+                !matches!(caps.hover_provider, None | Some(HoverProvider::Bool(false))),
+                "Documentation not supported by server",
+            ),
+        };
+        if supported { Ok(()) } else { Err(err_msg) }
+    }
+
+    fn send_notification(&self, method: &str, params: serde_json::Value) -> bool {
+        self.tx
+            .send(ToLspMessage::Notification(Notification {
+                method: method.to_string(),
+                params,
+            }))
+            .is_ok()
+    }
+
+    fn send_request(
+        &mut self,
+        method: &str,
+        params: serde_json::Value,
+        kind: LspRequestKind,
+        token: u64,
+    ) -> bool {
+        self.pending_requests.insert(kind, token);
+        let sent = self
+            .tx
+            .send(ToLspMessage::Request {
+                method: method.to_string(),
+                params,
+                kind,
+                token,
+            })
+            .is_ok();
+        if !sent {
+            self.pending_requests.remove(&kind);
+        }
+        sent
+    }
+
+    fn accept_response(&mut self, kind: LspRequestKind, token: u64) -> bool {
+        if self.pending_requests.get(&kind) == Some(&token) {
+            self.pending_requests.remove(&kind);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn cancel(&mut self, kind: LspRequestKind) -> bool {
+        let was_pending = self.pending_requests.remove(&kind).is_some();
+        if was_pending {
+            let _ = self.tx.send(ToLspMessage::Cancel(kind));
+        }
+        was_pending
+    }
+
+    fn cancel_unconditionally(&mut self, kind: LspRequestKind) {
+        self.pending_requests.remove(&kind);
+        let _ = self.tx.send(ToLspMessage::Cancel(kind));
+    }
+
+    fn handle_show_message_request_key(&mut self, key: KeyEvent) {
+        let Some(mut request) = self.show_message_request.take() else {
+            return;
+        };
+        let plain = !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        let mut respond: Option<MessageResponse> = None;
+        match key.code {
+            KeyCode::Esc => respond = Some(MessageResponse::Dismiss),
+            KeyCode::Char('q') if plain => respond = Some(MessageResponse::Dismiss),
+            KeyCode::Up | KeyCode::Char('k')
+                if !request.actions.is_empty() && (matches!(key.code, KeyCode::Up) || plain) =>
+            {
+                request.selected = if request.selected == 0 {
+                    request.actions.len() - 1
+                } else {
+                    request.selected - 1
+                };
+            }
+            KeyCode::Down | KeyCode::Char('j')
+                if !request.actions.is_empty() && (matches!(key.code, KeyCode::Down) || plain) =>
+            {
+                request.selected = (request.selected + 1) % request.actions.len();
+            }
+            KeyCode::Enter => {
+                respond = if request.selected < request.actions.len() {
+                    Some(MessageResponse::Select(request.selected))
+                } else {
+                    Some(MessageResponse::Dismiss)
+                };
+            }
+            KeyCode::Char(ch) if plain && ch.is_ascii_digit() => {
+                if let Some(idx) = ch.to_digit(10).and_then(|d| usize::try_from(d).ok())
+                    && idx > 0
+                    && idx <= request.actions.len()
+                {
+                    respond = Some(MessageResponse::Select(idx - 1));
+                }
+            }
+            _ => {}
+        }
+        match respond {
+            Some(response) => {
+                let value = match response {
+                    MessageResponse::Dismiss => serde_json::Value::Null,
+                    MessageResponse::Select(idx) => {
+                        let item = request.actions.swap_remove(idx);
+                        serde_json::to_value(&item).unwrap_or(serde_json::Value::Null)
+                    }
+                };
+                let _ = self
+                    .tx
+                    .send(ToLspMessage::Response(Response::new_ok(request.id, value)));
+            }
+            None => {
+                self.show_message_request = Some(request);
+            }
+        }
+    }
+
+    fn update_progress(&mut self, token: ProgressToken, kind: LspProgressKind) -> bool {
+        match kind {
+            LspProgressKind::Begin {
+                title,
+                message,
+                percentage,
+            } => {
+                if let Some(existing) = self.progress.iter_mut().find(|p| p.token == token) {
+                    let changed = existing.title != title
+                        || existing.message != message
+                        || existing.percentage != percentage;
+                    existing.title = title;
+                    existing.message = message;
+                    existing.percentage = percentage;
+                    changed
+                } else {
+                    self.progress.push(LspProgressItem {
+                        token,
+                        title,
+                        message,
+                        percentage,
+                    });
+                    true
+                }
+            }
+            LspProgressKind::Report {
+                message,
+                percentage,
+            } => {
+                if let Some(existing) = self.progress.iter_mut().find(|p| p.token == token) {
+                    let mut changed = false;
+                    if message.is_some() && existing.message != message {
+                        existing.message = message;
+                        changed = true;
+                    }
+                    if percentage.is_some() && existing.percentage != percentage {
+                        existing.percentage = percentage;
+                        changed = true;
+                    }
+                    changed
+                } else {
+                    false
+                }
+            }
+            LspProgressKind::End { message: _ } => {
+                let before = self.progress.len();
+                self.progress.retain(|p| p.token != token);
+                self.progress.len() != before
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+enum LspSessionState {
+    #[default]
+    Idle,
+    Starting(StartingSession),
+    Ready(Box<ReadySession>),
+}
+
+impl LspSessionState {
+    fn meta(&self) -> Option<&StartingSession> {
+        match self {
+            Self::Idle => None,
+            Self::Starting(s) => Some(s),
+            Self::Ready(r) => Some(&r.meta),
+        }
+    }
+
+    fn as_ready(&self) -> Option<&ReadySession> {
+        match self {
+            Self::Ready(r) => Some(r),
+            Self::Idle | Self::Starting(_) => None,
+        }
+    }
+
+    fn as_ready_mut(&mut self) -> Option<&mut ReadySession> {
+        match self {
+            Self::Ready(r) => Some(r),
+            Self::Idle | Self::Starting(_) => None,
+        }
+    }
+
+    fn take_handle(&mut self) -> Option<LspHandle> {
+        match std::mem::replace(self, Self::Idle) {
+            Self::Idle => None,
+            Self::Starting(s) => Some(s.handle),
+            Self::Ready(r) => Some(r.meta.handle),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -198,17 +520,11 @@ pub(super) enum LspEventOutcome {
 
 #[derive(Default)]
 pub(super) struct LspCoordinator {
-    to_lsp_tx: Option<Sender<ToLspMessage>>,
-    server_capabilities: Option<ServerCapabilities>,
-    server_info: Option<ServerInfo>,
+    session: LspSessionState,
     server_logs: VecDeque<ServerLog>,
-    lsp_progress: Vec<LspProgressItem>,
     next_lsp_request_token: u64,
-    pending_lsp_requests: HashMap<LspRequestKind, u64>,
-    show_message_request: Option<ShowMessageRequestState>,
     lsp_starter: Option<LspStarter>,
     next_lsp_session_id: u64,
-    lsp_session: Option<ActiveLspSession>,
     stopping_lsp_threads: Vec<JoinHandle<()>>,
 }
 
@@ -216,7 +532,7 @@ impl Drop for LspCoordinator {
     fn drop(&mut self) {
         // Rely on `LspHandle::drop` for non-blocking, panic-free teardown.
         // `App::run` calls `shutdown_blocking` for graceful shutdown on normal exit.
-        self.lsp_session = None;
+        self.session = LspSessionState::Idle;
     }
 }
 
@@ -235,20 +551,20 @@ impl LspCoordinator {
 
     #[must_use]
     pub(super) fn has_session(&self) -> bool {
-        self.lsp_session.is_some()
+        !matches!(self.session, LspSessionState::Idle)
     }
 
     #[must_use]
     pub(super) fn is_active_session(&self, session_id: u64) -> bool {
-        self.lsp_session
-            .as_ref()
+        self.session
+            .meta()
             .is_some_and(|session| session.id == session_id)
     }
 
     #[must_use]
     pub(super) fn matches_server_command(&self, language: Language) -> bool {
-        self.lsp_session
-            .as_ref()
+        self.session
+            .meta()
             .is_none_or(|session| session.language.server_command() == language.server_command())
     }
 
@@ -257,13 +573,13 @@ impl LspCoordinator {
         language: Language,
         root_path: Option<PathBuf>,
     ) -> SessionTransition {
-        if self.lsp_session.as_ref().is_some_and(|session| {
+        if self.session.meta().is_some_and(|session| {
             session.language.server_command() == language.server_command()
                 && session.root_path == root_path
         }) {
             return SessionTransition::Reused;
         }
-        let had_session = self.lsp_session.is_some();
+        let had_session = self.has_session();
         if had_session {
             self.stop();
         }
@@ -277,7 +593,7 @@ impl LspCoordinator {
         let session_id = self.next_lsp_session_id.wrapping_add(1).max(1);
         self.next_lsp_session_id = session_id;
         let handle = starter(language, root_path.as_deref(), session_id);
-        self.lsp_session = Some(ActiveLspSession {
+        self.session = LspSessionState::Starting(StartingSession {
             id: session_id,
             language,
             root_path,
@@ -293,26 +609,18 @@ impl LspCoordinator {
     pub(super) fn stop(&mut self) {
         self.cancel_auto_cancel_kinds();
         self.stopping_lsp_threads.retain(|h| !h.is_finished());
-        if let Some(session) = self.lsp_session.take() {
-            let mut handle = session.handle;
-            if let Ok(join_handle) = std::thread::Builder::new()
+        if let Some(handle) = self.session.take_handle()
+            && let Ok(join_handle) = std::thread::Builder::new()
                 .name("tuixt-lsp-shutdown".to_string())
                 .spawn(move || handle.shutdown())
-            {
-                self.stopping_lsp_threads.push(join_handle);
-            }
+        {
+            self.stopping_lsp_threads.push(join_handle);
         }
-        self.to_lsp_tx = None;
-        self.server_capabilities = None;
-        self.server_info = None;
-        self.pending_lsp_requests.clear();
-        self.lsp_progress.clear();
-        self.show_message_request = None;
     }
 
     pub(super) fn shutdown_blocking(&mut self) {
-        if let Some(mut session) = self.lsp_session.take() {
-            session.handle.shutdown();
+        if let Some(handle) = self.session.take_handle() {
+            handle.shutdown();
         }
         for handle in self.stopping_lsp_threads.drain(..) {
             let _ = handle.join();
@@ -321,27 +629,22 @@ impl LspCoordinator {
 
     #[must_use]
     pub(super) fn pending_request_count(&self) -> usize {
-        self.pending_lsp_requests.len()
+        self.session
+            .as_ready()
+            .map_or(0, |r| r.pending_requests.len())
     }
 
     #[must_use]
     pub(super) fn is_ready(&self) -> bool {
-        self.to_lsp_tx.is_some()
+        matches!(self.session, LspSessionState::Ready(_))
     }
 
     #[must_use]
     pub(super) fn document_sync_kind(&self) -> TextDocumentSyncKind {
-        match self
-            .server_capabilities
-            .as_ref()
-            .and_then(|caps| caps.text_document_sync.as_ref())
-        {
-            Some(TextDocumentSync::Kind(kind)) => *kind,
-            Some(TextDocumentSync::Options(opts)) => {
-                opts.change.unwrap_or(TextDocumentSyncKind::None)
-            }
-            None => TextDocumentSyncKind::Incremental,
-        }
+        self.session.as_ready().map_or(
+            TextDocumentSyncKind::Incremental,
+            ReadySession::document_sync_kind,
+        )
     }
 
     #[must_use]
@@ -351,96 +654,38 @@ impl LspCoordinator {
 
     #[must_use]
     pub(super) fn save_notification_mode(&self) -> SaveNotificationMode {
-        match self
-            .server_capabilities
-            .as_ref()
-            .and_then(|caps| caps.text_document_sync.as_ref())
-        {
-            Some(TextDocumentSync::Kind(TextDocumentSyncKind::None)) => SaveNotificationMode::Skip,
-            Some(TextDocumentSync::Options(opts)) => match opts.save.as_ref() {
-                Some(Save::Bool(false)) => SaveNotificationMode::Skip,
-                Some(Save::Bool(true)) => SaveNotificationMode::WithoutText,
-                Some(Save::SaveOptions(save_opts)) => {
-                    if save_opts.include_text == Some(true) {
-                        SaveNotificationMode::IncludeText
-                    } else {
-                        SaveNotificationMode::WithoutText
-                    }
-                }
-                None => {
-                    if opts.change == Some(TextDocumentSyncKind::None) {
-                        SaveNotificationMode::Skip
-                    } else {
-                        SaveNotificationMode::WithoutText
-                    }
-                }
-            },
-            Some(TextDocumentSync::Kind(_)) | None => SaveNotificationMode::WithoutText,
-        }
+        self.session.as_ready().map_or(
+            SaveNotificationMode::WithoutText,
+            ReadySession::save_notification_mode,
+        )
     }
 
     #[must_use]
     pub(super) fn is_completion_trigger_char(&self, ch: char) -> bool {
-        let server_triggers = self
-            .server_capabilities
-            .as_ref()
-            .and_then(|caps| caps.completion_provider.as_ref())
-            .and_then(|provider| provider.trigger_characters.as_deref());
-        CompletionSession::is_trigger_char(ch, server_triggers)
+        self.session.as_ready().map_or_else(
+            || CompletionSession::is_trigger_char(ch, None),
+            |r| r.is_completion_trigger_char(ch),
+        )
     }
 
     #[must_use]
     pub(super) fn completion_resolve_supported(&self) -> bool {
-        self.server_capabilities
-            .as_ref()
-            .and_then(|caps| caps.completion_provider.as_ref())
-            .and_then(|provider| provider.resolve_provider)
-            .unwrap_or(false)
+        self.session
+            .as_ready()
+            .is_some_and(ReadySession::completion_resolve_supported)
     }
 
     pub(super) fn check_capability(&self, capability: LspCapability) -> Result<(), &'static str> {
-        let Some(ref caps) = self.server_capabilities else {
+        let Some(ready) = self.session.as_ready() else {
             return Ok(());
         };
-        let (supported, err_msg) = match capability {
-            LspCapability::CodeAction => (
-                !matches!(
-                    caps.code_action_provider,
-                    None | Some(CodeActionProvider::Bool(false))
-                ),
-                "Code actions not supported by server",
-            ),
-            LspCapability::Formatting => (
-                !matches!(
-                    caps.document_formatting_provider,
-                    None | Some(DocumentFormattingProvider::Bool(false))
-                ),
-                "Formatting not supported by server",
-            ),
-            LspCapability::Definition => (
-                !matches!(
-                    caps.definition_provider,
-                    None | Some(DefinitionProvider::Bool(false))
-                ),
-                "Definition not supported by server",
-            ),
-            LspCapability::Hover => (
-                !matches!(caps.hover_provider, None | Some(HoverProvider::Bool(false))),
-                "Documentation not supported by server",
-            ),
-        };
-        if supported { Ok(()) } else { Err(err_msg) }
+        ready.check_capability(capability)
     }
 
     pub(super) fn send_notification(&self, method: &str, params: serde_json::Value) -> bool {
-        let Some(ref tx) = self.to_lsp_tx else {
-            return false;
-        };
-        tx.send(ToLspMessage::Notification(Notification {
-            method: method.to_string(),
-            params,
-        }))
-        .is_ok()
+        self.session
+            .as_ready()
+            .is_some_and(|ready| ready.send_notification(method, params))
     }
 
     pub(super) fn send_request(
@@ -449,58 +694,45 @@ impl LspCoordinator {
         params: serde_json::Value,
         kind: LspRequestKind,
     ) -> bool {
-        if self.to_lsp_tx.is_none() {
+        if !self.is_ready() {
             return false;
         }
-        let token = self.track_request(kind);
-        let sent = self.to_lsp_tx.as_ref().is_some_and(|tx| {
-            tx.send(ToLspMessage::Request {
-                method: method.to_string(),
-                params,
-                kind,
-                token,
-            })
-            .is_ok()
-        });
-        if !sent {
-            self.pending_lsp_requests.remove(&kind);
-            return false;
-        }
-        true
+        let token = self.allocate_request_token();
+        self.session
+            .as_ready_mut()
+            .is_some_and(|ready| ready.send_request(method, params, kind, token))
     }
 
     pub(super) fn accept_response(&mut self, kind: LspRequestKind, token: u64) -> bool {
-        if self.pending_lsp_requests.get(&kind) == Some(&token) {
-            self.pending_lsp_requests.remove(&kind);
-            true
-        } else {
-            false
-        }
+        self.session
+            .as_ready_mut()
+            .is_some_and(|ready| ready.accept_response(kind, token))
     }
 
     pub(super) fn cancel(&mut self, kind: LspRequestKind) -> bool {
-        let was_pending = self.pending_lsp_requests.remove(&kind).is_some();
-        if was_pending && let Some(ref tx) = self.to_lsp_tx {
-            let _ = tx.send(ToLspMessage::Cancel(kind));
-        }
-        was_pending
+        self.session
+            .as_ready_mut()
+            .is_some_and(|ready| ready.cancel(kind))
     }
 
     pub(super) fn cancel_unconditionally(&mut self, kind: LspRequestKind) {
-        self.pending_lsp_requests.remove(&kind);
-        if let Some(ref tx) = self.to_lsp_tx {
-            let _ = tx.send(ToLspMessage::Cancel(kind));
+        if let Some(ready) = self.session.as_ready_mut() {
+            ready.cancel_unconditionally(kind);
         }
     }
 
     pub(super) fn cancel_auto_cancel_kinds(&mut self) {
-        for kind in LspRequestKind::AUTO_CANCEL_KINDS {
-            self.cancel(kind);
+        if let Some(ready) = self.session.as_ready_mut() {
+            for kind in LspRequestKind::AUTO_CANCEL_KINDS {
+                ready.cancel(kind);
+            }
         }
     }
 
     pub(super) fn forget_pending(&mut self, kind: LspRequestKind) -> bool {
-        self.pending_lsp_requests.remove(&kind).is_some()
+        self.session
+            .as_ready_mut()
+            .is_some_and(|ready| ready.pending_requests.remove(&kind).is_some())
     }
 
     pub(super) fn push_log(
@@ -545,140 +777,48 @@ impl LspCoordinator {
 
     #[must_use]
     pub(super) fn is_progress_empty(&self) -> bool {
-        self.lsp_progress.is_empty()
+        self.session
+            .as_ready()
+            .is_none_or(|ready| ready.progress.is_empty())
     }
 
     #[must_use]
     pub(super) fn progress_items(&self) -> &[LspProgressItem] {
-        &self.lsp_progress
+        self.session
+            .as_ready()
+            .map_or(&[], |ready| ready.progress.as_slice())
     }
 
     #[must_use]
     pub(super) fn server_info(&self) -> Option<&ServerInfo> {
-        self.server_info.as_ref()
+        self.session
+            .as_ready()
+            .and_then(|ready| ready.server_info.as_ref())
     }
 
     #[must_use]
     pub(super) fn has_show_message_request(&self) -> bool {
-        self.show_message_request.is_some()
+        self.session
+            .as_ready()
+            .is_some_and(|ready| ready.show_message_request.is_some())
     }
 
     #[must_use]
     pub(super) fn show_message_request(&self) -> Option<&ShowMessageRequestState> {
-        self.show_message_request.as_ref()
+        self.session
+            .as_ready()
+            .and_then(|ready| ready.show_message_request.as_ref())
     }
 
     pub(super) fn handle_show_message_request_key(&mut self, key: KeyEvent) {
-        let Some(mut request) = self.show_message_request.take() else {
-            return;
-        };
-        let plain = !key
-            .modifiers
-            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
-        let mut respond: Option<MessageResponse> = None;
-        match key.code {
-            KeyCode::Esc => respond = Some(MessageResponse::Dismiss),
-            KeyCode::Char('q') if plain => respond = Some(MessageResponse::Dismiss),
-            KeyCode::Up | KeyCode::Char('k')
-                if !request.actions.is_empty() && (matches!(key.code, KeyCode::Up) || plain) =>
-            {
-                request.selected = if request.selected == 0 {
-                    request.actions.len() - 1
-                } else {
-                    request.selected - 1
-                };
-            }
-            KeyCode::Down | KeyCode::Char('j')
-                if !request.actions.is_empty() && (matches!(key.code, KeyCode::Down) || plain) =>
-            {
-                request.selected = (request.selected + 1) % request.actions.len();
-            }
-            KeyCode::Enter => {
-                respond = if request.selected < request.actions.len() {
-                    Some(MessageResponse::Select(request.selected))
-                } else {
-                    Some(MessageResponse::Dismiss)
-                };
-            }
-            KeyCode::Char(ch) if plain && ch.is_ascii_digit() => {
-                if let Some(idx) = ch.to_digit(10).and_then(|d| usize::try_from(d).ok())
-                    && idx > 0
-                    && idx <= request.actions.len()
-                {
-                    respond = Some(MessageResponse::Select(idx - 1));
-                }
-            }
-            _ => {}
-        }
-        match respond {
-            Some(response) => {
-                if let Some(ref tx) = self.to_lsp_tx {
-                    let value = match response {
-                        MessageResponse::Dismiss => serde_json::Value::Null,
-                        MessageResponse::Select(idx) => {
-                            let item = request.actions.swap_remove(idx);
-                            serde_json::to_value(&item).unwrap_or(serde_json::Value::Null)
-                        }
-                    };
-                    let _ = tx.send(ToLspMessage::Response(Response::new_ok(request.id, value)));
-                }
-            }
-            None => {
-                self.show_message_request = Some(request);
-            }
+        if let Some(ready) = self.session.as_ready_mut() {
+            ready.handle_show_message_request_key(key);
         }
     }
 
+    #[cfg(test)]
     pub(super) fn update_progress(&mut self, token: ProgressToken, kind: LspProgressKind) -> bool {
-        match kind {
-            LspProgressKind::Begin {
-                title,
-                message,
-                percentage,
-            } => {
-                if let Some(existing) = self.lsp_progress.iter_mut().find(|p| p.token == token) {
-                    let changed = existing.title != title
-                        || existing.message != message
-                        || existing.percentage != percentage;
-                    existing.title = title;
-                    existing.message = message;
-                    existing.percentage = percentage;
-                    changed
-                } else {
-                    self.lsp_progress.push(LspProgressItem {
-                        token,
-                        title,
-                        message,
-                        percentage,
-                    });
-                    true
-                }
-            }
-            LspProgressKind::Report {
-                message,
-                percentage,
-            } => {
-                if let Some(existing) = self.lsp_progress.iter_mut().find(|p| p.token == token) {
-                    let mut changed = false;
-                    if message.is_some() && existing.message != message {
-                        existing.message = message;
-                        changed = true;
-                    }
-                    if percentage.is_some() && existing.percentage != percentage {
-                        existing.percentage = percentage;
-                        changed = true;
-                    }
-                    changed
-                } else {
-                    false
-                }
-            }
-            LspProgressKind::End { message: _ } => {
-                let before = self.lsp_progress.len();
-                self.lsp_progress.retain(|p| p.token != token);
-                self.lsp_progress.len() != before
-            }
-        }
+        self.ensure_ready_for_test().update_progress(token, kind)
     }
 
     pub(super) fn handle_event(
@@ -693,12 +833,18 @@ impl LspCoordinator {
                 server_capabilities,
                 server_info,
             } => {
-                if !self.is_active_session(session_id) {
-                    return LspEventOutcome::Ignored;
-                }
-                self.to_lsp_tx = Some(sender);
-                self.server_capabilities = Some(*server_capabilities);
-                self.server_info = server_info;
+                let starting = match std::mem::replace(&mut self.session, LspSessionState::Idle) {
+                    LspSessionState::Starting(s) if s.id == session_id => s,
+                    other => {
+                        self.session = other;
+                        return LspEventOutcome::Ignored;
+                    }
+                };
+                self.session = LspSessionState::Ready(Box::new(starting.into_ready(
+                    sender,
+                    *server_capabilities,
+                    server_info,
+                )));
                 LspEventOutcome::Initialized
             }
             LspEvent::SetupFailed {
@@ -734,25 +880,24 @@ impl LspCoordinator {
                     return LspEventOutcome::Ignored;
                 }
                 self.push_log(message.clone(), severity, active_doc_id);
+                let Some(ready) = self.session.as_ready_mut() else {
+                    return LspEventOutcome::LogUpdated;
+                };
                 let actions = actions.unwrap_or_default();
                 if actions.is_empty() {
-                    if let Some(ref tx) = self.to_lsp_tx {
-                        let _ = tx.send(ToLspMessage::Response(Response::new_ok(
-                            id,
-                            serde_json::Value::Null,
-                        )));
-                    }
+                    let _ = ready.tx.send(ToLspMessage::Response(Response::new_ok(
+                        id,
+                        serde_json::Value::Null,
+                    )));
                     LspEventOutcome::LogUpdated
                 } else {
-                    if let Some(old) = self.show_message_request.take()
-                        && let Some(ref tx) = self.to_lsp_tx
-                    {
-                        let _ = tx.send(ToLspMessage::Response(Response::new_ok(
+                    if let Some(old) = ready.show_message_request.take() {
+                        let _ = ready.tx.send(ToLspMessage::Response(Response::new_ok(
                             old.id,
                             serde_json::Value::Null,
                         )));
                     }
-                    self.show_message_request = Some(ShowMessageRequestState {
+                    ready.show_message_request = Some(ShowMessageRequestState {
                         id,
                         message,
                         actions,
@@ -766,10 +911,14 @@ impl LspCoordinator {
                 token,
                 kind,
             } => {
-                if !self.is_active_session(session_id) {
+                let Some(ready) = self
+                    .session
+                    .as_ready_mut()
+                    .filter(|r| r.meta.id == session_id)
+                else {
                     return LspEventOutcome::Ignored;
-                }
-                if self.update_progress(token, kind) {
+                };
+                if ready.update_progress(token, kind) {
                     LspEventOutcome::ProgressUpdated
                 } else {
                     LspEventOutcome::Ignored
@@ -863,22 +1012,56 @@ impl LspCoordinator {
         self.next_lsp_request_token
     }
 
-    fn track_request(&mut self, kind: LspRequestKind) -> u64 {
-        let token = self.allocate_request_token();
-        self.pending_lsp_requests.insert(kind, token);
-        token
+    #[cfg(test)]
+    fn all_enabled_test_capabilities() -> ServerCapabilities {
+        ServerCapabilities {
+            code_action_provider: Some(CodeActionProvider::Bool(true)),
+            document_formatting_provider: Some(DocumentFormattingProvider::Bool(true)),
+            definition_provider: Some(DefinitionProvider::Bool(true)),
+            hover_provider: Some(HoverProvider::Bool(true)),
+            text_document_sync: Some(TextDocumentSync::Kind(TextDocumentSyncKind::Incremental)),
+            ..Default::default()
+        }
+    }
+
+    #[cfg(test)]
+    fn ensure_ready_for_test(&mut self) -> &mut ReadySession {
+        let meta = match std::mem::replace(&mut self.session, LspSessionState::Idle) {
+            LspSessionState::Ready(ready) => {
+                self.session = LspSessionState::Ready(ready);
+                return match &mut self.session {
+                    LspSessionState::Ready(ready) => ready,
+                    _ => unreachable!("just assigned LspSessionState::Ready"),
+                };
+            }
+            LspSessionState::Starting(s) => s,
+            LspSessionState::Idle => StartingSession {
+                id: 0,
+                language: Language::Rust,
+                root_path: None,
+                handle: LspHandle::noop(0),
+            },
+        };
+        let (tx, _rx) = std::sync::mpsc::channel();
+        self.session = LspSessionState::Ready(Box::new(meta.into_ready(
+            tx,
+            Self::all_enabled_test_capabilities(),
+            None,
+        )));
+        match &mut self.session {
+            LspSessionState::Ready(ready) => ready,
+            _ => unreachable!("just assigned LspSessionState::Ready"),
+        }
     }
 
     #[cfg(test)]
     pub(super) fn session_id(&self) -> Option<u64> {
-        self.lsp_session.as_ref().map(|s| s.id)
+        self.session.meta().map(|s| s.id)
     }
 
     #[cfg(test)]
     pub(super) fn session_server_command(&self) -> Option<&str> {
-        self.lsp_session
-            .as_ref()
-            .map(|s| s.language.server_command())
+        self.session.meta().map(|s| s.language.server_command())
     }
 
     #[cfg(test)]
@@ -893,32 +1076,36 @@ impl LspCoordinator {
 
     #[cfg(test)]
     pub(super) fn has_pending_request(&self, kind: LspRequestKind) -> bool {
-        self.pending_lsp_requests.contains_key(&kind)
+        self.session
+            .as_ready()
+            .is_some_and(|r| r.pending_requests.contains_key(&kind))
     }
 
     #[cfg(test)]
     pub(super) fn attach_channel_for_test(&mut self, tx: Sender<ToLspMessage>) {
-        self.to_lsp_tx = Some(tx);
+        self.ensure_ready_for_test().tx = tx;
     }
 
     #[cfg(test)]
     pub(super) fn set_capabilities_for_test(&mut self, caps: ServerCapabilities) {
-        self.server_capabilities = Some(caps);
+        self.ensure_ready_for_test().capabilities = caps;
     }
 
     #[cfg(test)]
     pub(super) fn set_server_info_for_test(&mut self, info: ServerInfo) {
-        self.server_info = Some(info);
+        self.ensure_ready_for_test().server_info = Some(info);
     }
 
     #[cfg(test)]
     pub(super) fn set_show_message_request_for_test(&mut self, state: ShowMessageRequestState) {
-        self.show_message_request = Some(state);
+        self.ensure_ready_for_test().show_message_request = Some(state);
     }
 
     #[cfg(test)]
     pub(super) fn clear_show_message_request_for_test(&mut self) {
-        self.show_message_request = None;
+        if let Some(ready) = self.session.as_ready_mut() {
+            ready.show_message_request = None;
+        }
     }
 
     #[cfg(test)]
@@ -929,7 +1116,7 @@ impl LspCoordinator {
         message: Option<String>,
         percentage: Option<u32>,
     ) {
-        self.lsp_progress.push(LspProgressItem {
+        self.ensure_ready_for_test().progress.push(LspProgressItem {
             token,
             title,
             message,
@@ -945,22 +1132,33 @@ impl LspCoordinator {
         root_path: Option<PathBuf>,
         handle: LspHandle,
     ) {
-        self.lsp_session = Some(ActiveLspSession {
+        let meta = StartingSession {
             id,
             language,
             root_path,
             handle,
-        });
+        };
+        if let LspSessionState::Ready(ready) = &mut self.session {
+            ready.meta = meta;
+        } else {
+            self.session = LspSessionState::Starting(meta);
+        }
     }
 
     #[cfg(test)]
     pub(super) fn track_request_for_test(&mut self, kind: LspRequestKind) -> u64 {
-        self.track_request(kind)
+        let token = self.allocate_request_token();
+        self.ensure_ready_for_test()
+            .pending_requests
+            .insert(kind, token);
+        token
     }
 
     #[cfg(test)]
     pub(super) fn insert_pending_request_for_test(&mut self, kind: LspRequestKind, token: u64) {
-        self.pending_lsp_requests.insert(kind, token);
+        self.ensure_ready_for_test()
+            .pending_requests
+            .insert(kind, token);
     }
 
     #[cfg(test)]

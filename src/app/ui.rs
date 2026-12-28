@@ -108,12 +108,264 @@ fn wrapped_line_count(text: &str, max_width: usize) -> usize {
     rows
 }
 
-/// Pre-computed per-frame state produced by [`App::prepare_frame`] so
-/// [`App::render`] can remain strictly immutable (`&self`).
-pub(super) struct PreparedFrame {
+enum FramePlan<'app> {
+    TooSmall,
+    Init(&'app InitScreenState),
+    Editor {
+        layout: EditorLayout,
+        decorations: crate::render::DecorationLayers,
+        completion_doc_rect: Option<Rect>,
+        tab_count: usize,
+        close_tab_confirm: bool,
+    },
+}
+
+/// Pre-computed per-frame state produced by [`App::prepare_frame`].
+///
+/// Holds a shared borrow of [`App`] so rendering is strictly immutable, and
+/// consumes itself on [`PreparedFrame::render`].
+pub(super) struct PreparedFrame<'app> {
+    app: &'app App,
     area: Rect,
-    editor_decorations: Option<crate::render::DecorationLayers>,
-    completion_doc_rect: Option<Rect>,
+    plan: FramePlan<'app>,
+}
+
+impl PreparedFrame<'_> {
+    pub(super) fn render(self, frame: &mut Frame) {
+        self.render_inner(frame);
+    }
+
+    #[cfg(test)]
+    pub(super) fn render_ref(&self, frame: &mut Frame) {
+        self.render_inner(frame);
+    }
+
+    fn render_inner(&self, frame: &mut Frame) {
+        let area = self.area;
+        let app = self.app;
+        let (layout, layers, completion_doc_rect, tab_count, close_tab_confirm) = match &self.plan {
+            FramePlan::TooSmall => {
+                frame.render_widget(
+                    Block::default().style(Style::default().bg(theme::BG_DEEP).fg(theme::TEXT)),
+                    area,
+                );
+                let msg = Paragraph::new(vec![
+                    Line::from(Span::styled(
+                        "◇ tuixt",
+                        Style::default()
+                            .fg(theme::ACCENT)
+                            .add_modifier(Modifier::BOLD),
+                    )),
+                    Line::from(""),
+                    Line::from(Span::styled(
+                        "Terminal too small",
+                        Style::default()
+                            .fg(theme::TEXT_BRIGHT)
+                            .add_modifier(Modifier::BOLD),
+                    )),
+                    Line::from(Span::styled(
+                        "Please resize the window",
+                        Style::default().fg(theme::TEXT_MUTED),
+                    )),
+                ])
+                .alignment(Alignment::Center);
+                frame.render_widget(msg, area);
+                return;
+            }
+            FramePlan::Init(init) => {
+                if app.explorer.open {
+                    let explorer_width = explorer_width_for(area.width, INIT_MIN_CONTENT_WIDTH);
+                    if explorer_width > 0 {
+                        let exp_rect = Rect::new(area.x, area.y, explorer_width, area.height);
+                        let init_rect = Rect::new(
+                            area.x + explorer_width,
+                            area.y,
+                            area.width.saturating_sub(explorer_width),
+                            area.height,
+                        );
+                        app.explorer.draw(frame, exp_rect);
+                        init.draw(frame, init_rect);
+                        return;
+                    }
+                }
+                init.draw(frame, area);
+                return;
+            }
+            FramePlan::Editor {
+                layout,
+                decorations,
+                completion_doc_rect,
+                tab_count,
+                close_tab_confirm,
+            } => (
+                layout,
+                decorations,
+                *completion_doc_rect,
+                *tab_count,
+                *close_tab_confirm,
+            ),
+        };
+
+        let focus = app.focus_target();
+        app.draw_top_bar(frame, layout.top, tab_count);
+        if let Some(exp_area) = layout.explorer {
+            app.explorer.draw(frame, exp_area);
+        }
+
+        let doc = app.active_document();
+        let gutter_line_color_fn = |line_idx: usize| {
+            let line_u32 = u32::try_from(line_idx).unwrap_or(u32::MAX);
+            doc.diagnostics
+                .line_severity(line_u32)
+                .map(diagnostics::severity_color)
+        };
+        let opts = EditorViewportOptions {
+            active_line: if app.explorer.open {
+                ActiveLineHighlight::Disabled
+            } else {
+                ActiveLineHighlight::Enabled
+            },
+            gutter_line_color: (!doc.diagnostics.is_empty()).then_some(&gutter_line_color_fn),
+        };
+        draw_editor_viewport(
+            frame,
+            layout.gutter,
+            layout.text,
+            app.active_viewport(),
+            layers,
+            opts,
+        );
+
+        if matches!(focus, FocusTarget::Editor | FocusTarget::CompletionList)
+            && layout.text.width > 0
+            && layout.text.height > 0
+        {
+            let col_u16 = u16::try_from(app.active_viewport().column_number()).unwrap_or(u16::MAX);
+            let row_u16 = u16::try_from(app.active_viewport().row_number()).unwrap_or(u16::MAX);
+            let cursor_x = layout
+                .text
+                .x
+                .saturating_add(col_u16)
+                .min(layout.text.right().saturating_sub(1))
+                .min(area.right().saturating_sub(1));
+            let cursor_y = layout
+                .text
+                .y
+                .saturating_add(row_u16)
+                .min(layout.text.bottom().saturating_sub(1))
+                .min(area.bottom().saturating_sub(1));
+            frame.set_cursor_position(Position::new(cursor_x, cursor_y));
+        }
+
+        let current_line = app.active_document().current_hard_line() + 1;
+        let current_col = app.active_viewport().line_column() + 1;
+        app.draw_footer(frame, layout.footer, current_line, current_col);
+
+        if app.completion_popup_visible() {
+            let doc_cursor = if focus == FocusTarget::CompletionDocs {
+                CursorVisibility::Visible
+            } else {
+                CursorVisibility::Hidden
+            };
+            let prefix = app.identifier_prefix_at_cursor();
+            let anchor = app.completion_anchor(layout.text);
+            app.active_document().completion.draw(
+                frame,
+                area,
+                anchor,
+                &prefix,
+                completion_doc_rect,
+                doc_cursor,
+            );
+        }
+
+        if matches!(app.active_document().mode, Mode::Normal | Mode::Visual)
+            && app.active_document().code_actions.is_active()
+        {
+            let progress_summary =
+                app.active_document()
+                    .code_actions
+                    .pending_kind()
+                    .and_then(|_| {
+                        app.lsp
+                            .progress_items()
+                            .first()
+                            .map(App::format_progress_item)
+                    });
+            app.active_document()
+                .code_actions
+                .draw(frame, area, progress_summary.as_deref());
+        }
+        if app.active_document().hover_popup.is_some() {
+            let cursor = if focus == FocusTarget::HoverPopup {
+                CursorVisibility::Visible
+            } else {
+                CursorVisibility::Hidden
+            };
+            app.draw_hover_popup(frame, area, cursor);
+        }
+
+        if let Mode::Exiting = app.active_document().mode {
+            let dirty_count = app.dirty_tab_count();
+            if dirty_count > 1 {
+                let question = format!("{dirty_count} unsaved files. Save all before exiting?");
+                App::draw_confirm_dialog(
+                    frame,
+                    area,
+                    ConfirmDialog {
+                        title: " Exit ",
+                        question: &question,
+                        save_key: "(y)",
+                        save_label: "Save all & quit",
+                        discard_key: "(n/q)",
+                        discard_label: "Discard all & quit",
+                        accent: theme::RED,
+                    },
+                );
+            } else {
+                App::draw_confirm_dialog(
+                    frame,
+                    area,
+                    ConfirmDialog {
+                        title: " Exit ",
+                        question: "Save changes before exiting?",
+                        save_key: "(y)",
+                        save_label: "Save & quit",
+                        discard_key: "(n/q)",
+                        discard_label: "Discard & quit",
+                        accent: theme::RED,
+                    },
+                );
+            }
+        }
+
+        if app.active_document().help_popup.is_some() {
+            let cursor = if focus == FocusTarget::HelpPopup {
+                CursorVisibility::Visible
+            } else {
+                CursorVisibility::Hidden
+            };
+            app.draw_help_popup(frame, area, cursor);
+        }
+        if let Some(request) = app.lsp.show_message_request() {
+            app.draw_show_message_popup(frame, area, request);
+        }
+        if close_tab_confirm {
+            App::draw_confirm_dialog(
+                frame,
+                area,
+                ConfirmDialog {
+                    title: " Close Tab ",
+                    question: "Save changes before closing this tab?",
+                    save_key: "(y)",
+                    save_label: "Save & close",
+                    discard_key: "(n/q)",
+                    discard_label: "Discard & close",
+                    accent: theme::ORANGE,
+                },
+            );
+        }
+    }
 }
 
 pub(super) fn documentation_parts(doc: &Documentation) -> (&str, crate::render::DocFormat) {
@@ -185,8 +437,7 @@ impl App {
         }
         let res = terminal
             .draw(|frame| {
-                let prepared = self.prepare_frame(frame.area());
-                self.render(frame, &prepared);
+                self.prepare_frame(frame.area()).render(frame);
             })
             .map(|_| ());
         let end_res = execute!(terminal.backend_mut(), EndSynchronizedUpdate);
@@ -195,8 +446,7 @@ impl App {
 
     #[cfg(test)]
     pub(super) fn draw(&mut self, frame: &mut Frame) {
-        let prepared = self.prepare_frame(frame.area());
-        self.render(frame, &prepared);
+        self.prepare_frame(frame.area()).render(frame);
     }
 
     #[cfg(test)]
@@ -245,30 +495,33 @@ impl App {
         }
     }
 
-    pub(super) fn prepare_frame(&mut self, area: Rect) -> PreparedFrame {
+    pub(super) fn prepare_frame(&mut self, area: Rect) -> PreparedFrame<'_> {
         if area.width < MIN_TERMINAL_SIZE || area.height < MIN_TERMINAL_SIZE {
             return PreparedFrame {
+                app: self,
                 area,
-                editor_decorations: None,
-                completion_doc_rect: None,
+                plan: FramePlan::TooSmall,
             };
         }
         if area.width != self.terminal_width || area.height != self.terminal_height {
             self.terminal_width = area.width;
             self.terminal_height = area.height;
         }
-        if self.screen != Screen::Editor || self.documents.is_empty() {
+        if matches!(self.screen, AppScreen::Init(_)) {
+            let plan = match &self.screen {
+                AppScreen::Init(init) => FramePlan::Init(init),
+                AppScreen::Editor(_) => FramePlan::TooSmall,
+            };
             return PreparedFrame {
+                app: self,
                 area,
-                editor_decorations: None,
-                completion_doc_rect: None,
+                plan,
             };
         }
 
         // Line-number thresholds can change the gutter width while editing.
         self.sync_active_document_size();
-        self.ensure_syntax_window_for_viewport();
-        let editor_decorations = Some(self.editor_decoration_layers());
+        let decorations = self.editor_decoration_layers_mut();
 
         let layout = self.editor_layout(area);
         if let Some(ref mut pane) = self.active_document_mut().hover_popup {
@@ -289,238 +542,31 @@ impl App {
 
         let completion_doc_rect = if self.completion_popup_visible() {
             let anchor = self.completion_anchor(layout.text);
-            let file = &mut self.documents[self.active_document];
+            let file = self.active_document_mut();
             file.completion
                 .prepare_frame(&mut file.doc_lines_cache, area, anchor)
         } else {
             None
         };
+        let (tab_count, close_tab_confirm) = match &self.screen {
+            AppScreen::Editor(ws) => (ws.len(), ws.close_tab_confirm()),
+            AppScreen::Init(_) => (0, false),
+        };
 
         PreparedFrame {
+            app: self,
             area,
-            editor_decorations,
-            completion_doc_rect,
-        }
-    }
-
-    pub(super) fn render(&self, frame: &mut Frame, prepared: &PreparedFrame) {
-        let area = prepared.area;
-        if area.width < MIN_TERMINAL_SIZE || area.height < MIN_TERMINAL_SIZE {
-            frame.render_widget(
-                Block::default().style(Style::default().bg(theme::BG_DEEP).fg(theme::TEXT)),
-                area,
-            );
-            let msg = Paragraph::new(vec![
-                Line::from(Span::styled(
-                    "◇ tuixt",
-                    Style::default()
-                        .fg(theme::ACCENT)
-                        .add_modifier(Modifier::BOLD),
-                )),
-                Line::from(""),
-                Line::from(Span::styled(
-                    "Terminal too small",
-                    Style::default()
-                        .fg(theme::TEXT_BRIGHT)
-                        .add_modifier(Modifier::BOLD),
-                )),
-                Line::from(Span::styled(
-                    "Please resize the window",
-                    Style::default().fg(theme::TEXT_MUTED),
-                )),
-            ])
-            .alignment(Alignment::Center);
-            frame.render_widget(msg, area);
-            return;
-        }
-        if self.screen == Screen::Init || self.documents.is_empty() {
-            if self.explorer.open {
-                let explorer_width = explorer_width_for(area.width, INIT_MIN_CONTENT_WIDTH);
-                if explorer_width > 0 {
-                    let exp_rect = Rect::new(area.x, area.y, explorer_width, area.height);
-                    let init_rect = Rect::new(
-                        area.x + explorer_width,
-                        area.y,
-                        area.width.saturating_sub(explorer_width),
-                        area.height,
-                    );
-                    self.explorer.draw(frame, exp_rect);
-                    self.init_screen.draw(frame, init_rect);
-                    return;
-                }
-            }
-            self.init_screen.draw(frame, area);
-            return;
-        }
-
-        let focus = self.focus_target();
-        let layout = self.editor_layout(area);
-        self.draw_top_bar(frame, layout.top);
-        if let Some(exp_area) = layout.explorer {
-            self.explorer.draw(frame, exp_area);
-        }
-
-        let empty_layers = crate::render::DecorationLayers::new();
-        let layers = prepared
-            .editor_decorations
-            .as_ref()
-            .unwrap_or(&empty_layers);
-        let doc = self.active_document();
-        let gutter_line_color_fn = |line_idx: usize| {
-            let line_u32 = u32::try_from(line_idx).unwrap_or(u32::MAX);
-            doc.diagnostics
-                .line_severity(line_u32)
-                .map(diagnostics::severity_color)
-        };
-        let opts = EditorViewportOptions {
-            active_line: if self.explorer.open {
-                ActiveLineHighlight::Disabled
-            } else {
-                ActiveLineHighlight::Enabled
+            plan: FramePlan::Editor {
+                layout,
+                decorations,
+                completion_doc_rect,
+                tab_count,
+                close_tab_confirm,
             },
-            gutter_line_color: (!doc.diagnostics.is_empty()).then_some(&gutter_line_color_fn),
-        };
-        draw_editor_viewport(
-            frame,
-            layout.gutter,
-            layout.text,
-            self.active_viewport(),
-            layers,
-            opts,
-        );
-
-        if matches!(focus, FocusTarget::Editor | FocusTarget::CompletionList)
-            && layout.text.width > 0
-            && layout.text.height > 0
-        {
-            let col_u16 = u16::try_from(self.active_viewport().column_number()).unwrap_or(u16::MAX);
-            let row_u16 = u16::try_from(self.active_viewport().row_number()).unwrap_or(u16::MAX);
-            let cursor_x = layout
-                .text
-                .x
-                .saturating_add(col_u16)
-                .min(layout.text.right().saturating_sub(1))
-                .min(area.right().saturating_sub(1));
-            let cursor_y = layout
-                .text
-                .y
-                .saturating_add(row_u16)
-                .min(layout.text.bottom().saturating_sub(1))
-                .min(area.bottom().saturating_sub(1));
-            frame.set_cursor_position(Position::new(cursor_x, cursor_y));
-        }
-
-        let current_line = self.active_document().current_hard_line() + 1;
-        let current_col = self.active_viewport().line_column() + 1;
-        self.draw_footer(frame, layout.footer, current_line, current_col);
-
-        if self.completion_popup_visible() {
-            let doc_cursor = if focus == FocusTarget::CompletionDocs {
-                CursorVisibility::Visible
-            } else {
-                CursorVisibility::Hidden
-            };
-            let prefix = self.identifier_prefix_at_cursor();
-            let anchor = self.completion_anchor(layout.text);
-            self.active_document().completion.draw(
-                frame,
-                area,
-                anchor,
-                &prefix,
-                prepared.completion_doc_rect,
-                doc_cursor,
-            );
-        }
-
-        if matches!(self.active_document().mode, Mode::Normal | Mode::Visual)
-            && self.active_document().code_actions.is_active()
-        {
-            let progress_summary =
-                self.active_document()
-                    .code_actions
-                    .pending_kind()
-                    .and_then(|_| {
-                        self.lsp
-                            .progress_items()
-                            .first()
-                            .map(Self::format_progress_item)
-                    });
-            self.active_document()
-                .code_actions
-                .draw(frame, area, progress_summary.as_deref());
-        }
-        if self.active_document().hover_popup.is_some() {
-            let cursor = if focus == FocusTarget::HoverPopup {
-                CursorVisibility::Visible
-            } else {
-                CursorVisibility::Hidden
-            };
-            self.draw_hover_popup(frame, area, cursor);
-        }
-
-        if let Mode::Exiting = self.active_document().mode {
-            let dirty_count = self.dirty_tab_count();
-            if dirty_count > 1 {
-                let question = format!("{dirty_count} unsaved files. Save all before exiting?");
-                Self::draw_confirm_dialog(
-                    frame,
-                    area,
-                    ConfirmDialog {
-                        title: " Exit ",
-                        question: &question,
-                        save_key: "(y)",
-                        save_label: "Save all & quit",
-                        discard_key: "(n/q)",
-                        discard_label: "Discard all & quit",
-                        accent: theme::RED,
-                    },
-                );
-            } else {
-                Self::draw_confirm_dialog(
-                    frame,
-                    area,
-                    ConfirmDialog {
-                        title: " Exit ",
-                        question: "Save changes before exiting?",
-                        save_key: "(y)",
-                        save_label: "Save & quit",
-                        discard_key: "(n/q)",
-                        discard_label: "Discard & quit",
-                        accent: theme::RED,
-                    },
-                );
-            }
-        }
-
-        if self.active_document().help_popup.is_some() {
-            let cursor = if focus == FocusTarget::HelpPopup {
-                CursorVisibility::Visible
-            } else {
-                CursorVisibility::Hidden
-            };
-            self.draw_help_popup(frame, area, cursor);
-        }
-        if let Some(request) = self.lsp.show_message_request() {
-            self.draw_show_message_popup(frame, area, request);
-        }
-        if self.close_tab_confirm {
-            Self::draw_confirm_dialog(
-                frame,
-                area,
-                ConfirmDialog {
-                    title: " Close Tab ",
-                    question: "Save changes before closing this tab?",
-                    save_key: "(y)",
-                    save_label: "Save & close",
-                    discard_key: "(n/q)",
-                    discard_label: "Discard & close",
-                    accent: theme::ORANGE,
-                },
-            );
         }
     }
 
-    fn draw_top_bar(&self, frame: &mut Frame, area: Rect) {
+    fn draw_top_bar(&self, frame: &mut Frame, area: Rect, tab_count: usize) {
         if area.height < 2 || area.width == 0 {
             return;
         }
@@ -553,7 +599,6 @@ impl App {
         let left_width: usize = spans.iter().map(|s| fast_str_width(&s.content)).sum();
 
         let lang = Self::language_label(&self.active_document().file_path);
-        let tab_count = self.documents.len();
         let right = vec![
             Span::styled(
                 format!(" {lang} "),
@@ -1159,7 +1204,10 @@ impl App {
     }
     pub(super) fn tab_bar_spans(&self) -> Vec<Span<'static>> {
         let mut spans = Vec::new();
-        for (idx, doc) in self.documents.iter().enumerate() {
+        let Some(ws) = self.editor() else {
+            return spans;
+        };
+        for (idx, doc) in ws.documents().iter().enumerate() {
             let name = if doc.file_path.is_empty() {
                 "untitled".to_string()
             } else {
@@ -1176,7 +1224,7 @@ impl App {
                 name
             };
             let dirty = doc.is_dirty();
-            if idx == self.active_document {
+            if idx == ws.active_index() {
                 spans.push(Span::styled(
                     "▌",
                     Style::default()
@@ -1386,10 +1434,10 @@ impl App {
         out
     }
     pub(super) fn logs_footer_shows_server_logs(&self) -> bool {
-        if self.documents.is_empty() {
+        let Some(ws) = self.editor() else {
             return false;
-        }
-        self.active_document().lsp_status_message.is_none()
+        };
+        ws.active().lsp_status_message.is_none()
             && self.lsp.is_progress_empty()
             && self.diagnostic_at_cursor_or_line().is_none()
     }
@@ -1516,7 +1564,7 @@ impl App {
 
         Line::from(spans)
     }
-    fn editor_decoration_layers(&self) -> crate::render::DecorationLayers {
+    fn editor_decoration_layers_mut(&mut self) -> crate::render::DecorationLayers {
         let mut layers = crate::render::DecorationLayers::new();
         let visible_start = self.active_document().visible_start_byte();
         let visible_end = self.active_viewport().visible_end_byte();
@@ -1532,7 +1580,10 @@ impl App {
             }
         }
         let query_range = self.active_document().query_range(visible_start);
-        if let Some(layer) = self.active_document().highlight_visible(query_range) {
+        if let Some(layer) = self
+            .active_document_mut()
+            .highlight_visible_prepared(query_range)
+        {
             layers.push_shared(layer);
         }
         if !self.active_document().diagnostics.is_empty() {
@@ -1601,7 +1652,7 @@ mod tests {
         let mut buf2 = crate::buffer::Buffer::editable("src/other.rs".to_string(), "second\n");
         buf2.insert_text(0, "y").unwrap();
         let doc2 = EditorDocument::new(buf2, "ysecond\n", 75, 19, true, "src/other.rs".to_string());
-        app.documents.push(doc2);
+        app.editor_mut().unwrap().push(doc2);
         app.active_document_mut().mode = Mode::Exiting;
         assert_eq!(app.dirty_tab_count(), 2);
 
@@ -1627,7 +1678,7 @@ mod tests {
         );
 
         // When only 1 tab is dirty, keep singular wording
-        app.documents[1].mark_clean();
+        app.editor_mut().unwrap().get_mut(1).unwrap().mark_clean();
         assert_eq!(app.dirty_tab_count(), 1);
         normal.draw(|frame| app.draw(frame)).unwrap();
         let singular_text = buffer_all_text(normal.backend().buffer());
@@ -1779,7 +1830,7 @@ mod tests {
 
         let mut tab_term = Terminal::new(TestBackend::new(exact_tab_w, 2)).unwrap();
         tab_term
-            .draw(|frame| app.draw_top_bar(frame, frame.area()))
+            .draw(|frame| app.draw_top_bar(frame, frame.area(), 1))
             .unwrap();
         let tab_row = buffer_row_text(tab_term.backend().buffer(), 0);
         assert!(
@@ -1793,7 +1844,7 @@ mod tests {
         let exact_crumb_w = (crumb_left_w + crumb_right_w) as u16;
         let mut crumb_term = Terminal::new(TestBackend::new(exact_crumb_w, 2)).unwrap();
         crumb_term
-            .draw(|frame| app.draw_top_bar(frame, frame.area()))
+            .draw(|frame| app.draw_top_bar(frame, frame.area(), 1))
             .unwrap();
         let crumb_row = buffer_row_text(crumb_term.backend().buffer(), 1);
         assert!(
@@ -2060,11 +2111,8 @@ mod tests {
         let mut app = ui_test_app("fn main() {\n    let x = 1;\n}\n", 80, 24);
         let area = Rect::new(0, 0, 80, 24);
         let prepared = app.prepare_frame(area);
-        let app_ref: &App = &app;
         let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
-        terminal
-            .draw(|frame| app_ref.render(frame, &prepared))
-            .unwrap();
+        terminal.draw(|frame| prepared.render_ref(frame)).unwrap();
         let text = buffer_all_text(terminal.backend().buffer());
         assert!(text.contains("fn main()"));
         assert!(text.contains("let x = 1;"));
@@ -2121,13 +2169,13 @@ mod tests {
         assert!(exp_hint.contains("collapse/expand"), "got: {exp_hint}");
         assert!(!exp_hint.contains("hidden"), "got: {exp_hint}");
 
-        app.close_tab_confirm = true;
+        app.editor_mut().unwrap().set_close_tab_confirm(true);
         let close_hint = hint_row(&app);
         assert!(close_hint.contains("save & close"), "got: {close_hint}");
         assert!(!close_hint.contains("hidden"), "got: {close_hint}");
 
         // CompletionDocs hint
-        app.close_tab_confirm = false;
+        app.editor_mut().unwrap().set_close_tab_confirm(false);
         app.explorer.open = false;
         app.lsp.clear_show_message_request_for_test();
         app.active_document_mut().help_popup = None;

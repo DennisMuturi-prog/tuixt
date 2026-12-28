@@ -66,6 +66,8 @@ pub enum SyntaxWindow {
         start: usize,
         /// Exclusive end byte offset of the parsed window.
         end: usize,
+        /// Whether edits have deferred reparsing this window.
+        dirty: bool,
     },
     /// An out-of-window edit invalidated the tree and a fresh parse is required.
     Invalidated,
@@ -102,13 +104,28 @@ impl<'a> Iterator for SourceChunkIter<'a> {
     }
 }
 
+/// Proof token guaranteeing the syntax tree cleanly covers `range`.
+#[must_use = "call highlight() to obtain style spans for the prepared window"]
+pub struct PreparedSyntax<'a> {
+    highlighter: &'a SyntaxHighlighter,
+    range: Range<usize>,
+}
+
+impl PreparedSyntax<'_> {
+    /// Returns cached syntax highlight spans covering the prepared range.
+    #[must_use]
+    pub fn highlight(&self, text: &dyn TextSource) -> Rc<IndexedStyleLayer> {
+        self.highlighter
+            .highlight_range_inner(text, self.range.clone())
+    }
+}
+
 /// Incremental, windowed syntax highlighter owning its parser, tree, and cache.
 pub struct SyntaxHighlighter {
     language: Language,
     parser: Parser,
     tree: Tree,
     window: SyntaxWindow,
-    dirty: bool,
     query: Query,
     styles: Vec<Style>,
     query_cursor: RefCell<QueryCursor>,
@@ -133,7 +150,6 @@ impl SyntaxHighlighter {
             parser,
             tree,
             window,
-            dirty: false,
             query,
             styles,
             query_cursor: RefCell::new(QueryCursor::new()),
@@ -154,10 +170,13 @@ impl SyntaxHighlighter {
         self.window
     }
 
-    /// Returns true when edits have deferred a windowed reparse.
+    /// Returns true when edits have deferred a windowed reparse or invalidated the tree.
     #[must_use]
     pub fn is_dirty(&self) -> bool {
-        self.dirty
+        matches!(
+            self.window,
+            SyntaxWindow::Window { dirty: true, .. } | SyntaxWindow::Invalidated
+        )
     }
 
     /// Returns true if the syntax tree currently reports any parse errors.
@@ -166,20 +185,35 @@ impl SyntaxHighlighter {
         self.tree.root_node().has_error()
     }
 
+    /// Ensures the syntax tree cleanly covers `range` and returns a token
+    /// permitting highlight queries for that exact range.
+    pub fn prepare_window<'a>(
+        &'a mut self,
+        text: &dyn TextSource,
+        range: Range<usize>,
+    ) -> PreparedSyntax<'a> {
+        self.ensure_window_for_range(text, range.clone());
+        PreparedSyntax {
+            highlighter: self,
+            range,
+        }
+    }
+
     /// Ensures the syntax tree cleanly covers `range` before querying.
-    pub fn ensure_window_for_range(&mut self, text: &dyn TextSource, range: Range<usize>) {
+    fn ensure_window_for_range(&mut self, text: &dyn TextSource, range: Range<usize>) {
         let covering_window = match self.window {
-            SyntaxWindow::Window { start, end } if range.start >= start && range.end <= end => {
-                Some((start, end))
+            SyntaxWindow::Window { start, end, dirty }
+                if range.start >= start && range.end <= end =>
+            {
+                Some((start, end, dirty))
             }
             SyntaxWindow::Window { .. } | SyntaxWindow::Invalidated => None,
             SyntaxWindow::FullDocument => return,
         };
-        if covering_window.is_some() && !self.dirty {
+        if matches!(covering_window, Some((_, _, false))) {
             return;
         }
-        if let Some((win_start, win_end)) = covering_window
-            && self.dirty
+        if let Some((win_start, win_end, true)) = covering_window
             && win_end.saturating_sub(win_start) <= SYNTAX_WINDOW_MAX
         {
             let ts_range = ts_range_for_bytes(text, win_start, win_end);
@@ -193,7 +227,11 @@ impl SyntaxHighlighter {
                 )
             {
                 self.tree = new_tree;
-                self.dirty = false;
+                self.window = SyntaxWindow::Window {
+                    start: win_start,
+                    end: win_end,
+                    dirty: false,
+                };
                 self.generation = self.generation.wrapping_add(1);
                 return;
             }
@@ -211,8 +249,8 @@ impl SyntaxHighlighter {
             self.window = SyntaxWindow::Window {
                 start: new_start,
                 end: new_end,
+                dirty: false,
             };
-            self.dirty = false;
             self.generation = self.generation.wrapping_add(1);
         }
     }
@@ -237,6 +275,7 @@ impl SyntaxHighlighter {
         if let SyntaxWindow::Window {
             start: win_start,
             end: win_end,
+            dirty: _,
         } = self.window
             && edit.start_byte >= win_start
             && edit.old_end_byte <= win_end
@@ -249,20 +288,18 @@ impl SyntaxHighlighter {
             self.window = SyntaxWindow::Window {
                 start: win_start,
                 end: new_win_end,
+                dirty: true,
             };
-            self.dirty = true;
             return;
         }
 
         // Invalidate the syntax window so `ensure_window_for_range` performs a
         // fresh parse (`old_tree = None`) instead of reusing a stale tree.
         self.window = SyntaxWindow::Invalidated;
-        self.dirty = true;
     }
 
     /// Returns cached syntax highlight spans covering `query_range`.
-    #[must_use]
-    pub fn highlight_range(
+    fn highlight_range_inner(
         &self,
         text: &dyn TextSource,
         query_range: Range<usize>,
@@ -387,6 +424,7 @@ fn parse_initial(parser: &mut Parser, initial_content: &str) -> Option<(Tree, Sy
             SyntaxWindow::Window {
                 start: 0,
                 end: win_end,
+                dirty: false,
             },
         ))
     } else {
@@ -474,6 +512,7 @@ mod tests {
         let SyntaxWindow::Window {
             start: win_start,
             end: win_end,
+            ..
         } = hl.window()
         else {
             panic!("large file should initialize a syntax window");
@@ -495,6 +534,7 @@ mod tests {
         let SyntaxWindow::Window {
             start: win_start,
             end: win_end,
+            ..
         } = hl.window()
         else {
             panic!("large file should initialize a syntax window");
@@ -540,8 +580,8 @@ mod tests {
         let mut tree = PieceTree::new(source);
         let mut hl = SyntaxHighlighter::for_path("demo.rs", source).unwrap();
 
-        let first = hl.highlight_range(&tree, 0..source.len());
-        let second = hl.highlight_range(&tree, 0..source.len());
+        let first = hl.prepare_window(&tree, 0..source.len()).highlight(&tree);
+        let second = hl.prepare_window(&tree, 0..source.len()).highlight(&tree);
         assert!(Rc::ptr_eq(&first, &second));
 
         let kw_style = style_for_capture("keyword");
@@ -563,7 +603,7 @@ mod tests {
                 new_end_position: Point::new(1, 0),
             },
         );
-        let after = hl.highlight_range(&tree, 0..tree.len());
+        let after = hl.prepare_window(&tree, 0..tree.len()).highlight(&tree);
         assert!(!Rc::ptr_eq(&first, &after));
     }
 

@@ -17,10 +17,16 @@ pub use viewport::{
     CursorMode, HardLineInfo, LineType, TextEditorLine, TopVisibleLine, Viewport, WrapPendingLine,
 };
 
+/// Interaction mode for a [`BufferView`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ViewMode {
+    /// Standard cursor navigation mode.
     Normal,
-    Visual,
+    /// Character-wise selection anchored at the given UTF-8 byte offset.
+    Visual {
+        /// Starting byte offset of the visual selection.
+        anchor: usize,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -42,7 +48,6 @@ pub struct BufferView {
     pub height: usize,
     pub wrap: bool,
     pub mode: ViewMode,
-    pub visual_anchor: Option<usize>,
 }
 
 impl Default for BufferView {
@@ -61,7 +66,6 @@ impl BufferView {
             height: height.max(1),
             wrap,
             mode: ViewMode::Normal,
-            visual_anchor: None,
         }
     }
 
@@ -120,14 +124,14 @@ impl BufferView {
         if len == 0 {
             self.cursor.index = 0;
             self.cursor.col_hint = 0;
-            if let Some(anchor) = self.visual_anchor.as_mut() {
+            if let ViewMode::Visual { anchor } = &mut self.mode {
                 *anchor = 0;
             }
             return;
         }
         let layout = self.layout(text);
         self.cursor.index = snap_offset_in_layout(text, &layout, self.cursor.index);
-        if let Some(anchor) = self.visual_anchor.as_mut() {
+        if let ViewMode::Visual { anchor } = &mut self.mode {
             *anchor = snap_offset_in_layout(text, &layout, *anchor);
         }
         let idx = layout.line_index_for_offset(self.cursor.index);
@@ -229,10 +233,9 @@ impl BufferView {
 
     #[must_use]
     pub fn selection_range(&self, text: &dyn TextSource) -> Option<Range<usize>> {
-        if self.mode != ViewMode::Visual {
+        let ViewMode::Visual { anchor } = self.mode else {
             return None;
-        }
-        let anchor = self.visual_anchor?;
+        };
         visual_selection_range(text, anchor, self.cursor.index)
     }
 }
@@ -346,23 +349,23 @@ mod tests {
         // Byte 2 is inside 3-byte '漢' (bytes 1..4).
         view.cursor.index = 2;
         // Byte 5 is inside grapheme "e\u{0301}" (bytes 4..7, at '\u{0301}').
-        view.visual_anchor = Some(5);
+        view.mode = ViewMode::Visual { anchor: 5 };
         view.clamp_cursor(&text);
         assert_eq!(view.cursor.index, 1);
-        assert_eq!(view.visual_anchor, Some(4));
+        assert_eq!(view.mode, ViewMode::Visual { anchor: 4 });
 
         // Out-of-bounds anchor and cursor clamp to last grapheme start ('b' at byte 7).
         view.cursor.index = 999;
-        view.visual_anchor = Some(999);
+        view.mode = ViewMode::Visual { anchor: 999 };
         view.clamp_cursor(&text);
         assert_eq!(view.cursor.index, 7);
-        assert_eq!(view.visual_anchor, Some(7));
+        assert_eq!(view.mode, ViewMode::Visual { anchor: 7 });
 
-        // Empty text clamps both cursor and visual_anchor to 0.
+        // Empty text clamps both cursor and visual anchor to 0.
         let empty = ReadOnlyText::new("");
         view.clamp_cursor(&empty);
         assert_eq!(view.cursor.index, 0);
-        assert_eq!(view.visual_anchor, Some(0));
+        assert_eq!(view.mode, ViewMode::Visual { anchor: 0 });
     }
 
     #[test]
@@ -392,8 +395,7 @@ mod tests {
         s.push('z');
         let text = ReadOnlyText::new(s);
         let mut view = BufferView::new(40, 2, false);
-        view.mode = ViewMode::Visual;
-        view.visual_anchor = Some(0);
+        view.mode = ViewMode::Visual { anchor: 0 };
         view.cursor.index = 0;
         assert_eq!(view.selection_range(&text), Some(0..grapheme_len));
     }
@@ -419,19 +421,18 @@ mod tests {
     fn selection_range_snaps_mid_utf8_and_clamps_near_eof() {
         let text = ReadOnlyText::new("a漢b");
         let mut view = BufferView::new(20, 5, false);
-        view.mode = ViewMode::Visual;
         // Mid-UTF-8 bytes inside 3-byte '漢' (bytes 1..4)
-        view.visual_anchor = Some(2);
+        view.mode = ViewMode::Visual { anchor: 2 };
         view.cursor.index = 3;
         assert_eq!(view.selection_range(&text), Some(1..4));
 
         // Near EOF / past EOF clamps cleanly to text.len()
-        view.visual_anchor = Some(2);
+        view.mode = ViewMode::Visual { anchor: 2 };
         view.cursor.index = 999;
         assert_eq!(view.selection_range(&text), Some(1..text.len()));
 
         // Both at EOF yields None
-        view.visual_anchor = Some(text.len());
+        view.mode = ViewMode::Visual { anchor: text.len() };
         view.cursor.index = 999;
         assert_eq!(view.selection_range(&text), None);
     }

@@ -113,7 +113,7 @@ fn lsp_document_lifecycle_and_completion_insertion() {
     app.active_document_mut().compute_line_starts_with_no_wrap();
     app.lsp.attach_channel_for_test(lsp_tx);
     app.lsp_did_open();
-    assert!(app.active_document().document_opened);
+    assert!(app.active_document().lsp.is_open());
 
     match lsp_rx.try_recv().unwrap() {
         ToLspMessage::Notification(n) => assert_eq!(n.method, "textDocument/didOpen"),
@@ -161,7 +161,7 @@ fn lsp_document_lifecycle_and_completion_insertion() {
     }
 
     app.lsp_did_close();
-    assert!(!app.active_document().document_opened);
+    assert!(!app.active_document().lsp.is_open());
     match lsp_rx.try_recv().unwrap() {
         ToLspMessage::Notification(n) => assert_eq!(n.method, "textDocument/didClose"),
         _ => panic!("expected didClose notification"),
@@ -434,7 +434,7 @@ fn make_diag(
 #[test]
 fn lsp_diagnostics_filtering_counts_and_current_line() {
     let mut app = make_test_app("fn main() {\n    let x = ;\n    let y = 1;\n}\n");
-    let doc_uri = app.active_document().document_uri.clone().unwrap();
+    let doc_uri = app.active_document().lsp.uri().cloned().unwrap();
     let other_uri = file_path_to_uri("/tmp/other.rs").unwrap();
 
     // Diagnostics for a different file are ignored
@@ -446,7 +446,7 @@ fn lsp_diagnostics_filtering_counts_and_current_line() {
     assert!(app.active_document().diagnostics.is_empty());
 
     // Stale version diagnostics are ignored
-    app.active_document_mut().document_version = 3;
+    app.active_document_mut().lsp.set_version_for_test(3);
     app.handle_lsp_diagnostics(
         doc_uri.clone(),
         Some(2),
@@ -495,7 +495,7 @@ fn lsp_diagnostics_filtering_counts_and_current_line() {
 #[test]
 fn lsp_diagnostics_navigation_and_rendering() {
     let mut app = make_test_app("fn main() {\n    let a = ;\n    let b = ;\n}\n");
-    let doc_uri = app.active_document().document_uri.clone().unwrap();
+    let doc_uri = app.active_document().lsp.uri().cloned().unwrap();
     app.handle_lsp_diagnostics(
         doc_uri,
         None,
@@ -557,7 +557,7 @@ fn leader_key_triggers_code_actions_and_formatting_and_cancels() {
     let _ = lsp_rx.try_recv().unwrap(); // didOpen
 
     // Place a diagnostic on line 1 and move cursor there
-    let doc_uri = app.active_document().document_uri.clone().unwrap();
+    let doc_uri = app.active_document().lsp.uri().cloned().unwrap();
     app.handle_lsp_diagnostics(
         doc_uri,
         None,
@@ -629,8 +629,8 @@ fn leader_key_triggers_code_actions_and_formatting_and_cancels() {
     press_key(&mut app, KeyCode::Char('l'));
     press_key(&mut app, KeyCode::Char('f'));
     assert_eq!(
-        app.active_document().formatting_pending_version,
-        Some(app.active_document().document_version)
+        app.active_document().lsp.formatting_pending_version(),
+        Some(app.active_document().lsp.version())
     );
     match lsp_rx.try_recv().unwrap() {
         ToLspMessage::Request {
@@ -654,7 +654,7 @@ fn leader_key_triggers_code_actions_and_formatting_and_cancels() {
         ..Default::default()
     });
     app.active_document_mut().code_actions.close();
-    app.active_document_mut().formatting_pending_version = None;
+    app.active_document_mut().lsp.clear_formatting_pending();
     press_key(&mut app, KeyCode::Char(' '));
     press_key(&mut app, KeyCode::Char('l'));
     press_key(&mut app, KeyCode::Char('a'));
@@ -664,7 +664,7 @@ fn leader_key_triggers_code_actions_and_formatting_and_cancels() {
     press_key(&mut app, KeyCode::Char(' '));
     press_key(&mut app, KeyCode::Char('l'));
     press_key(&mut app, KeyCode::Char('f'));
-    assert_eq!(app.active_document().formatting_pending_version, None);
+    assert_eq!(app.active_document().lsp.formatting_pending_version(), None);
     assert!(lsp_rx.try_recv().is_err());
 }
 
@@ -684,7 +684,7 @@ fn code_actions_popup_navigation_apply_resolve_and_command() {
     app.lsp.attach_channel_for_test(lsp_tx);
     app.lsp_did_open();
     let _ = lsp_rx.try_recv().unwrap(); // didOpen
-    let doc_uri = app.active_document().document_uri.clone().unwrap();
+    let doc_uri = app.active_document().lsp.uri().cloned().unwrap();
 
     // Empty response closes popup with status message
     press_key(&mut app, KeyCode::Char(' '));
@@ -775,7 +775,7 @@ fn code_actions_popup_navigation_apply_resolve_and_command() {
     let _ = lsp_rx.try_recv().unwrap(); // didChange from undo
 
     // Command action sends workspace/executeCommand
-    let version = app.active_document().document_version;
+    let version = app.active_document().lsp.version();
     app.active_document_mut().code_actions.begin_fetch(version);
     app.active_document_mut().code_actions.on_actions_received(
         vec![CodeActionResponse::Command(Command::new(
@@ -804,7 +804,7 @@ fn code_actions_popup_navigation_apply_resolve_and_command() {
     }
 
     // Unresolved action sends codeAction/resolve and applies resolved edit
-    let version = app.active_document().document_version;
+    let version = app.active_document().lsp.version();
     app.active_document_mut().code_actions.begin_fetch(version);
     app.active_document_mut().code_actions.on_actions_received(
         vec![CodeActionResponse::CodeAction(CodeAction {
@@ -995,8 +995,8 @@ fn code_actions_empty_while_indexing_shows_indexing_status() {
         "src/main.rs".to_string(),
         ui_rx,
     );
-    app.active_document_mut().document_opened = true;
-    let version = app.active_document().document_version;
+    app.active_document_mut().lsp.mark_opened();
+    let version = app.active_document().lsp.version();
     app.active_document_mut().code_actions.begin_fetch(version);
     app.lsp.push_progress_for_test(
         ProgressToken::String("idx".to_string()),
@@ -1028,7 +1028,7 @@ fn completion_resolve_merges_docs_and_caches_result() {
         "src/main.rs".to_string(),
         ui_rx,
     );
-    app.active_document_mut().document_opened = true;
+    app.active_document_mut().lsp.mark_opened();
     app.lsp.attach_channel_for_test(lsp_tx);
     app.lsp.set_capabilities_for_test(ServerCapabilities {
         completion_provider: Some(gen_lsp_types::CompletionOptions {
@@ -1103,7 +1103,7 @@ fn draw_renders_loading_code_actions_and_completion_docs_panes() {
         ui_rx,
     );
     app.active_document_mut().compute_line_starts_with_wrap();
-    let version = app.active_document().document_version;
+    let version = app.active_document().lsp.version();
     app.active_document_mut().code_actions.begin_fetch(version);
 
     let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
@@ -1270,7 +1270,7 @@ fn insert_left_from_after_empty_line_does_not_panic() {
 fn zero_width_diagnostic_on_multibyte_char_snaps_to_char_boundary() {
     let (_tx, rx) = mpsc::channel();
     let mut app = App::with_viewport("🦀ok", 20, 10, false, "test.rs".to_string(), rx);
-    let uri = app.active_document().document_uri.clone().unwrap();
+    let uri = app.active_document().lsp.uri().cloned().unwrap();
     app.handle_lsp_diagnostics(
         uri,
         None,
@@ -1807,14 +1807,14 @@ fn highlight_markdown_and_completion_filter_caches_reuse_and_invalidate() {
         .active_document()
         .query_range(app.active_document().visible_start_byte());
     let first_layer = app
-        .active_document()
-        .highlight_visible(query_range.clone())
+        .active_document_mut()
+        .highlight_visible_prepared(query_range.clone())
         .unwrap();
     let buf = app.render_to_buffer();
     assert!(buf.area.width > 0 && buf.area.height > 0);
     let second_layer = app
-        .active_document()
-        .highlight_visible(query_range)
+        .active_document_mut()
+        .highlight_visible_prepared(query_range)
         .unwrap();
     assert!(
         std::rc::Rc::ptr_eq(&first_layer, &second_layer),
@@ -1827,8 +1827,8 @@ fn highlight_markdown_and_completion_filter_caches_reuse_and_invalidate() {
         .active_document()
         .query_range(app.active_document().visible_start_byte());
     let after_edit_layer = app
-        .active_document()
-        .highlight_visible(after_edit_range)
+        .active_document_mut()
+        .highlight_visible_prepared(after_edit_range)
         .unwrap();
     assert!(
         !std::rc::Rc::ptr_eq(&first_layer, &after_edit_layer),
@@ -1907,16 +1907,14 @@ fn init_screen_creates_and_opens_files() {
     let (_tx, rx) = mpsc::channel();
     let mut app = App::new_init(80, 24, rx);
     app.set_fs(mem);
-    assert_eq!(app.screen, Screen::Init);
-    assert!(app.documents.is_empty());
+    assert!(app.init_screen().is_some());
 
     press_key(&mut app, KeyCode::Char('n'));
     for ch in new_path.chars() {
         press_key(&mut app, KeyCode::Char(ch));
     }
     press_key(&mut app, KeyCode::Enter);
-    assert_eq!(app.screen, Screen::Editor);
-    assert_eq!(app.documents.len(), 1);
+    assert_eq!(app.editor().unwrap().len(), 1);
     assert_eq!(app.active_document().file_path, new_path);
     let mut text = String::new();
     app.active_document().tree().get_text(&mut text);
@@ -1933,8 +1931,7 @@ fn init_screen_creates_and_opens_files() {
         press_key(&mut app2, KeyCode::Char(ch));
     }
     press_key(&mut app2, KeyCode::Enter);
-    assert_eq!(app2.screen, Screen::Editor);
-    assert_eq!(app2.documents.len(), 1);
+    assert_eq!(app2.editor().unwrap().len(), 1);
     let mut text2 = String::new();
     app2.active_document().tree().get_text(&mut text2);
     assert_eq!(text2, "existing content\n");
@@ -1969,14 +1966,14 @@ fn explorer_opens_files_in_tabs_and_tabs_can_switch_and_close() {
     }
     press_key(&mut app, KeyCode::Enter);
     assert!(!app.explorer.open);
-    assert_eq!(app.documents.len(), 2);
-    assert_eq!(app.active_document, 1);
+    assert_eq!(app.editor().unwrap().len(), 2);
+    assert_eq!(app.editor().unwrap().active_index(), 1);
     assert_eq!(app.active_document().file_path, second);
 
     // g t switches to the next tab, wrapping to the first.
     press_key(&mut app, KeyCode::Char('g'));
     press_key(&mut app, KeyCode::Char('t'));
-    assert_eq!(app.active_document, 0);
+    assert_eq!(app.editor().unwrap().active_index(), 0);
     assert_eq!(app.active_document().file_path, first);
 
     // Space e opens the explorer, and Space e again closes it.
@@ -1990,7 +1987,7 @@ fn explorer_opens_files_in_tabs_and_tabs_can_switch_and_close() {
     // Space c closes the active tab (a.txt); one tab remains.
     press_key(&mut app, KeyCode::Char(' '));
     press_key(&mut app, KeyCode::Char('c'));
-    assert_eq!(app.documents.len(), 1);
+    assert_eq!(app.editor().unwrap().len(), 1);
     assert_eq!(app.active_document().file_path, second);
 }
 
@@ -2008,21 +2005,21 @@ fn closing_dirty_tab_prompts_and_can_be_cancelled_or_discarded() {
     app.active_document_mut().compute_line_starts_with_no_wrap();
     app.open_file_in_tab(second, OpenMode::ExistingOnly)
         .unwrap();
-    assert_eq!(app.documents.len(), 2);
+    assert_eq!(app.editor().unwrap().len(), 2);
     app.active_document_mut().mark_dirty();
 
     press_key(&mut app, KeyCode::Char(' '));
     press_key(&mut app, KeyCode::Char('c'));
-    assert!(app.close_tab_confirm);
+    assert!(app.editor().unwrap().close_tab_confirm());
     press_key(&mut app, KeyCode::Esc);
-    assert!(!app.close_tab_confirm);
-    assert_eq!(app.documents.len(), 2);
+    assert!(!app.editor().unwrap().close_tab_confirm());
+    assert_eq!(app.editor().unwrap().len(), 2);
 
     press_key(&mut app, KeyCode::Char(' '));
     press_key(&mut app, KeyCode::Char('c'));
     press_key(&mut app, KeyCode::Char('n'));
-    assert!(!app.close_tab_confirm);
-    assert_eq!(app.documents.len(), 1);
+    assert!(!app.editor().unwrap().close_tab_confirm());
+    assert_eq!(app.editor().unwrap().len(), 1);
     assert_eq!(app.active_document().file_path, first);
 }
 
@@ -2038,12 +2035,12 @@ fn init_screen_space_e_opens_explorer_sidebar_and_can_open_file() {
     press_key(&mut app, KeyCode::Char(' '));
     press_key(&mut app, KeyCode::Char('e'));
     assert!(app.explorer.open);
-    assert_eq!(app.screen, Screen::Init);
+    assert!(app.init_screen().is_some());
 
     // Esc closes the sidebar and returns to the init screen.
     press_key(&mut app, KeyCode::Esc);
     assert!(!app.explorer.open);
-    assert_eq!(app.screen, Screen::Init);
+    assert!(app.init_screen().is_some());
 
     // Reopen and activate the file to leave the init screen with that file open.
     press_key(&mut app, KeyCode::Char(' '));
@@ -2058,8 +2055,7 @@ fn init_screen_space_e_opens_explorer_sidebar_and_can_open_file() {
         press_key(&mut app, KeyCode::Char('j'));
     }
     press_key(&mut app, KeyCode::Enter);
-    assert_eq!(app.screen, Screen::Editor);
-    assert_eq!(app.documents.len(), 1);
+    assert_eq!(app.editor().unwrap().len(), 1);
     assert!(!app.explorer.open);
     let mut text = String::new();
     app.active_document().tree().get_text(&mut text);
@@ -2090,7 +2086,7 @@ fn goto_definition_and_hover_requests_and_handlers() {
     press_key(&mut app, KeyCode::Char('g'));
     assert_eq!(
         app.active_document().input.pending_operator(),
-        Some(PendingOperator::Goto)
+        Some(PendingOperator::Goto { count: None })
     );
     press_key(&mut app, KeyCode::Char('d'));
     assert_eq!(app.active_document().input.pending_operator(), None);
@@ -2110,7 +2106,7 @@ fn goto_definition_and_hover_requests_and_handlers() {
     }
 
     // A same-file definition moves the cursor to the target range start.
-    let doc_uri = app.active_document().document_uri.clone().unwrap();
+    let doc_uri = app.active_document().lsp.uri().cloned().unwrap();
     app.handle_lsp_definition(vec![Location::new(
         doc_uri,
         LspRange::new(LspPosition::new(0, 3), LspPosition::new(0, 6)),
@@ -2245,8 +2241,8 @@ fn goto_definition_opens_other_file_in_tab_and_jumps() {
         LspRange::new(LspPosition::new(1, 3), LspPosition::new(1, 9)),
     )]);
 
-    assert_eq!(app.documents.len(), 2);
-    assert_eq!(app.active_document, 1);
+    assert_eq!(app.editor().unwrap().len(), 2);
+    assert_eq!(app.editor().unwrap().active_index(), 1);
     assert_eq!(app.active_document().file_path, second);
     let mut text = String::new();
     app.active_document().tree().get_text(&mut text);
@@ -2454,7 +2450,7 @@ fn init_screen_space_e_accepts_shifted_or_repeated_key_events() {
     app.handle_key_event(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::SHIFT));
     app.handle_key_event(KeyEvent::new(KeyCode::Char('E'), KeyModifiers::SHIFT));
     assert!(app.explorer.open);
-    assert_eq!(app.screen, Screen::Init);
+    assert!(app.init_screen().is_some());
 
     app.handle_key_event(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::SHIFT));
     app.handle_key_event(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE));

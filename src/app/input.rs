@@ -20,7 +20,7 @@ pub(super) enum PendingOperator {
     PrevBracket,
     Leader,
     LeaderLsp,
-    Goto,
+    Goto { count: Option<usize> },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,7 +60,7 @@ fn pending_operator_hint(op: PendingOperator) -> (&'static str, Color) {
             "<Space> ... (e) explorer / (l) lsp / (c) close tab",
             theme::YELLOW,
         ),
-        PendingOperator::Goto => (
+        PendingOperator::Goto { .. } => (
             "g ... (d) definition / (t) next tab / (T) previous tab",
             theme::YELLOW,
         ),
@@ -78,7 +78,6 @@ fn pending_operator_hint(op: PendingOperator) -> (&'static str, Color) {
 #[derive(Debug, Default)]
 pub(super) struct EditorInputParser {
     inner: NormalKeyParser,
-    goto_count: Option<usize>,
     pending_operator: Option<PendingOperator>,
 }
 
@@ -90,7 +89,6 @@ impl EditorInputParser {
 
     pub(super) fn clear(&mut self) {
         self.inner.clear();
-        self.goto_count = None;
         self.pending_operator = None;
     }
 
@@ -119,8 +117,8 @@ impl EditorInputParser {
             return EditorInputAction::None;
         }
         if !pending_find && key.modifiers.is_empty() && key.code == KeyCode::Char('g') {
-            self.goto_count = self.inner.take_pending_count();
-            self.pending_operator = Some(PendingOperator::Goto);
+            let count = self.inner.take_pending_count();
+            self.pending_operator = Some(PendingOperator::Goto { count });
             return EditorInputAction::None;
         }
         if ctx == OperatorContext::Normal && !pending_find && is_hover_key(key) {
@@ -161,11 +159,6 @@ impl EditorInputParser {
         ctx: OperatorContext,
     ) -> EditorInputAction {
         let plain = !has_ctrl_or_alt(key);
-        let goto_line = if op == PendingOperator::Goto {
-            self.goto_count.take()
-        } else {
-            None
-        };
         match (op, key.code) {
             (PendingOperator::Delete, KeyCode::Char('d'))
                 if plain && ctx == OperatorContext::Normal =>
@@ -201,14 +194,18 @@ impl EditorInputParser {
             (PendingOperator::LeaderLsp, KeyCode::Char('f')) if plain => {
                 EditorInputAction::RequestFormatting
             }
-            (PendingOperator::Goto, KeyCode::Char('d')) if plain => {
+            (PendingOperator::Goto { .. }, KeyCode::Char('d')) if plain => {
                 EditorInputAction::GotoDefinition
             }
-            (PendingOperator::Goto, KeyCode::Char('g')) if key.modifiers.is_empty() => {
-                EditorInputAction::GotoLine { count: goto_line }
+            (PendingOperator::Goto { count }, KeyCode::Char('g')) if key.modifiers.is_empty() => {
+                EditorInputAction::GotoLine { count }
             }
-            (PendingOperator::Goto, KeyCode::Char('t')) if plain => EditorInputAction::NextTab,
-            (PendingOperator::Goto, KeyCode::Char('T')) if plain => EditorInputAction::PrevTab,
+            (PendingOperator::Goto { .. }, KeyCode::Char('t')) if plain => {
+                EditorInputAction::NextTab
+            }
+            (PendingOperator::Goto { .. }, KeyCode::Char('T')) if plain => {
+                EditorInputAction::PrevTab
+            }
             _ => {
                 self.clear();
                 EditorInputAction::None
@@ -339,7 +336,10 @@ mod tests {
             parser.feed(&key(KeyCode::Char('g')), OperatorContext::Normal),
             EditorInputAction::None
         );
-        assert_eq!(parser.pending_operator(), Some(PendingOperator::Goto));
+        assert_eq!(
+            parser.pending_operator(),
+            Some(PendingOperator::Goto { count: Some(2) })
+        );
         assert_eq!(
             parser.feed(&key(KeyCode::Char('g')), OperatorContext::Normal),
             EditorInputAction::GotoLine { count: Some(2) }
@@ -603,7 +603,7 @@ mod tests {
         );
         assert_eq!(parser.pending_operator(), None);
 
-        // Invalid second key after counted `3g` clears both goto_count and pending_operator.
+        // Invalid second key after counted `3g` resets pending Goto cleanly.
         let _ = parser.feed(&key(KeyCode::Char('3')), OperatorContext::Normal);
         let _ = parser.feed(&key(KeyCode::Char('g')), OperatorContext::Normal);
         assert_eq!(
@@ -617,10 +617,13 @@ mod tests {
             EditorInputAction::GotoLine { count: None }
         );
 
-        // clear() resets pending find, stashed goto_count, and pending_operator atomically.
+        // clear() resets pending find and pending operator atomically.
         let _ = parser.feed(&key(KeyCode::Char('5')), OperatorContext::Normal);
         let _ = parser.feed(&key(KeyCode::Char('g')), OperatorContext::Normal);
-        assert_eq!(parser.pending_operator(), Some(PendingOperator::Goto));
+        assert_eq!(
+            parser.pending_operator(),
+            Some(PendingOperator::Goto { count: Some(5) })
+        );
         parser.clear();
         assert_eq!(parser.pending_operator(), None);
         assert_eq!(parser.pending_hint(), None);
@@ -636,7 +639,10 @@ mod tests {
             parser.feed(&key(KeyCode::Char('g')), OperatorContext::Normal),
             EditorInputAction::None
         );
-        assert_eq!(parser.pending_operator(), Some(PendingOperator::Goto));
+        assert_eq!(
+            parser.pending_operator(),
+            Some(PendingOperator::Goto { count: None })
+        );
 
         // Esc with no pending operator forwards Cancel.
         parser.clear();

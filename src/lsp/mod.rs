@@ -228,12 +228,12 @@ impl fmt::Debug for LspConnectionIo {
 
 /// Seam supplying byte streams for an LSP session (child process in prod, in-memory pipe in tests).
 pub trait LspTransport: Send + 'static {
-    /// Connects to a language server for `language`.
+    /// Connects to a language server for `language`, consuming the transport.
     ///
     /// # Errors
     ///
     /// Returns a human-readable message when the underlying server cannot be started.
-    fn connect(&self, language: Language) -> Result<LspConnectionIo, String>;
+    fn connect(self, language: Language) -> Result<LspConnectionIo, String>;
 }
 
 struct NoopChildControl;
@@ -297,7 +297,7 @@ impl LspChildControl for ProcessChildControl {
 pub struct ProcessTransport;
 
 impl LspTransport for ProcessTransport {
-    fn connect(&self, language: Language) -> Result<LspConnectionIo, String> {
+    fn connect(self, language: Language) -> Result<LspConnectionIo, String> {
         let mut cmd = Command::new(language.server_command());
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -436,7 +436,7 @@ pub fn in_memory_pipe() -> (PipeWriter, PipeReader) {
 #[cfg(test)]
 #[derive(Debug)]
 pub struct InMemoryTransport {
-    io: Mutex<Option<LspConnectionIo>>,
+    io: LspConnectionIo,
 }
 
 #[cfg(test)]
@@ -445,24 +445,20 @@ impl InMemoryTransport {
     #[must_use]
     pub fn new(writer: PipeWriter, reader: PipeReader) -> Self {
         Self {
-            io: Mutex::new(Some(LspConnectionIo {
+            io: LspConnectionIo {
                 writer: Box::new(writer),
                 reader: Box::new(reader),
                 stderr: None,
                 child_control: Arc::new(NoopChildControl),
-            })),
+            },
         }
     }
 }
 
 #[cfg(test)]
 impl LspTransport for InMemoryTransport {
-    fn connect(&self, _language: Language) -> Result<LspConnectionIo, String> {
-        self.io
-            .lock()
-            .expect("in-memory transport lock poisoned")
-            .take()
-            .ok_or_else(|| "in-memory transport already connected".to_string())
+    fn connect(self, _language: Language) -> Result<LspConnectionIo, String> {
+        Ok(self.io)
     }
 }
 
@@ -572,12 +568,13 @@ impl LspHandle {
         }
     }
 
-    /// Gracefully shuts down the LSP server (`shutdown` request -> `exit` notification)
-    /// and ensures the child process and background threads are cleaned up.
+    /// Gracefully shuts down the LSP server (`shutdown` request -> `exit` notification),
+    /// consuming this handle and ensuring the child process and background threads are cleaned up.
     ///
-    /// Callers wanting a graceful LSP handshake should invoke this before dropping
-    /// the handle; `Drop` performs immediate non-blocking force termination.
-    pub fn shutdown(&mut self) {
+    /// Callers wanting a graceful LSP handshake should invoke this instead of dropping
+    /// the handle; [`Drop`] performs immediate non-blocking force termination if the
+    /// handle is dropped without calling `shutdown`.
+    pub fn shutdown(mut self) {
         if self.shut_down {
             return;
         }
@@ -939,190 +936,215 @@ fn spawn_stderr_logger(
     });
 }
 
-struct LspConnection<W: Write, R: Read> {
+struct UninitializedLspWire<W: Write, R> {
+    writer: BufWriter<W>,
+    reader: BufReader<R>,
+}
+
+struct InitializedLspWire<W: Write, R> {
+    writer: BufWriter<W>,
+    reader: BufReader<R>,
+    init_result: InitializeResult,
+}
+
+impl<W: Write, R: Read> UninitializedLspWire<W, R> {
+    fn new(writer: BufWriter<W>, reader: BufReader<R>) -> Self {
+        Self { writer, reader }
+    }
+
+    fn initialize(
+        mut self,
+        root_uri: Option<Uri>,
+        project_name: String,
+        sink: &LspEventSink,
+        lifecycle: &LspLifecycle,
+    ) -> Option<InitializedLspWire<W, R>> {
+        if lifecycle.shutdown_requested.load(Ordering::Acquire) {
+            return None;
+        }
+
+        let initialize_params = build_initialize_params(root_uri, project_name);
+        let Ok(initialize_params) = serde_json::to_value(initialize_params) else {
+            sink(LspEvent::SetupFailed {
+                session_id: lifecycle.session_id,
+                message: "Failed to serialize initialize params".to_string(),
+            });
+            return None;
+        };
+        let req = Request {
+            id: 0.into(),
+            method: "initialize".to_string(),
+            params: initialize_params,
+        };
+        if let Err(err) = write_and_flush(&mut self.writer, Message::Request(req)) {
+            sink(LspEvent::SetupFailed {
+                session_id: lifecycle.session_id,
+                message: err.to_string(),
+            });
+            return None;
+        }
+
+        let mut init_result = None;
+        let mut setup_failed_sent = false;
+        let mut read_error = None;
+        loop {
+            match Message::read(&mut self.reader) {
+                Ok(Some(msg)) => {
+                    if lifecycle.shutdown_requested.load(Ordering::Acquire) {
+                        break;
+                    }
+                    match msg {
+                        Message::Request(request) => {
+                            Self::handle_handshake_request(
+                                lifecycle.session_id,
+                                request,
+                                sink,
+                                &mut self.writer,
+                            );
+                        }
+                        Message::Response(response) => {
+                            if lifecycle.shutdown_requested.load(Ordering::Acquire) {
+                                break;
+                            }
+                            if response.id != RequestId::from(0) {
+                                continue;
+                            }
+                            let Some(parsed) =
+                                parse_initialize_response(lifecycle.session_id, response, sink)
+                            else {
+                                setup_failed_sent = true;
+                                break;
+                            };
+                            let Ok(initialized_params) =
+                                serde_json::to_value(InitializedParams::default())
+                            else {
+                                sink(LspEvent::SetupFailed {
+                                    session_id: lifecycle.session_id,
+                                    message: "Failed to serialize initialized params".to_string(),
+                                });
+                                setup_failed_sent = true;
+                                break;
+                            };
+                            let notification = Notification {
+                                method: "initialized".to_string(),
+                                params: initialized_params,
+                            };
+                            if let Err(err) = write_and_flush(
+                                &mut self.writer,
+                                Message::Notification(notification),
+                            ) {
+                                sink(LspEvent::SetupFailed {
+                                    session_id: lifecycle.session_id,
+                                    message: err.to_string(),
+                                });
+                                setup_failed_sent = true;
+                                break;
+                            }
+                            init_result = Some(parsed);
+                            break;
+                        }
+                        Message::Notification(notification) => {
+                            handle_notification(lifecycle.session_id, sink, notification);
+                        }
+                    }
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    read_error = Some(err);
+                    break;
+                }
+            }
+        }
+
+        let Some(init_result) = init_result else {
+            if !setup_failed_sent && !lifecycle.shutdown_requested.load(Ordering::Acquire) {
+                let message = match read_error {
+                    Some(err) => format!("LSP initialization failed: {err}"),
+                    None => "LSP server exited during initialization".to_string(),
+                };
+                sink(LspEvent::SetupFailed {
+                    session_id: lifecycle.session_id,
+                    message,
+                });
+            }
+            let _ = send_exit_notification(&mut self.writer);
+            return None;
+        };
+
+        if lifecycle.shutdown_requested.load(Ordering::Acquire) {
+            let _ = send_exit_notification(&mut self.writer);
+            return None;
+        }
+
+        Some(InitializedLspWire {
+            writer: self.writer,
+            reader: self.reader,
+            init_result,
+        })
+    }
+
+    fn handle_handshake_request(
+        session_id: u64,
+        request: Request,
+        sink: &LspEventSink,
+        writer: &mut BufWriter<W>,
+    ) {
+        if request.method == "window/showMessageRequest" {
+            let resp = if serde_json::from_value::<ShowMessageRequestParams>(request.params).is_ok()
+            {
+                Response::new_ok(request.id, serde_json::Value::Null)
+            } else {
+                Response::new_err(
+                    request.id,
+                    JSONRPC_INVALID_PARAMS,
+                    "Invalid params for window/showMessageRequest".to_string(),
+                )
+            };
+            let _ = write_and_flush(writer, Message::Response(resp));
+        } else {
+            handle_request(session_id, request, sink, |resp| {
+                let _ = write_and_flush(writer, Message::Response(resp));
+            });
+        }
+    }
+}
+
+struct LspWireParts<W: Write, R> {
     writer: BufWriter<W>,
     reader: BufReader<R>,
     to_lsp_tx: Sender<ToLspMessage>,
     to_lsp_rx: Receiver<ToLspMessage>,
-    init_result: InitializeResult,
 }
 
-fn initialize_lsp<W: Write, R: Read>(
-    mut writer: BufWriter<W>,
-    mut reader: BufReader<R>,
-    root_uri: Option<Uri>,
-    project_name: String,
-    sink: &LspEventSink,
-    lifecycle: &LspLifecycle,
-) -> Option<LspConnection<W, R>> {
-    if lifecycle.shutdown_requested.load(Ordering::Acquire) {
-        return None;
-    }
-
-    let (to_lsp_tx, to_lsp_rx) = mpsc::channel::<ToLspMessage>();
-
-    let initialize_params = build_initialize_params(root_uri, project_name);
-    let Ok(initialize_params) = serde_json::to_value(initialize_params) else {
-        sink(LspEvent::SetupFailed {
-            session_id: lifecycle.session_id,
-            message: "Failed to serialize initialize params".to_string(),
-        });
-        return None;
-    };
-    let req = Request {
-        id: 0.into(),
-        method: "initialize".to_string(),
-        params: initialize_params,
-    };
-    if let Err(err) = write_and_flush(&mut writer, Message::Request(req)) {
-        sink(LspEvent::SetupFailed {
-            session_id: lifecycle.session_id,
-            message: err.to_string(),
-        });
-        return None;
-    }
-
-    let mut init_result = None;
-    let mut setup_failed_sent = false;
-    let mut read_error = None;
-    loop {
-        match Message::read(&mut reader) {
-            Ok(Some(msg)) => {
-                if lifecycle.shutdown_requested.load(Ordering::Acquire) {
-                    break;
-                }
-                match msg {
-                    Message::Request(request) => {
-                        handle_handshake_request(lifecycle.session_id, request, sink, &mut writer);
-                    }
-                    Message::Response(response) => {
-                        if lifecycle.shutdown_requested.load(Ordering::Acquire) {
-                            break;
-                        }
-                        if response.id != RequestId::from(0) {
-                            continue;
-                        }
-                        let Some(parsed) =
-                            parse_initialize_response(lifecycle.session_id, response, sink)
-                        else {
-                            setup_failed_sent = true;
-                            break;
-                        };
-                        let Ok(initialized_params) =
-                            serde_json::to_value(InitializedParams::default())
-                        else {
-                            sink(LspEvent::SetupFailed {
-                                session_id: lifecycle.session_id,
-                                message: "Failed to serialize initialized params".to_string(),
-                            });
-                            setup_failed_sent = true;
-                            break;
-                        };
-                        let notification = Notification {
-                            method: "initialized".to_string(),
-                            params: initialized_params,
-                        };
-                        if let Err(err) =
-                            write_and_flush(&mut writer, Message::Notification(notification))
-                        {
-                            sink(LspEvent::SetupFailed {
-                                session_id: lifecycle.session_id,
-                                message: err.to_string(),
-                            });
-                            setup_failed_sent = true;
-                            break;
-                        }
-                        init_result = Some(parsed);
-                        break;
-                    }
-                    Message::Notification(notification) => {
-                        handle_notification(lifecycle.session_id, sink, notification);
-                    }
-                }
-            }
-            Ok(None) => break,
-            Err(err) => {
-                read_error = Some(err);
-                break;
-            }
+impl<W: Write, R> InitializedLspWire<W, R> {
+    fn install_and_split(
+        self,
+        lifecycle: &LspLifecycle,
+        sink: &LspEventSink,
+    ) -> Option<LspWireParts<W, R>> {
+        let (to_lsp_tx, to_lsp_rx) = mpsc::channel::<ToLspMessage>();
+        let mut tx_guard = lifecycle
+            .to_lsp_tx
+            .lock()
+            .expect("LSP lifecycle lock poisoned");
+        if lifecycle.shutdown_requested.load(Ordering::Acquire) {
+            return None;
         }
-    }
-
-    let Some(init_result) = init_result else {
-        if !setup_failed_sent && !lifecycle.shutdown_requested.load(Ordering::Acquire) {
-            let message = match read_error {
-                Some(err) => format!("LSP initialization failed: {err}"),
-                None => "LSP server exited during initialization".to_string(),
-            };
-            sink(LspEvent::SetupFailed {
-                session_id: lifecycle.session_id,
-                message,
-            });
-        }
-        let _ = send_exit_notification(&mut writer);
-        return None;
-    };
-
-    if lifecycle.shutdown_requested.load(Ordering::Acquire) {
-        let _ = send_exit_notification(&mut writer);
-        return None;
-    }
-
-    Some(LspConnection {
-        writer,
-        reader,
-        to_lsp_tx,
-        to_lsp_rx,
-        init_result,
-    })
-}
-
-fn handle_handshake_request<W: Write>(
-    session_id: u64,
-    request: Request,
-    sink: &LspEventSink,
-    writer: &mut BufWriter<W>,
-) {
-    if request.method == "window/showMessageRequest" {
-        let resp = if serde_json::from_value::<ShowMessageRequestParams>(request.params).is_ok() {
-            Response::new_ok(request.id, serde_json::Value::Null)
-        } else {
-            Response::new_err(
-                request.id,
-                JSONRPC_INVALID_PARAMS,
-                "Invalid params for window/showMessageRequest".to_string(),
-            )
-        };
-        let _ = write_and_flush(writer, Message::Response(resp));
-    } else {
-        handle_request(session_id, request, sink, |resp| {
-            let _ = write_and_flush(writer, Message::Response(resp));
+        *tx_guard = Some(to_lsp_tx.clone());
+        drop(tx_guard);
+        sink(LspEvent::Initialized {
+            session_id: lifecycle.session_id,
+            sender: to_lsp_tx.clone(),
+            server_capabilities: Box::new(self.init_result.capabilities),
+            server_info: self.init_result.server_info,
         });
+        Some(LspWireParts {
+            writer: self.writer,
+            reader: self.reader,
+            to_lsp_tx,
+            to_lsp_rx,
+        })
     }
-}
-
-fn install_connection_and_notify(
-    lifecycle: &LspLifecycle,
-    to_lsp_tx: &Sender<ToLspMessage>,
-    init_result: InitializeResult,
-    sink: &LspEventSink,
-) -> bool {
-    let mut tx_guard = lifecycle
-        .to_lsp_tx
-        .lock()
-        .expect("LSP lifecycle lock poisoned");
-    if lifecycle.shutdown_requested.load(Ordering::Acquire) {
-        return false;
-    }
-    *tx_guard = Some(to_lsp_tx.clone());
-    drop(tx_guard);
-    sink(LspEvent::Initialized {
-        session_id: lifecycle.session_id,
-        sender: to_lsp_tx.clone(),
-        server_capabilities: Box::new(init_result.capabilities),
-        server_info: init_result.server_info,
-    });
-    true
 }
 
 fn lsp_setup(
@@ -1160,35 +1182,27 @@ fn lsp_setup(
         return;
     }
 
-    let writer = BufWriter::new(io.writer);
-    let reader = BufReader::new(io.reader);
-    let Some(connection) =
-        initialize_lsp(writer, reader, root_uri, project_name, &sink, &lifecycle)
-    else {
+    let wire = UninitializedLspWire::new(BufWriter::new(io.writer), BufReader::new(io.reader));
+    let Some(initialized) = wire.initialize(root_uri, project_name, &sink, &lifecycle) else {
         lifecycle.cleanup_child();
         return;
     };
 
-    if !install_connection_and_notify(
-        &lifecycle,
-        &connection.to_lsp_tx,
-        connection.init_result,
-        &sink,
-    ) {
+    let Some(parts) = initialized.install_and_split(&lifecycle, &sink) else {
         lifecycle.cleanup_child();
         return;
-    }
+    };
 
     let state = LspThreadState::new(Arc::clone(&lifecycle));
     let writer_state = state.clone();
     let writer_handle = thread::spawn(move || {
-        writer_loop(connection.writer, connection.to_lsp_rx, writer_state);
+        writer_loop(parts.writer, parts.to_lsp_rx, writer_state);
     });
 
     let reader_state = state;
     let join_sink = Arc::clone(&sink);
     let reader_handle = thread::spawn(move || {
-        reader_loop(connection.reader, connection.to_lsp_tx, sink, reader_state);
+        reader_loop(parts.reader, parts.to_lsp_tx, sink, reader_state);
     });
 
     if writer_handle.join().is_err() {

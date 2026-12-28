@@ -31,12 +31,28 @@ pub(super) enum ExplorerAction {
     OpenFile(PathBuf),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EntryKind {
+    File,
+    Dir { expanded: bool },
+}
+
 pub(super) struct ExplorerRow {
     pub(super) path: PathBuf,
     pub(super) name: String,
     depth: usize,
-    is_dir: bool,
-    expanded: bool,
+    kind: EntryKind,
+}
+
+impl ExplorerRow {
+    fn is_dir(&self) -> bool {
+        matches!(self.kind, EntryKind::Dir { .. })
+    }
+
+    #[cfg(test)]
+    fn is_expanded(&self) -> bool {
+        matches!(self.kind, EntryKind::Dir { expanded: true })
+    }
 }
 
 #[derive(Default)]
@@ -97,13 +113,18 @@ fn collect_explorer_rows(
                     for (entry, _) in entries {
                         let is_expanded = entry.is_dir && self.expanded.contains(&entry.path);
                         let path = entry.path;
-                        let is_dir = entry.is_dir;
+                        let kind = if entry.is_dir {
+                            EntryKind::Dir {
+                                expanded: is_expanded,
+                            }
+                        } else {
+                            EntryKind::File
+                        };
                         self.rows.push(ExplorerRow {
                             path: path.clone(),
                             name: entry.name,
                             depth,
-                            is_dir,
-                            expanded: is_expanded,
+                            kind,
                         });
                         if is_expanded {
                             self.visit(&path, depth + 1);
@@ -212,28 +233,30 @@ impl FileExplorer {
         let Some(row) = self.rows.get(self.selected) else {
             return ExplorerAction::None;
         };
-        if row.is_dir {
-            if self.expanded.remove(&row.path) {
-                self.rebuild_rows(fs);
-                return ExplorerAction::None;
-            }
-            let path = row.path.clone();
-            self.expanded.insert(path.clone());
-            match self.rebuild_rows_probing(fs, Some(&path)) {
-                Some(true) => {}
-                Some(false) => {
-                    self.expanded.remove(&path);
+        match row.kind {
+            EntryKind::Dir { .. } => {
+                if self.expanded.remove(&row.path) {
+                    self.rebuild_rows(fs);
+                    return ExplorerAction::None;
                 }
-                None => {
-                    if let Err(err) = fs.read_dir(&path) {
+                let path = row.path.clone();
+                self.expanded.insert(path.clone());
+                match self.rebuild_rows_probing(fs, Some(&path)) {
+                    Some(true) => {}
+                    Some(false) => {
                         self.expanded.remove(&path);
-                        self.error = Some(format!("Read dir failed: {err}"));
+                    }
+                    None => {
+                        if let Err(err) = fs.read_dir(&path) {
+                            self.expanded.remove(&path);
+                            self.error = Some(format!("Read dir failed: {err}"));
+                        }
                     }
                 }
+                ExplorerAction::None
             }
-            return ExplorerAction::None;
+            EntryKind::File => ExplorerAction::OpenFile(row.path.clone()),
         }
-        ExplorerAction::OpenFile(row.path.clone())
     }
 
     fn collapse_selection(&mut self, fs: &dyn WorkspaceFs) {
@@ -241,7 +264,7 @@ impl FileExplorer {
         let Some(row) = self.rows.get(self.selected) else {
             return;
         };
-        if row.is_dir && row.expanded {
+        if matches!(row.kind, EntryKind::Dir { expanded: true }) {
             self.expanded.remove(&row.path);
             self.rebuild_rows(fs);
             return;
@@ -250,7 +273,7 @@ impl FileExplorer {
         if depth > 0
             && let Some(parent_idx) = self.rows[..self.selected]
                 .iter()
-                .rposition(|r| r.is_dir && r.depth < depth)
+                .rposition(|r| r.is_dir() && r.depth < depth)
         {
             self.selected = parent_idx;
         }
@@ -399,12 +422,13 @@ impl FileExplorer {
                     };
                     let lead = if is_selected { "▌ " } else { "  " };
                     let indent = spaces(row.depth.saturating_mul(2));
-                    let marker = if row.is_dir {
-                        if row.expanded { "▾ " } else { "▸ " }
-                    } else {
-                        "· "
+                    let is_dir = row.is_dir();
+                    let marker = match row.kind {
+                        EntryKind::Dir { expanded: true } => "▾ ",
+                        EntryKind::Dir { expanded: false } => "▸ ",
+                        EntryKind::File => "· ",
                     };
-                    let marker_style = if row.is_dir {
+                    let marker_style = if is_dir {
                         Style::default()
                             .fg(if is_selected {
                                 theme::ACCENT_BRIGHT
@@ -427,7 +451,7 @@ impl FileExplorer {
                             .fg(theme::TEXT_BRIGHT)
                             .bg(row_bg)
                             .add_modifier(Modifier::BOLD)
-                    } else if row.is_dir {
+                    } else if is_dir {
                         Style::default().fg(theme::TEXT).bg(row_bg)
                     } else {
                         Style::default().fg(theme::TEXT_MUTED).bg(row_bg)
@@ -511,9 +535,8 @@ impl App {
                     }
                     Err(msg) => {
                         self.explorer.set_error(msg.clone());
-                        if !self.documents.is_empty() {
-                            self.active_document_mut().lsp_status_message =
-                                Some((msg, MessageType::Error));
+                        if let Some(ws) = self.editor_mut() {
+                            ws.active_mut().lsp_status_message = Some((msg, MessageType::Error));
                         }
                     }
                 }
@@ -556,7 +579,7 @@ mod tests {
 
         // Directories sort before files.
         assert_eq!(explorer.rows[0].name, "sub");
-        assert!(explorer.rows[0].is_dir);
+        assert!(explorer.rows[0].is_dir());
         assert_eq!(explorer.rows[1].name, "a.txt");
         assert_eq!(explorer.rows[2].name, "b.txt");
 
@@ -565,7 +588,7 @@ mod tests {
             explorer.handle_key(key(KeyCode::Enter), &mem),
             ExplorerAction::None
         );
-        assert!(explorer.rows[0].expanded);
+        assert!(explorer.rows[0].is_expanded());
         assert_eq!(explorer.rows[1].name, "child.txt");
         assert_eq!(explorer.rows[1].depth, 1);
 
@@ -605,8 +628,8 @@ mod tests {
             .position(|r| r.name == "link_sub")
             .expect("link_sub row should exist");
         assert!(
-            explorer.rows[link_idx].is_dir,
-            "directory symlink should be detected as is_dir == true"
+            explorer.rows[link_idx].is_dir(),
+            "directory symlink should be detected as is_dir() == true"
         );
         let broken_row = explorer
             .rows
@@ -614,8 +637,8 @@ mod tests {
             .find(|r| r.name == "broken_link")
             .expect("broken_link row should exist");
         assert!(
-            !broken_row.is_dir,
-            "broken symlink should safely fall back to is_dir == false"
+            !broken_row.is_dir(),
+            "broken symlink should safely fall back to is_dir() == false"
         );
 
         // Expand the symlinked directory and verify its child appears at depth 1.
@@ -623,7 +646,7 @@ mod tests {
         explorer.handle_key(key(KeyCode::Enter), &mem);
         assert!(explorer.error.is_none());
         let link_row = explorer.rows.iter().find(|r| r.name == "link_sub").unwrap();
-        assert!(link_row.expanded);
+        assert!(link_row.is_expanded());
         assert!(
             explorer.rows.iter().any(|r| r.name == "nested.txt"
                 && r.depth == 1
@@ -672,10 +695,18 @@ mod tests {
 
         let scan = collect_explorer_rows(&mem, &root, &expanded, None);
         assert!(scan.error.is_none());
-        assert!(scan.rows.iter().any(|r| r.path == loop_root && r.is_dir));
-        assert!(scan.rows.iter().any(|r| r.path == sub && r.is_dir));
-        assert!(scan.rows.iter().any(|r| r.path == back_to_root && r.is_dir));
-        assert!(scan.rows.iter().any(|r| r.path == back_to_sub && r.is_dir));
+        assert!(scan.rows.iter().any(|r| r.path == loop_root && r.is_dir()));
+        assert!(scan.rows.iter().any(|r| r.path == sub && r.is_dir()));
+        assert!(
+            scan.rows
+                .iter()
+                .any(|r| r.path == back_to_root && r.is_dir())
+        );
+        assert!(
+            scan.rows
+                .iter()
+                .any(|r| r.path == back_to_sub && r.is_dir())
+        );
         assert!(
             scan.rows
                 .iter()
@@ -729,12 +760,12 @@ mod tests {
         explorer.set_error("stale error".to_string());
         explorer.handle_key(key(KeyCode::Enter), &mem);
         assert!(explorer.error.is_none());
-        assert!(explorer.rows[sub_idx].expanded);
+        assert!(explorer.rows[sub_idx].is_expanded());
 
         explorer.set_error("stale error".to_string());
         explorer.handle_key(key(KeyCode::Char('h')), &mem);
         assert!(explorer.error.is_none());
-        assert!(!explorer.rows[sub_idx].expanded);
+        assert!(!explorer.rows[sub_idx].is_expanded());
 
         // `h` on non-expanded row also clears error
         explorer.set_error("stale error".to_string());
@@ -757,8 +788,7 @@ mod tests {
                     path: PathBuf::from(format!("/tmp/explorer-draw-test/file{i}.txt")),
                     name: format!("file{i}.txt"),
                     depth: 0,
-                    is_dir: false,
-                    expanded: false,
+                    kind: EntryKind::File,
                 })
                 .collect(),
             // Select the very last entry so scrolling must account for the reserved error row.
