@@ -2,6 +2,7 @@
 name = "tuixt"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.91"
 
 [dependencies]
 crossterm = "0.29.0"
@@ -24,16 +25,42 @@ libc = "0.2"
 
 
 [profile.release]
-debug = true
+debug = false
 lto = "thin"
 codegen-units = 1
+strip = true
+
+[profile.profiling]
+inherits = "release"
+debug = true
+strip = false
+
+[lints.cargo]
+unused_dependencies = "deny"
 
 [lints.clippy]
-undocumented_unsafe_blocks = "warn"
+correctness = { level = "deny", priority = -1 }
+suspicious = { level = "warn", priority = -1 }
+style = { level = "warn", priority = -1 }
+complexity = { level = "warn", priority = -1 }
+perf = { level = "warn", priority = -1 }
+allow_attributes = "warn"
 allow_attributes_without_reason = "warn"
+undocumented_unsafe_blocks = "warn"
 unchecked_time_subtraction = "warn"
 ignore_without_reason = "warn"
 format_push_string = "warn"
 redundant_clone = "warn"
 manual_let_else = "warn"
 semicolon_if_nothing_returned = "warn"
+unnested_or_patterns = "warn"
+string_add_assign = "warn"
+match_wildcard_for_single_variants = "warn"
+unused_self = "warn"
+branches_sharing_code = "warn"
+or_fun_call = "warn"
+use_self = "warn"
+significant_drop_tightening = "warn"
+trivially_copy_pass_by_ref = "warn"
+explicit_deref_methods = "warn"
+format_collect = "warn"

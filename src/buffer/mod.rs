@@ -1,3 +1,4 @@
+use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::{
@@ -8,15 +9,21 @@ use crate::{
 static NEXT_BUFFER_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct BufferId(pub(crate) u64);
+pub struct BufferId(pub(crate) NonZeroU64);
 
 impl BufferId {
     pub(crate) fn next() -> Self {
-        Self(NEXT_BUFFER_ID.fetch_add(1, Ordering::Relaxed))
+        let raw = NEXT_BUFFER_ID.fetch_add(1, Ordering::Relaxed);
+        Self(NonZeroU64::new(raw).expect("BUG: BufferId counter wrapped to 0"))
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn from_raw(raw: NonZeroU64) -> Self {
+        Self(raw)
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BufferError {
     InvalidRange {
         start: usize,
@@ -91,10 +98,10 @@ pub type EditableBuffer = Buffer<Editable>;
 /// Alias for an immutable string-backed [`Buffer`].
 pub type ReadOnlyBuffer = Buffer<ReadOnly>;
 
-impl<S: BufferBacking> Buffer<S> {
+impl<S> Buffer<S> {
     /// Returns this buffer's unique identifier.
     #[must_use]
-    pub fn id(&self) -> BufferId {
+    pub const fn id(&self) -> BufferId {
         self.id
     }
 
@@ -103,7 +110,9 @@ impl<S: BufferBacking> Buffer<S> {
     pub fn title(&self) -> &str {
         &self.title
     }
+}
 
+impl<S: BufferBacking> Buffer<S> {
     /// Returns a read-only view of the buffer's text content.
     #[must_use]
     pub fn text(&self) -> &dyn TextSource {

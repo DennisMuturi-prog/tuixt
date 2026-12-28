@@ -57,6 +57,7 @@ impl Default for BufferView {
 }
 
 impl BufferView {
+    #[must_use]
     pub fn new(width: usize, height: usize, wrap: bool) -> Self {
         Self {
             cursor: Cursor::default(),
@@ -174,8 +175,8 @@ impl BufferView {
         if pos >= limit {
             return 1;
         }
-        let mut suffix = String::new();
         let mut window = 64usize;
+        let mut suffix = String::with_capacity(window.min(limit.saturating_sub(pos)));
         let width = loop {
             let copy_end = pos.saturating_add(window).min(limit);
             suffix.clear();
@@ -263,8 +264,8 @@ pub(crate) fn visual_selection_range(
     } else {
         snap_offset_to_char_boundary(text, text.line_end(end_line).min(len))
     };
-    let mut suffix = String::new();
     let mut window = 64usize;
+    let mut suffix = String::with_capacity(window.min(limit.saturating_sub(end)));
     let end_inclusive = loop {
         let copy_end = snap_offset_to_char_boundary(text, end.saturating_add(window).min(limit));
         if copy_end <= end {
@@ -304,7 +305,9 @@ fn snap_offset_in_layout(text: &dyn TextSource, layout: &LineLayout, offset: usi
     }
     let clamped = offset.min(len);
     let idx = layout.line_index_for_offset(clamped);
-    let line = &layout.lines[idx];
+    let Some(line) = layout.lines.get(idx) else {
+        return 0;
+    };
     if line.content_len == 0 || clamped <= line.start {
         return line.start;
     }

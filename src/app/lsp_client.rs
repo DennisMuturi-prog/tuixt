@@ -95,10 +95,31 @@ impl App {
                 text,
             },
         };
-        if serde_json::to_value(params)
-            .is_ok_and(|params| self.send_lsp_notification("textDocument/didOpen", params))
-        {
+        let Some(params) =
+            self.unwrap_or_log_lsp_params("textDocument/didOpen", serde_json::to_value(params))
+        else {
+            return;
+        };
+        if self.send_lsp_notification("textDocument/didOpen", params) {
             self.active_document_mut().lsp.mark_opened();
+        }
+    }
+    fn unwrap_or_log_lsp_params(
+        &mut self,
+        method: &str,
+        result: Result<serde_json::Value, serde_json::Error>,
+    ) -> Option<serde_json::Value> {
+        match result {
+            Ok(params) => Some(params),
+            Err(err) => {
+                let doc_id = self.editor().map(|ws| ws.active().id());
+                self.lsp.push_log(
+                    format!("failed to serialize LSP {method} params: {err}"),
+                    MessageType::Error,
+                    doc_id,
+                );
+                None
+            }
         }
     }
     pub(super) fn lsp_did_change_incremental(
@@ -130,8 +151,12 @@ impl App {
             },
             content_changes: vec![change],
         };
-        if serde_json::to_value(params)
-            .is_ok_and(|params| self.send_lsp_notification("textDocument/didChange", params))
+        let Some(params) =
+            self.unwrap_or_log_lsp_params("textDocument/didChange", serde_json::to_value(params))
+        else {
+            return;
+        };
+        if self.send_lsp_notification("textDocument/didChange", params)
             && let Some(open) = self.active_document_mut().lsp.as_open_mut()
         {
             open.set_version(next_version);
@@ -158,8 +183,12 @@ impl App {
             },
             content_changes: vec![change],
         };
-        if serde_json::to_value(params)
-            .is_ok_and(|params| self.send_lsp_notification("textDocument/didChange", params))
+        let Some(params) =
+            self.unwrap_or_log_lsp_params("textDocument/didChange", serde_json::to_value(params))
+        else {
+            return;
+        };
+        if self.send_lsp_notification("textDocument/didChange", params)
             && let Some(open) = self.active_document_mut().lsp.as_open_mut()
         {
             open.set_version(next_version);
@@ -180,6 +209,8 @@ impl App {
             text_document: TextDocumentIdentifier { uri: uri.clone() },
             text: include_text.then_some(text),
         };
+        // INTENTIONAL: `DidSaveTextDocumentParams` contains only `Uri` and `Option<String>`;
+        // `&self` cannot mutate `self.lsp` logs on a hypothetical serde error.
         if let Ok(params) = serde_json::to_value(params) {
             self.send_lsp_notification("textDocument/didSave", params);
         }
@@ -194,7 +225,9 @@ impl App {
         let params = DidCloseTextDocumentParams {
             text_document: TextDocumentIdentifier { uri },
         };
-        if let Ok(params) = serde_json::to_value(params) {
+        if let Some(params) =
+            self.unwrap_or_log_lsp_params("textDocument/didClose", serde_json::to_value(params))
+        {
             self.send_lsp_notification("textDocument/didClose", params);
         }
     }
@@ -211,7 +244,9 @@ impl App {
             let params = DidCloseTextDocumentParams {
                 text_document: TextDocumentIdentifier { uri },
             };
-            if let Ok(params) = serde_json::to_value(params) {
+            if let Some(params) =
+                self.unwrap_or_log_lsp_params("textDocument/didClose", serde_json::to_value(params))
+            {
                 self.send_lsp_notification("textDocument/didClose", params);
             }
         }
@@ -247,7 +282,9 @@ impl App {
                 position,
             },
         };
-        let Ok(params) = serde_json::to_value(params) else {
+        let Some(params) =
+            self.unwrap_or_log_lsp_params("textDocument/completion", serde_json::to_value(params))
+        else {
             return;
         };
         if !self.send_lsp_request(
@@ -465,7 +502,9 @@ impl App {
             partial_result_params: PartialResultParams::default(),
         };
 
-        let Ok(params) = serde_json::to_value(params) else {
+        let Some(params) =
+            self.unwrap_or_log_lsp_params("textDocument/codeAction", serde_json::to_value(params))
+        else {
             return;
         };
         if !self.send_lsp_request(
@@ -492,7 +531,9 @@ impl App {
                 position,
             },
         };
-        let Ok(params) = serde_json::to_value(params) else {
+        let Some(params) =
+            self.unwrap_or_log_lsp_params("textDocument/definition", serde_json::to_value(params))
+        else {
             return;
         };
         if !self.send_lsp_request(
@@ -516,7 +557,9 @@ impl App {
                 position,
             },
         };
-        let Ok(params) = serde_json::to_value(params) else {
+        let Some(params) =
+            self.unwrap_or_log_lsp_params("textDocument/hover", serde_json::to_value(params))
+        else {
             return;
         };
         if !self.send_lsp_request("textDocument/hover", params, LspRequestKind::Hover) {
@@ -525,11 +568,16 @@ impl App {
         self.set_lsp_status("Loading documentation...", MessageType::Info);
     }
     pub(super) fn detect_formatting_options(&self) -> FormattingOptions {
-        let total_lines = self.active_document().tree().get_line_feed_count() + 1;
+        let total_lines = self
+            .active_document()
+            .tree()
+            .get_line_feed_count()
+            .saturating_add(1);
         let mut uses_tabs = false;
         let mut detected_indent: Option<usize> = None;
+        let mut line_text = String::new();
         for line_no in 0..total_lines.min(INDENT_SCAN_MAX_LINES) {
-            let mut line_text = String::new();
+            line_text.clear();
             self.active_document()
                 .tree()
                 .get_line_text(line_no, &mut line_text);
@@ -571,7 +619,9 @@ impl App {
             work_done_progress_params: WorkDoneProgressParams::default(),
         };
 
-        let Ok(params) = serde_json::to_value(params) else {
+        let Some(params) =
+            self.unwrap_or_log_lsp_params("textDocument/formatting", serde_json::to_value(params))
+        else {
             return;
         };
         if !self.send_lsp_request(
@@ -639,7 +689,7 @@ impl App {
             CodeActionResolveOutcome::Ignored => {}
         }
     }
-    pub(super) fn handle_lsp_formatting_edits(&mut self, edits: Vec<TextEdit>) {
+    pub(super) fn handle_lsp_formatting_edits(&mut self, edits: &[TextEdit]) {
         let Some(open) = self.active_document_mut().lsp.as_open_mut() else {
             return;
         };
@@ -657,7 +707,7 @@ impl App {
             self.set_lsp_status("Already formatted", MessageType::Info);
             return;
         }
-        if self.apply_text_edits(&edits, CursorPlacement::PreserveLineCol) {
+        if self.apply_text_edits(edits, CursorPlacement::PreserveLineCol) {
             self.set_lsp_status("Formatted", MessageType::Info);
         } else {
             self.set_lsp_status("Already formatted", MessageType::Info);
@@ -695,7 +745,10 @@ impl App {
                     self.set_lsp_status("LSP not ready", MessageType::Warning);
                     return;
                 }
-                let Ok(params) = serde_json::to_value(ca.as_ref()) else {
+                let Some(params) = self.unwrap_or_log_lsp_params(
+                    "codeAction/resolve",
+                    serde_json::to_value(ca.as_ref()),
+                ) else {
                     return;
                 };
                 if !self.send_lsp_request(
@@ -733,7 +786,9 @@ impl App {
             arguments: command.arguments.clone(),
             work_done_progress_params: WorkDoneProgressParams::default(),
         };
-        let Ok(params) = serde_json::to_value(params) else {
+        let Some(params) =
+            self.unwrap_or_log_lsp_params("workspace/executeCommand", serde_json::to_value(params))
+        else {
             return;
         };
         if !self.send_lsp_request(
@@ -769,7 +824,7 @@ impl App {
                                 version_mismatch = true;
                                 continue;
                             }
-                            let mut group = Vec::new();
+                            let mut group = Vec::with_capacity(tde.edits.len());
                             for e in &tde.edits {
                                 match e {
                                     Edit::TextEdit(te) => group.push(te.clone()),
@@ -897,7 +952,7 @@ impl App {
     }
     pub(super) fn handle_lsp_diagnostics(
         &mut self,
-        uri: Uri,
+        uri: &Uri,
         version: Option<i32>,
         diagnostics: Vec<Diagnostic>,
     ) -> bool {
@@ -907,7 +962,7 @@ impl App {
         let Some(idx) = ws
             .documents()
             .iter()
-            .position(|doc| doc.lsp.uri() == Some(&uri))
+            .position(|doc| doc.lsp.uri() == Some(uri))
         else {
             return false;
         };
@@ -939,7 +994,7 @@ impl App {
         let (viewport, tree) = doc.viewport_and_tree_mut();
         viewport.jump_to_byte_offset(tree, target_offset);
     }
-    pub(super) fn handle_lsp_definition(&mut self, locations: Vec<Location>) {
+    pub(super) fn handle_lsp_definition(&mut self, locations: &[Location]) {
         let Some(location) = locations.first() else {
             self.set_lsp_status("No definition found", MessageType::Info);
             return;
@@ -976,9 +1031,9 @@ impl App {
             self.set_lsp_status("No documentation available", MessageType::Info);
             return;
         };
-        fn marked_to_string(marked: &gen_lsp_types::MarkedString) -> String {
+        fn marked_to_string(marked: gen_lsp_types::MarkedString) -> String {
             match marked {
-                gen_lsp_types::MarkedString::String(s) => s.clone(),
+                gen_lsp_types::MarkedString::String(s) => s,
                 gen_lsp_types::MarkedString::MarkedStringWithLanguage(marked) => {
                     format!("```{}\n{}\n```", marked.language, marked.value)
                 }
@@ -996,7 +1051,7 @@ impl App {
                 }
             },
             Contents::MarkedStringList(list) => {
-                let parts: Vec<String> = list.iter().map(marked_to_string).collect();
+                let parts: Vec<String> = list.into_iter().map(marked_to_string).collect();
                 Documentation::MarkupContent(MarkupContent::new(
                     MarkupKind::Markdown,
                     parts.join("\n\n"),

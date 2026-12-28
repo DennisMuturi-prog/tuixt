@@ -181,8 +181,11 @@ impl ReadySession {
     }
 
     fn accept_response(&mut self, kind: LspRequestKind, token: u64) -> bool {
-        if self.pending_requests.get(&kind) == Some(&token) {
-            self.pending_requests.remove(&kind);
+        if let std::collections::hash_map::Entry::Occupied(entry) =
+            self.pending_requests.entry(kind)
+            && *entry.get() == token
+        {
+            entry.remove();
             true
         } else {
             false
@@ -348,7 +351,7 @@ impl LspSessionState {
     }
 
     fn take_handle(&mut self) -> Option<LspHandle> {
-        match std::mem::replace(self, Self::Idle) {
+        match std::mem::take(self) {
             Self::Idle => None,
             Self::Starting(s) => Some(s.handle),
             Self::Ready(r) => Some(r.meta.handle),
@@ -771,7 +774,7 @@ impl LspCoordinator {
         now: Instant,
     ) -> Option<Instant> {
         let log = self.latest_visible_log(active_doc_id, now)?;
-        let deadline = log.received_at + SERVER_LOG_TTL;
+        let deadline = log.received_at.checked_add(SERVER_LOG_TTL)?;
         (now < deadline).then_some(deadline)
     }
 
@@ -833,7 +836,7 @@ impl LspCoordinator {
                 server_capabilities,
                 server_info,
             } => {
-                let starting = match std::mem::replace(&mut self.session, LspSessionState::Idle) {
+                let starting = match std::mem::take(&mut self.session) {
                     LspSessionState::Starting(s) if s.id == session_id => s,
                     other => {
                         self.session = other;
@@ -879,32 +882,38 @@ impl LspCoordinator {
                 if !self.is_active_session(session_id) {
                     return LspEventOutcome::Ignored;
                 }
-                self.push_log(message.clone(), severity, active_doc_id);
-                let Some(ready) = self.session.as_ready_mut() else {
-                    return LspEventOutcome::LogUpdated;
-                };
                 let actions = actions.unwrap_or_default();
-                if actions.is_empty() {
-                    let _ = ready.tx.send(ToLspMessage::Response(Response::new_ok(
-                        id,
-                        serde_json::Value::Null,
-                    )));
-                    LspEventOutcome::LogUpdated
+                let open_prompt = !actions.is_empty() && self.session.as_ready().is_some();
+                if open_prompt {
+                    self.push_log(message.clone(), severity, active_doc_id);
                 } else {
-                    if let Some(old) = ready.show_message_request.take() {
+                    self.push_log(message, severity, active_doc_id);
+                    if let Some(ready) = self.session.as_ready_mut() {
+                        // INTENTIONAL: writer channel may already be closed during shutdown.
                         let _ = ready.tx.send(ToLspMessage::Response(Response::new_ok(
-                            old.id,
+                            id,
                             serde_json::Value::Null,
                         )));
                     }
-                    ready.show_message_request = Some(ShowMessageRequestState {
-                        id,
-                        message,
-                        actions,
-                        selected: 0,
-                    });
-                    LspEventOutcome::ShowMessageRequestOpened
+                    return LspEventOutcome::LogUpdated;
                 }
+                let Some(ready) = self.session.as_ready_mut() else {
+                    return LspEventOutcome::LogUpdated;
+                };
+                if let Some(old) = ready.show_message_request.take() {
+                    // INTENTIONAL: writer channel may already be closed during shutdown.
+                    let _ = ready.tx.send(ToLspMessage::Response(Response::new_ok(
+                        old.id,
+                        serde_json::Value::Null,
+                    )));
+                }
+                ready.show_message_request = Some(ShowMessageRequestState {
+                    id,
+                    message,
+                    actions,
+                    selected: 0,
+                });
+                LspEventOutcome::ShowMessageRequestOpened
             }
             LspEvent::Progress {
                 session_id,
@@ -1026,7 +1035,7 @@ impl LspCoordinator {
 
     #[cfg(test)]
     fn ensure_ready_for_test(&mut self) -> &mut ReadySession {
-        let meta = match std::mem::replace(&mut self.session, LspSessionState::Idle) {
+        let meta = match std::mem::take(&mut self.session) {
             LspSessionState::Ready(ready) => {
                 self.session = LspSessionState::Ready(ready);
                 return match &mut self.session {
@@ -1495,8 +1504,8 @@ mod tests {
     #[test]
     fn server_logs_cap_scope_and_expiry() {
         let mut coord = LspCoordinator::new();
-        let doc1 = BufferId(1);
-        let doc2 = BufferId(2);
+        let doc1 = BufferId::from_raw(std::num::NonZeroU64::new(1).unwrap());
+        let doc2 = BufferId::from_raw(std::num::NonZeroU64::new(2).unwrap());
         for i in 0..150 {
             coord.push_log(format!("log {i}"), MessageType::Info, Some(doc1));
         }

@@ -20,7 +20,7 @@ pub enum EventRedrawKind {
 impl EventRedrawKind {
     /// Combines two redraw urgencies, keeping the higher priority.
     #[must_use]
-    pub fn merge(self, other: Self) -> Self {
+    pub const fn merge(self, other: Self) -> Self {
         match (self, other) {
             (Self::Immediate, _) | (_, Self::Immediate) => Self::Immediate,
             (Self::Throttled, _) | (_, Self::Throttled) => Self::Throttled,
@@ -46,7 +46,7 @@ pub struct EventScheduler {
 impl EventScheduler {
     /// Creates a scheduler whose initial state requests an immediate first draw.
     #[must_use]
-    pub fn new(now: Instant) -> Self {
+    pub const fn new(now: Instant) -> Self {
         Self {
             redraw: RedrawState::Immediate,
             last_draw: now,

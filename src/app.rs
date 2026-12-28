@@ -1,8 +1,10 @@
+//! Application state, event loop, and UI orchestration for `tuixt`.
+
 use std::{
     borrow::Cow,
+    cell::RefCell,
     error::Error,
     fmt, io,
-    ops::Range,
     path::Path,
     rc::Rc,
     sync::mpsc::{Receiver, RecvTimeoutError},
@@ -48,6 +50,7 @@ use crate::{
     fs::{RealFs, WorkspaceFs},
     language::Language,
     lsp::{LspEvent, LspHandle, LspRequestKind},
+    render::EditorRenderScratch,
     scheduler::{EventRedrawKind, EventScheduler},
     surface::{FloatingPane, PaneKeyOutcome},
     theme,
@@ -65,6 +68,8 @@ fn spaces(count: usize) -> Cow<'static, str> {
     }
 }
 
+/// Top-level editor application holding screen state, LSP coordination,
+/// filesystem access, and reusable per-frame render scratch buffers.
 pub struct App {
     exit: bool,
     terminal_width: u16,
@@ -75,6 +80,7 @@ pub struct App {
     fs: Box<dyn WorkspaceFs>,
     explorer: FileExplorer,
     last_cursor_style: Option<SetCursorStyle>,
+    render_scratch: RefCell<EditorRenderScratch>,
 }
 
 impl fmt::Debug for App {
@@ -254,6 +260,7 @@ impl App {
         &mut self.active_document_mut().viewport
     }
 
+    #[must_use]
     pub(super) fn focus_target(&self) -> FocusTarget {
         match &self.screen {
             AppScreen::Init(init) => {
@@ -303,6 +310,7 @@ impl App {
         }
     }
 
+    #[must_use]
     pub(super) fn desired_cursor_style(&self) -> SetCursorStyle {
         match self.focus_target() {
             FocusTarget::InitInput => SetCursorStyle::BlinkingBar,
@@ -363,7 +371,7 @@ impl LeaderToggle {
     pub(super) fn step(&mut self, key: &KeyEvent) -> Option<bool> {
         if self.pending {
             self.pending = false;
-            return Some(matches!(key.code, KeyCode::Char('e') | KeyCode::Char('E')));
+            return Some(matches!(key.code, KeyCode::Char('e' | 'E')));
         }
         if key.code == KeyCode::Char(' ')
             && !key.modifiers.contains(KeyModifiers::CONTROL)
@@ -399,18 +407,21 @@ impl App {
             fs: Box::new(RealFs),
             explorer: FileExplorer::default(),
             last_cursor_style: None,
+            render_scratch: RefCell::new(EditorRenderScratch::default()),
         }
     }
 
-    /// runs the application's main loop until the user quits
+    /// Creates a new [`App`] opened directly on an editor buffer for `file_path`.
+    #[must_use]
     pub fn new(
         initial_content: &str,
         terminal_width: u16,
         terminal_height: u16,
         wrap: bool,
-        file_path: String,
+        file_path: impl Into<String>,
         ui_event_rx: Receiver<UIEvent>,
     ) -> Self {
+        let file_path = file_path.into();
         let buffer = Buffer::editable(file_path.clone(), initial_content);
         let line_count = buffer.tree().get_line_feed_count() + 1;
         let layout = EditorLayout::compute(
@@ -461,6 +472,8 @@ impl App {
         )
     }
 
+    /// Creates a new [`App`] starting on the initial launcher screen.
+    #[must_use]
     pub fn new_init(
         terminal_width: u16,
         terminal_height: u16,
@@ -474,10 +487,13 @@ impl App {
         )
     }
 
+    /// Replaces the filesystem implementation used for explorer and tab I/O.
     pub fn set_fs(&mut self, fs: impl WorkspaceFs + 'static) {
         self.fs = Box::new(fs);
     }
 
+    /// Registers the factory used to spawn language server sessions and starts
+    /// a session immediately if the active buffer matches a configured language.
     pub fn set_lsp_starter(
         &mut self,
         starter: impl FnMut(Language, Option<&Path>, u64) -> LspHandle + 'static,
@@ -486,6 +502,12 @@ impl App {
         self.maybe_start_lsp();
     }
 
+    /// Runs the application's main event and render loop until the user exits.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if terminal rendering fails, an [`UIEvent::InputError`]
+    /// is received, or the UI event channel disconnects before exit.
     pub fn run(&mut self, terminal: &mut DefaultTerminal) -> Result<(), Box<dyn Error>> {
         if let Some(ws) = self.editor_mut() {
             ws.active_mut().refresh_window();
@@ -622,7 +644,7 @@ impl App {
                     self.sync_active_document_size();
                 }
             }
-            UIEvent::Lsp(lsp_event) => return Ok(self.process_lsp_event(lsp_event)),
+            UIEvent::Lsp(lsp_event) => return Ok(self.process_lsp_event(*lsp_event)),
         }
         Ok(EventRedrawKind::Immediate)
     }
@@ -663,7 +685,7 @@ impl App {
                 version,
                 diagnostics,
             } => {
-                return if self.handle_lsp_diagnostics(uri, version, diagnostics) {
+                return if self.handle_lsp_diagnostics(&uri, version, diagnostics) {
                     EventRedrawKind::Immediate
                 } else {
                     EventRedrawKind::None
@@ -718,7 +740,7 @@ impl App {
                 if self.editor().is_none() {
                     return EventRedrawKind::None;
                 }
-                self.handle_lsp_formatting_edits(edits);
+                self.handle_lsp_formatting_edits(&edits);
             }
             LspEventOutcome::Definition { locations } => {
                 if self.editor().is_none_or(|ws| {
@@ -726,7 +748,7 @@ impl App {
                 }) {
                     return EventRedrawKind::None;
                 }
-                self.handle_lsp_definition(locations);
+                self.handle_lsp_definition(&locations);
             }
             LspEventOutcome::Hover { hover } => {
                 if self.editor().is_none() {
@@ -840,14 +862,23 @@ enum Mode {
     Exiting,
 }
 
+/// Events delivered to [`App`] over its main UI event channel.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum UIEvent {
+    /// Terminal input thread encountered an I/O error.
     InputError(io::Error),
+    /// A keyboard event read from the terminal.
     KeyPressEvent(KeyEvent),
+    /// Bracketed-paste text read from the terminal.
     PasteEvent(String),
+    /// Terminal resize notification with the new dimensions in cells.
     ResizeEvent { width: u16, height: u16 },
-    Lsp(LspEvent),
+    /// An asynchronous event forwarded from the active LSP session.
+    Lsp(Box<LspEvent>),
 }
+
+const _: () = assert!(std::mem::size_of::<UIEvent>() <= 32);
 
 mod code_actions;
 mod completion;
@@ -894,12 +925,12 @@ mod event_routing_tests {
         app.set_lsp_starter(|_language, _root_path, session_id| LspHandle::noop(session_id));
         let session_id = app.lsp.session_id().expect("session started");
         let (lsp_tx, lsp_rx) = mpsc::channel();
-        app.process_ui_event(UIEvent::Lsp(LspEvent::Initialized {
+        app.process_ui_event(UIEvent::Lsp(Box::new(LspEvent::Initialized {
             session_id,
             sender: lsp_tx,
             server_capabilities: Box::default(),
             server_info: None,
-        }))
+        })))
         .unwrap();
         (session_id, lsp_rx)
     }
@@ -915,10 +946,10 @@ mod event_routing_tests {
             .completion
             .begin_fetch(CompletionTriggerSource::Manual);
         let redraw = app
-            .process_ui_event(UIEvent::Lsp(LspEvent::RequestCancelled {
+            .process_ui_event(UIEvent::Lsp(Box::new(LspEvent::RequestCancelled {
                 token: comp_token,
                 kind: LspRequestKind::Completion,
-            }))
+            })))
             .unwrap();
         assert_eq!(redraw, EventRedrawKind::None);
         assert!(!app.active_document().completion.is_active());
@@ -946,10 +977,10 @@ mod event_routing_tests {
                     .expect("clock uptime >= 1s"),
             ));
         let redraw = app
-            .process_ui_event(UIEvent::Lsp(LspEvent::RequestCancelled {
+            .process_ui_event(UIEvent::Lsp(Box::new(LspEvent::RequestCancelled {
                 token: resolve_token,
                 kind: LspRequestKind::CompletionResolve,
-            }))
+            })))
             .unwrap();
         assert_eq!(redraw, EventRedrawKind::Immediate);
         assert!(!app.active_document().completion.has_resolve_started_at());
@@ -961,10 +992,10 @@ mod event_routing_tests {
         let ca_token = app.lsp.track_request_for_test(LspRequestKind::CodeAction);
         app.active_document_mut().code_actions.begin_fetch(1);
         let redraw = app
-            .process_ui_event(UIEvent::Lsp(LspEvent::RequestCancelled {
+            .process_ui_event(UIEvent::Lsp(Box::new(LspEvent::RequestCancelled {
                 token: ca_token,
                 kind: LspRequestKind::CodeAction,
-            }))
+            })))
             .unwrap();
         assert_eq!(redraw, EventRedrawKind::Immediate);
         assert!(!app.active_document().code_actions.is_active());
@@ -979,10 +1010,10 @@ mod event_routing_tests {
             .as_open_mut()
             .expect("open doc")
             .set_formatting_pending(1);
-        app.process_ui_event(UIEvent::Lsp(LspEvent::RequestCancelled {
+        app.process_ui_event(UIEvent::Lsp(Box::new(LspEvent::RequestCancelled {
             token: fmt_token,
             kind: LspRequestKind::Formatting,
-        }))
+        })))
         .unwrap();
         assert_eq!(app.active_document().lsp.formatting_pending_version(), None);
         assert!(!app.lsp.has_pending_request(LspRequestKind::Formatting));
@@ -993,8 +1024,11 @@ mod event_routing_tests {
             LspRequestKind::ExecuteCommand,
         ] {
             let token = app.lsp.track_request_for_test(kind);
-            app.process_ui_event(UIEvent::Lsp(LspEvent::RequestCancelled { token, kind }))
-                .unwrap();
+            app.process_ui_event(UIEvent::Lsp(Box::new(LspEvent::RequestCancelled {
+                token,
+                kind,
+            })))
+            .unwrap();
             assert!(!app.lsp.has_pending_request(kind));
             assert!(app.active_document().lsp_status_message.is_none());
         }
@@ -1007,15 +1041,15 @@ mod event_routing_tests {
         let stale_id = active_id + 99;
         let doc_uri = app.active_document().lsp.uri().cloned().expect("doc uri");
 
-        app.process_ui_event(UIEvent::Lsp(LspEvent::Log {
+        app.process_ui_event(UIEvent::Lsp(Box::new(LspEvent::Log {
             session_id: stale_id,
             message: "stale log".to_string(),
             severity: MessageType::Warning,
-        }))
+        })))
         .unwrap();
         assert_eq!(app.lsp.server_logs_len(), 0);
 
-        app.process_ui_event(UIEvent::Lsp(LspEvent::Progress {
+        app.process_ui_event(UIEvent::Lsp(Box::new(LspEvent::Progress {
             session_id: stale_id,
             token: ProgressToken::String("stale".to_string()),
             kind: LspProgressKind::Begin {
@@ -1023,11 +1057,11 @@ mod event_routing_tests {
                 message: None,
                 percentage: None,
             },
-        }))
+        })))
         .unwrap();
         assert!(app.lsp.is_progress_empty());
 
-        app.process_ui_event(UIEvent::Lsp(LspEvent::ShowMessageRequest {
+        app.process_ui_event(UIEvent::Lsp(Box::new(LspEvent::ShowMessageRequest {
             session_id: stale_id,
             id: 1.into(),
             message: "stale prompt".to_string(),
@@ -1036,7 +1070,7 @@ mod event_routing_tests {
                 "OK".to_string(),
                 HashMap::new(),
             )]),
-        }))
+        })))
         .unwrap();
         assert!(!app.lsp.has_show_message_request());
 
@@ -1046,24 +1080,24 @@ mod event_routing_tests {
             message: gen_lsp_types::Message::String("stale error".to_string()),
             ..Default::default()
         };
-        app.process_ui_event(UIEvent::Lsp(LspEvent::Diagnostics {
+        app.process_ui_event(UIEvent::Lsp(Box::new(LspEvent::Diagnostics {
             session_id: stale_id,
             uri: doc_uri.clone(),
             version: None,
             diagnostics: vec![diag.clone()],
-        }))
+        })))
         .unwrap();
         assert!(app.active_document().diagnostics.is_empty());
 
-        app.process_ui_event(UIEvent::Lsp(LspEvent::Log {
+        app.process_ui_event(UIEvent::Lsp(Box::new(LspEvent::Log {
             session_id: active_id,
             message: "active log".to_string(),
             severity: MessageType::Warning,
-        }))
+        })))
         .unwrap();
         assert_eq!(app.lsp.server_logs_len(), 1);
 
-        app.process_ui_event(UIEvent::Lsp(LspEvent::Progress {
+        app.process_ui_event(UIEvent::Lsp(Box::new(LspEvent::Progress {
             session_id: active_id,
             token: ProgressToken::String("active".to_string()),
             kind: LspProgressKind::Begin {
@@ -1071,16 +1105,16 @@ mod event_routing_tests {
                 message: None,
                 percentage: Some(50),
             },
-        }))
+        })))
         .unwrap();
         assert_eq!(app.lsp.progress_items().len(), 1);
 
-        app.process_ui_event(UIEvent::Lsp(LspEvent::Diagnostics {
+        app.process_ui_event(UIEvent::Lsp(Box::new(LspEvent::Diagnostics {
             session_id: active_id,
             uri: doc_uri,
             version: None,
             diagnostics: vec![diag],
-        }))
+        })))
         .unwrap();
         assert_eq!(app.active_document().diagnostics.len(), 1);
     }
@@ -1091,7 +1125,7 @@ mod event_routing_tests {
         let (session_id, lsp_rx) = attach_dummy_lsp_session(&mut app);
         while lsp_rx.try_recv().is_ok() {}
 
-        app.process_ui_event(UIEvent::Lsp(LspEvent::ShowMessageRequest {
+        app.process_ui_event(UIEvent::Lsp(Box::new(LspEvent::ShowMessageRequest {
             session_id,
             id: 10.into(),
             message: "first".to_string(),
@@ -1100,14 +1134,14 @@ mod event_routing_tests {
                 "Yes".to_string(),
                 HashMap::new(),
             )]),
-        }))
+        })))
         .unwrap();
         assert_eq!(
             app.lsp.show_message_request().map(|s| s.id()),
             Some(&RequestId::from(10))
         );
 
-        app.process_ui_event(UIEvent::Lsp(LspEvent::ShowMessageRequest {
+        app.process_ui_event(UIEvent::Lsp(Box::new(LspEvent::ShowMessageRequest {
             session_id,
             id: 11.into(),
             message: "second".to_string(),
@@ -1116,7 +1150,7 @@ mod event_routing_tests {
                 "Retry".to_string(),
                 HashMap::new(),
             )]),
-        }))
+        })))
         .unwrap();
         assert_eq!(
             app.lsp.show_message_request().map(|s| s.id()),
@@ -1152,10 +1186,10 @@ mod event_routing_tests {
 
         app.editor_mut().unwrap().set_close_tab_confirm(true);
         let token1 = app.lsp.track_request_for_test(LspRequestKind::Definition);
-        app.process_ui_event(UIEvent::Lsp(LspEvent::Definition {
+        app.process_ui_event(UIEvent::Lsp(Box::new(LspEvent::Definition {
             token: token1,
             locations: vec![loc.clone()],
-        }))
+        })))
         .unwrap();
         assert_eq!(app.editor().unwrap().len(), 1);
         assert_eq!(app.editor().unwrap().active_index(), 0);
@@ -1164,10 +1198,10 @@ mod event_routing_tests {
         app.editor_mut().unwrap().set_close_tab_confirm(false);
         app.active_document_mut().mode = Mode::Exiting;
         let token2 = app.lsp.track_request_for_test(LspRequestKind::Definition);
-        app.process_ui_event(UIEvent::Lsp(LspEvent::Definition {
+        app.process_ui_event(UIEvent::Lsp(Box::new(LspEvent::Definition {
             token: token2,
             locations: vec![loc],
-        }))
+        })))
         .unwrap();
         assert_eq!(app.editor().unwrap().len(), 1);
         assert_eq!(app.editor().unwrap().active_index(), 0);

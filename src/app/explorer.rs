@@ -90,6 +90,8 @@ fn collect_explorer_rows(
 
     impl Collector<'_> {
         fn visit(&mut self, dir: &Path, depth: usize) {
+            // INTENTIONAL: canonicalize can fail on broken symlinks or unreadable paths;
+            // skip cycle-tracking for that entry and let `read_dir` report any actual error.
             let canonical = self.fs.canonicalize(dir).ok();
             if let Some(ref canon) = canonical
                 && !self.ancestors.insert(canon.clone())
@@ -385,14 +387,14 @@ impl FileExplorer {
         if inner.width == 0 || inner.height == 0 {
             return;
         }
-        let inner_height = inner.height as usize;
-        let inner_width = inner.width as usize;
+        let inner_width = usize::from(inner.width);
         let has_error = self.error.is_some();
-        let list_height = if has_error {
-            inner_height.saturating_sub(1)
+        let list_height_u16 = if has_error {
+            inner.height.saturating_sub(1)
         } else {
-            inner_height
+            inner.height
         };
+        let list_height = usize::from(list_height_u16);
         let selected = self.selected;
         let start = if list_height == 0 || self.rows.is_empty() {
             0
@@ -477,13 +479,13 @@ impl FileExplorer {
                     ]));
                 }
             }
-            let list_area = Rect::new(inner.x, inner.y, inner.width, list_height as u16);
+            let list_area = Rect::new(inner.x, inner.y, inner.width, list_height_u16);
             let list = Paragraph::new(lines).style(Style::default().bg(theme::SURFACE));
             frame.render_widget(list, list_area);
         }
 
         if let Some(ref err) = self.error {
-            let max_w = inner.width as usize;
+            let max_w = inner_width;
             let prefix = " ✖ ";
             let (shown_prefix, _) = prefix.unicode_truncate(max_w);
             let sanitized: Cow<'_, str> = if err.chars().any(|c| c.is_control()) {

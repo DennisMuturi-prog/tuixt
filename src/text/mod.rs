@@ -33,7 +33,7 @@ pub struct TextStyleSpan {
 
 impl TextStyleSpan {
     #[must_use]
-    pub fn new(range: Range<usize>, style: Style) -> Self {
+    pub const fn new(range: Range<usize>, style: Style) -> Self {
         Self { range, style }
     }
 }
@@ -174,9 +174,9 @@ pub trait TextSource {
 /// read-only buffers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReadOnlyText {
-    text: String,
-    line_starts: Vec<usize>,
-    styles: Vec<TextStyleSpan>,
+    text: Box<str>,
+    line_starts: Box<[usize]>,
+    styles: Box<[TextStyleSpan]>,
 }
 
 impl Default for ReadOnlyText {
@@ -188,18 +188,18 @@ impl Default for ReadOnlyText {
 impl ReadOnlyText {
     #[must_use]
     pub fn new(text: impl Into<String>) -> Self {
-        let text = text.into();
-        let line_starts = compute_line_starts(&text);
+        let text = text.into().into_boxed_str();
+        let line_starts = compute_line_starts(&text).into_boxed_slice();
         Self {
             text,
             line_starts,
-            styles: Vec::new(),
+            styles: Box::new([]),
         }
     }
 
     #[must_use]
     pub fn with_styles(mut self, styles: Vec<TextStyleSpan>) -> Self {
-        self.styles = styles;
+        self.styles = styles.into_boxed_slice();
         self
     }
 
@@ -215,7 +215,8 @@ impl ReadOnlyText {
 }
 
 fn compute_line_starts(text: &str) -> Vec<usize> {
-    let mut starts = vec![0];
+    let mut starts = Vec::with_capacity((text.len() / 40).max(16));
+    starts.push(0);
     for (idx, byte) in text.bytes().enumerate() {
         if byte == b'\n' {
             starts.push(idx + 1);

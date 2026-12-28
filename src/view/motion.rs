@@ -1,8 +1,8 @@
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthChar;
 
 use super::{BufferView, LineLayout, RenderLine, RenderLineKind, first_nonblank_in_range};
-use crate::text::TextSource;
+use crate::text::{TextSource, fast_str_width};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Motion {
@@ -49,9 +49,10 @@ pub(super) fn apply_motion(
     let layout = match motion {
         Motion::Left => {
             let layout = view.layout(text);
+            let mut content = String::new();
             for _ in 0..count {
                 let prev = view.cursor.index;
-                move_left(view, text, &layout);
+                move_left(view, text, &layout, &mut content);
                 if view.cursor.index == prev {
                     break;
                 }
@@ -61,9 +62,10 @@ pub(super) fn apply_motion(
         }
         Motion::Right => {
             let layout = view.layout(text);
+            let mut content = String::new();
             for _ in 0..count {
                 let prev = view.cursor.index;
-                move_right(view, text, &layout);
+                move_right(view, text, &layout, &mut content);
                 if view.cursor.index == prev {
                     break;
                 }
@@ -76,26 +78,29 @@ pub(super) fn apply_motion(
         Motion::LineStart => {
             let layout = view.layout(text);
             let line_idx = view.cursor_line_index(&layout);
-            let line = layout.lines[line_idx];
-            view.cursor.index = line.start;
-            view.cursor.col_hint = 0;
+            if let Some(line) = layout.lines.get(line_idx) {
+                view.cursor.index = line.start;
+                view.cursor.col_hint = 0;
+            }
             layout
         }
         Motion::LineFirstNonBlank => {
             let layout = view.layout(text);
             let line_idx = view.cursor_line_index(&layout);
-            let line = layout.lines[line_idx];
-            let content = layout.render_line_content(text, &line);
-            view.cursor.index = first_nonblank_in_range(&content, line.start);
-            sync_col_hint_with_layout(view, text, &layout);
+            if let Some(line) = layout.lines.get(line_idx) {
+                let content = layout.render_line_content(text, line);
+                view.cursor.index = first_nonblank_in_range(&content, line.start);
+                sync_col_hint_with_layout(view, text, &layout);
+            }
             layout
         }
         Motion::LineEnd => {
             let layout = view.layout(text);
             let line_idx = view.cursor_line_index(&layout);
-            let line = layout.lines[line_idx];
-            view.cursor.index = last_grapheme_start_in_line(text, &line);
-            sync_col_hint_with_layout(view, text, &layout);
+            if let Some(line) = layout.lines.get(line_idx) {
+                view.cursor.index = last_grapheme_start_in_line(text, line);
+                sync_col_hint_with_layout(view, text, &layout);
+            }
             layout
         }
         Motion::DocumentStart(line_no) => {
@@ -104,9 +109,11 @@ pub(super) fn apply_motion(
                 .map(|n| n.saturating_sub(1))
                 .unwrap_or(0)
                 .min(layout.lines.last().map(|l| l.logical_line).unwrap_or(0));
-            if let Some(render_idx) = layout.first_render_line_for_logical(target_logical) {
-                let line = layout.lines[render_idx];
-                let content = layout.render_line_content(text, &line);
+            if let Some(line) = layout
+                .first_render_line_for_logical(target_logical)
+                .and_then(|idx| layout.lines.get(idx))
+            {
+                let content = layout.render_line_content(text, line);
                 view.cursor.index = first_nonblank_in_range(&content, line.start);
             }
             sync_col_hint_with_layout(view, text, &layout);
@@ -119,9 +126,11 @@ pub(super) fn apply_motion(
                 .map(|n| n.saturating_sub(1))
                 .unwrap_or(last_logical)
                 .min(last_logical);
-            if let Some(render_idx) = layout.first_render_line_for_logical(target_logical) {
-                let line = layout.lines[render_idx];
-                let content = layout.render_line_content(text, &line);
+            if let Some(line) = layout
+                .first_render_line_for_logical(target_logical)
+                .and_then(|idx| layout.lines.get(idx))
+            {
+                let content = layout.render_line_content(text, line);
                 view.cursor.index = first_nonblank_in_range(&content, line.start);
             }
             sync_col_hint_with_layout(view, text, &layout);
@@ -177,14 +186,26 @@ pub(super) fn apply_motion(
 
 fn sync_col_hint_with_layout(view: &mut BufferView, text: &dyn TextSource, layout: &LineLayout) {
     let line_idx = view.cursor_line_index(layout);
-    let line = layout.lines[line_idx];
-    view.cursor.col_hint = view.cursor_col_in_line(text, &line);
+    if let Some(line) = layout.lines.get(line_idx) {
+        view.cursor.col_hint = view.cursor_col_in_line(text, line);
+    } else {
+        view.cursor.col_hint = 0;
+    }
 }
 
-fn move_left(view: &mut BufferView, text: &dyn TextSource, layout: &LineLayout) {
+fn move_left(
+    view: &mut BufferView,
+    text: &dyn TextSource,
+    layout: &LineLayout,
+    content: &mut String,
+) {
     let line_idx = view.cursor_line_index(layout);
-    let line = layout.lines[line_idx];
-    let content = layout.render_line_content(text, &line);
+    let Some(line) = layout.lines.get(line_idx) else {
+        return;
+    };
+    content.clear();
+    content.reserve(line.content_len);
+    text.copy_range(line.start, line.content_end(), content);
     let raw_rel = view
         .cursor
         .index
@@ -200,16 +221,26 @@ fn move_left(view: &mut BufferView, text: &dyn TextSource, layout: &LineLayout) 
         view.cursor.index = line.start + prev;
         return;
     }
-    if matches!(line.kind, RenderLineKind::Between | RenderLineKind::End) && line_idx > 0 {
-        let prev_line = layout.lines[line_idx - 1];
-        view.cursor.index = last_grapheme_start_in_line(text, &prev_line);
+    if matches!(line.kind, RenderLineKind::Between | RenderLineKind::End)
+        && let Some(prev_line) = line_idx.checked_sub(1).and_then(|i| layout.lines.get(i))
+    {
+        view.cursor.index = last_grapheme_start_in_line(text, prev_line);
     }
 }
 
-fn move_right(view: &mut BufferView, text: &dyn TextSource, layout: &LineLayout) {
+fn move_right(
+    view: &mut BufferView,
+    text: &dyn TextSource,
+    layout: &LineLayout,
+    content: &mut String,
+) {
     let line_idx = view.cursor_line_index(layout);
-    let line = layout.lines[line_idx];
-    let content = layout.render_line_content(text, &line);
+    let Some(line) = layout.lines.get(line_idx) else {
+        return;
+    };
+    content.clear();
+    content.reserve(line.content_len);
+    text.copy_range(line.start, line.content_end(), content);
     let raw_rel = view
         .cursor
         .index
@@ -225,9 +256,9 @@ fn move_right(view: &mut BufferView, text: &dyn TextSource, layout: &LineLayout)
         return;
     }
     if matches!(line.kind, RenderLineKind::Start | RenderLineKind::Between)
-        && line_idx + 1 < layout.lines.len()
+        && let Some(next_line) = layout.lines.get(line_idx.saturating_add(1))
     {
-        view.cursor.index = layout.lines[line_idx + 1].start;
+        view.cursor.index = next_line.start;
     }
 }
 
@@ -245,14 +276,16 @@ fn move_vertical(
     } else {
         current_idx.saturating_sub(steps)
     };
-    let target = layout.lines[target_idx];
+    let Some(target) = layout.lines.get(target_idx) else {
+        return layout;
+    };
     let max_col = if target.content_len == 0 {
         0
     } else {
         target.width.saturating_sub(1)
     };
     let target_col = view.cursor.col_hint.min(max_col);
-    view.cursor.index = index_at_col(text, &target, target_col);
+    view.cursor.index = index_at_col(text, target, target_col);
     layout
 }
 
@@ -265,7 +298,7 @@ pub fn index_at_col(text: &dyn TextSource, line: &RenderLine, target_col: usize)
     text.copy_range(line.start, line.content_end(), &mut content);
     let mut col = 0usize;
     for (byte_idx, grapheme) in content.grapheme_indices(true) {
-        let width = grapheme.width();
+        let width = fast_str_width(grapheme);
         if width == 0 {
             if col >= target_col {
                 return line.start + byte_idx;
@@ -349,7 +382,7 @@ fn last_valid_cursor_index(text: &dyn TextSource) -> usize {
     if content_end <= start {
         return start;
     }
-    let mut content = String::new();
+    let mut content = String::with_capacity(content_end - start);
     text.copy_range(start, content_end, &mut content);
     content
         .grapheme_indices(true)
@@ -608,7 +641,7 @@ fn word_forward_streaming(text: &dyn TextSource, offset: usize, big: bool) -> us
         }
         cursor.advance();
     }
-    cursor.peek().map(|(pos, _, _)| pos).unwrap_or(text.len())
+    cursor.peek().map_or_else(|| text.len(), |(pos, _, _)| pos)
 }
 
 fn word_backward_streaming(text: &dyn TextSource, offset: usize, big: bool) -> usize {
@@ -749,25 +782,16 @@ pub fn compute_paragraph_motion(
     let mut line = current_logical.min(last_logical);
     for _ in 0..count.max(1) {
         let prev = line;
-        if forward {
-            let mut target = None;
-            for logical in line.saturating_add(1)..=last_logical {
-                if is_logical_line_blank(text, logical) {
-                    target = Some(logical);
-                    break;
-                }
-            }
-            line = target.unwrap_or(last_logical);
+        line = if forward {
+            (line.saturating_add(1)..=last_logical)
+                .find(|&logical| is_logical_line_blank(text, logical))
+                .unwrap_or(last_logical)
         } else {
-            let mut target = None;
-            for logical in (0..line).rev() {
-                if is_logical_line_blank(text, logical) {
-                    target = Some(logical);
-                    break;
-                }
-            }
-            line = target.unwrap_or(0);
-        }
+            (0..line)
+                .rev()
+                .find(|&logical| is_logical_line_blank(text, logical))
+                .unwrap_or(0)
+        };
         if line == prev {
             break;
         }
@@ -852,8 +876,10 @@ fn move_find_char(
     count: usize,
 ) {
     let line_idx = view.cursor_line_index(layout);
-    let line = layout.lines[line_idx];
-    let content = layout.render_line_content(text, &line);
+    let Some(line) = layout.lines.get(line_idx) else {
+        return;
+    };
+    let content = layout.render_line_content(text, line);
     let rel = view
         .cursor
         .index

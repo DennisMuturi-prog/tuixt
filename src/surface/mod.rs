@@ -109,7 +109,7 @@ impl FloatingPane {
     /// Appends sanitized single-line pasted text to an active search prompt.
     /// Returns `true` if the search query changed.
     pub fn handle_paste(&mut self, text: &str) -> bool {
-        let Some(ref mut input) = self.search_input else {
+        let Some(input) = self.search_input.as_mut() else {
             return false;
         };
         let before = input.query.len();
@@ -163,7 +163,8 @@ impl FloatingPane {
                     let range = self.view.selection_range(self.buffer.text());
                     self.view.mode = ViewMode::Normal;
                     if let Some(range) = range {
-                        let mut copied = String::new();
+                        let mut copied =
+                            String::with_capacity(range.end.saturating_sub(range.start));
                         self.buffer
                             .text()
                             .copy_range(range.start, range.end, &mut copied);

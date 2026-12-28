@@ -218,39 +218,51 @@ fn project_search_start(start_path: &Path, fs: &dyn WorkspaceFs) -> Option<PathB
     }
 }
 
-fn parent_dir(current: &Path) -> Option<PathBuf> {
-    match current.parent() {
-        Some(parent) if parent != current && !parent.as_os_str().is_empty() => {
-            Some(parent.to_path_buf())
-        }
-        _ => None,
+/// Error returned when parsing a [`Language`] from an unrecognized identifier.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParseLanguageError(String);
+
+impl std::fmt::Display for ParseLanguageError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "unknown language identifier '{}'", self.0)
+    }
+}
+
+impl std::error::Error for ParseLanguageError {}
+
+impl std::str::FromStr for Language {
+    type Err = ParseLanguageError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::from_id(s).ok_or_else(|| ParseLanguageError(s.to_owned()))
     }
 }
 
 /// Finds the enclosing Cargo workspace root or nearest `Cargo.toml` directory.
 #[must_use]
 pub fn find_rust_project_root(start_path: &Path, fs: &dyn WorkspaceFs) -> Option<PathBuf> {
-    let mut current = project_search_start(start_path, fs)?;
+    let start = project_search_start(start_path, fs)?;
     let mut found_manifest_dir: Option<PathBuf> = None;
+    let mut manifest_path = PathBuf::new();
 
-    loop {
-        let manifest_path = current.join("Cargo.toml");
+    for current in start.ancestors() {
+        if current.as_os_str().is_empty() {
+            break;
+        }
+        manifest_path.clear();
+        manifest_path.push(current);
+        manifest_path.push("Cargo.toml");
         if fs.is_file(&manifest_path) {
             if found_manifest_dir.is_none() {
-                found_manifest_dir = Some(current.clone());
+                found_manifest_dir = Some(current.to_path_buf());
             }
 
             if let Ok(contents) = fs.read_to_string(&manifest_path)
                 && contents.lines().any(is_workspace_table_header)
             {
-                return Some(current);
+                return Some(current.to_path_buf());
             }
         }
-
-        let Some(parent) = parent_dir(&current) else {
-            break;
-        };
-        current = parent;
     }
 
     found_manifest_dir
@@ -259,22 +271,26 @@ pub fn find_rust_project_root(start_path: &Path, fs: &dyn WorkspaceFs) -> Option
 /// Finds the enclosing C/C++ project root directory using common build markers.
 #[must_use]
 pub fn find_c_project_root(start_path: &Path, fs: &dyn WorkspaceFs) -> Option<PathBuf> {
-    let mut current = project_search_start(start_path, fs)?;
-    loop {
+    let start = project_search_start(start_path, fs)?;
+    let mut candidate = PathBuf::new();
+    for current in start.ancestors() {
+        if current.as_os_str().is_empty() {
+            break;
+        }
+        candidate.clear();
+        candidate.push(current);
         if C_PROJECT_MARKERS.iter().any(|marker| {
-            let candidate = current.join(marker);
-            if *marker == ".git" {
+            candidate.push(marker);
+            let found = if *marker == ".git" {
                 fs.exists(&candidate)
             } else {
                 fs.is_file(&candidate)
-            }
+            };
+            candidate.pop();
+            found
         }) {
-            return Some(current);
+            return Some(current.to_path_buf());
         }
-        let Some(parent) = parent_dir(&current) else {
-            break;
-        };
-        current = parent;
     }
     None
 }

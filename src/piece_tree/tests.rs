@@ -1,3 +1,5 @@
+use std::fmt::Write;
+
 use crate::{piece_tree::PieceTree, text::SearchDirection};
 
 // ------------------------------------------------------------
@@ -2327,7 +2329,10 @@ fn automatic_add_compaction_triggers_at_threshold() {
         let chunk = format!("{i:02}");
         tree.insert(&chunk, tree.get_tree_len());
     }
-    let expected: String = (0..20).map(|i| format!("{i:02}")).collect();
+    let mut expected = String::with_capacity(40);
+    for i in 0..20 {
+        let _ = write!(expected, "{i:02}");
+    }
     assert_eq!(text(&tree), expected);
     assert!(tree.check_invariants().is_empty());
     assert!(tree.add_buffer_len() <= expected.len());
@@ -3086,4 +3091,25 @@ fn copy_range_matches_between_read_only_text_and_piece_tree_on_mid_utf8() {
             "ReadOnlyText vs multi-piece PieceTree mismatch for {start}..{end}"
         );
     }
+}
+
+#[test]
+fn compact_add_buffer_releases_capacity_when_no_add_pieces_remain() {
+    let mut tree = PieceTree::new("base");
+    let big = "a".repeat(1024 * 1024);
+    tree.insert(&big, 4);
+    assert!(tree.add.capacity() >= 1024 * 1024);
+    tree.delete(4, big.len());
+    tree.undo_stack.clear();
+    tree.redo_stack.clear();
+
+    tree.compact_add_buffer();
+
+    assert!(tree.add.is_empty());
+    assert_eq!(
+        tree.add.capacity(),
+        0,
+        "compacting an unreachable add buffer should release its heap allocation"
+    );
+    assert_eq!(tree.add_line_starts, vec![0]);
 }

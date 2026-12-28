@@ -1,7 +1,6 @@
 use std::{
     cmp::min,
     collections::{HashMap, HashSet, VecDeque},
-    ops::Deref,
     rc::Rc,
 };
 
@@ -9,8 +8,8 @@ use crate::text::{SearchDirection, TextSource, find_wrapped_in_str};
 
 #[derive(Debug)]
 pub struct PieceTree {
-    original: String,
-    original_line_starts: Vec<usize>,
+    original: Box<str>,
+    original_line_starts: Box<[usize]>,
     add: String,
     add_line_starts: Vec<usize>,
     root: Option<Rc<Node>>,
@@ -48,15 +47,16 @@ impl Default for PieceTree {
 pub const MAX_UNDO_HISTORY: usize = 10_000;
 const MAX_ADD_BUFFER_BYTES: usize = 8 * 1024 * 1024;
 impl PieceTree {
+    #[must_use]
     pub fn new(original_content: &str) -> Self {
         if original_content.is_empty() {
             Self {
-                original: String::new(),
+                original: Box::from(""),
                 add: String::new(),
                 root: None,
                 undo_stack: VecDeque::new(),
                 redo_stack: VecDeque::new(),
-                original_line_starts: Vec::new(),
+                original_line_starts: Box::new([]),
                 add_line_starts: vec![0],
                 double_black_leaf: Rc::new(Node::new_double_black_leaf()),
                 black_leaf: Rc::new(Node::new_black_leaf()),
@@ -72,7 +72,8 @@ impl PieceTree {
             original_line_starts.push(0);
             let start = BufferPosition { line: 0, column: 0 };
             find_line_starts(original_content, 0, &mut original_line_starts);
-            let original = String::from(original_content);
+            let original = Box::<str>::from(original_content);
+            let original_line_starts = original_line_starts.into_boxed_slice();
             let end = BufferPosition {
                 line: original_line_starts.len() - 1,
                 column: original.len() - original_line_starts[original_line_starts.len() - 1],
@@ -150,12 +151,14 @@ impl PieceTree {
         }
         pos
     }
+    #[must_use]
     pub fn get_tree_len(&self) -> usize {
         match self.root.as_ref() {
             Some(root) => root.subtree_len,
             None => 0,
         }
     }
+    #[must_use]
     pub fn get_line_feed_count(&self) -> usize {
         match self.root.as_ref() {
             Some(root) => root.subtree_line_feed_count,
@@ -182,6 +185,7 @@ impl PieceTree {
             self.get_sub_text_helper(root_node, content, start_index, length);
         }
     }
+    #[must_use]
     pub fn get_bytes_starting_at(&self, start_index: usize) -> &[u8] {
         if let Some(root_node) = self.root.as_ref() {
             if start_index >= root_node.subtree_len {
@@ -194,6 +198,7 @@ impl PieceTree {
     }
     /// Returns the slice of bytes in the piece containing `end_index - 1`,
     /// from the start of that piece up to `end_index`.
+    #[must_use]
     pub fn get_bytes_ending_at(&self, end_index: usize) -> &[u8] {
         if end_index == 0 {
             return &[];
@@ -206,12 +211,12 @@ impl PieceTree {
             return &[];
         }
         let mut offset = clamped - 1;
-        let mut current_node = root_node.deref();
-        let black_leaf = self.black_leaf.deref();
+        let mut current_node = &**root_node;
+        let black_leaf = &*self.black_leaf;
         let offset_in_node;
         loop {
             if offset < current_node.left_subtree_len {
-                let candidate = current_node.left.as_ref().unwrap().deref();
+                let candidate = current_node.left_child().as_ref();
                 if std::ptr::eq(candidate, black_leaf) {
                     offset_in_node = offset.min(current_node.length.saturating_sub(1));
                     break;
@@ -221,7 +226,7 @@ impl PieceTree {
                 offset_in_node = offset - current_node.left_subtree_len;
                 break;
             } else {
-                let candidate = current_node.right.as_ref().unwrap().deref();
+                let candidate = current_node.right_child().as_ref();
                 if std::ptr::eq(candidate, black_leaf) {
                     offset_in_node = offset.min(current_node.length.saturating_sub(1));
                     break;
@@ -241,9 +246,9 @@ impl PieceTree {
         let Some(root) = self.root.as_ref() else {
             return Some("");
         };
-        let black_leaf = self.black_leaf.deref();
-        if std::ptr::eq(root.left.as_ref()?.deref(), black_leaf)
-            && std::ptr::eq(root.right.as_ref()?.deref(), black_leaf)
+        let black_leaf = &*self.black_leaf;
+        if std::ptr::eq(&**root.left.as_ref()?, black_leaf)
+            && std::ptr::eq(&**root.right.as_ref()?, black_leaf)
         {
             let (buffer, line_starts) = self.buffer_and_lines(root.buffer_type);
             let start = line_starts[root.start.line] + root.start.column;
@@ -255,6 +260,7 @@ impl PieceTree {
     }
     /// Finds `(line_number, line_start_byte_offset)` for `byte_offset` in a single
     /// O(log P) tree descent instead of binary-searching line offsets.
+    #[must_use]
     pub fn get_line_and_offset_at(&self, byte_offset: usize) -> (usize, usize) {
         let Some(root_node) = self.root.as_ref() else {
             return (0, 0);
@@ -266,11 +272,11 @@ impl PieceTree {
         let mut rem = clamped;
         let mut lines_before = 0usize;
         let mut node_doc_start = 0usize;
-        let mut current = root_node.deref();
-        let black_leaf = self.black_leaf.deref();
+        let mut current = &**root_node;
+        let black_leaf = &*self.black_leaf;
         while !std::ptr::eq(current, black_leaf) {
             if rem < current.left_subtree_len {
-                current = current.left.as_ref().unwrap().deref();
+                current = current.left_child().as_ref();
             } else if rem <= current.left_subtree_len + current.length {
                 lines_before += current.left_subtree_line_feed_count;
                 node_doc_start += current.left_subtree_len;
@@ -299,7 +305,7 @@ impl PieceTree {
                 rem -= current.left_subtree_len + current.length;
                 lines_before += current.left_subtree_line_feed_count + current.line_feed_count;
                 node_doc_start += current.left_subtree_len + current.length;
-                current = current.right.as_ref().unwrap().deref();
+                current = current.right_child().as_ref();
             }
         }
         let total_lines = root_node.subtree_line_feed_count;
@@ -458,7 +464,7 @@ impl PieceTree {
             return None;
         }
         let mut pos = start;
-        let mut overlap: Vec<u8> = Vec::new();
+        let mut overlap: Vec<u8> = Vec::with_capacity(nlen.saturating_sub(1) * 2);
         while pos < end {
             let chunk = self.get_bytes_starting_at(pos);
             if chunk.is_empty() {
@@ -502,8 +508,8 @@ impl PieceTree {
             return None;
         }
         let mut pos = end;
-        let mut right_head: Vec<u8> = Vec::new();
-        let mut scratch: Vec<u8> = Vec::new();
+        let mut right_head: Vec<u8> = Vec::with_capacity(nlen.saturating_sub(1));
+        let mut scratch: Vec<u8> = Vec::with_capacity(nlen.saturating_sub(1) * 2);
         while pos > start {
             let chunk = self.get_bytes_ending_at(pos);
             if chunk.is_empty() {
@@ -551,16 +557,13 @@ impl PieceTree {
             let mut current_node = Self::last(&descent_to_line.path);
             while has_next {
                 let (buffer, line_starts) = self.buffer_and_lines(current_node.buffer_type);
+                let line_start = line_starts[current_node.start.line] + current_node.start.column;
                 if current_node.line_feed_count == 0 {
-                    let line_start =
-                        line_starts[current_node.start.line] + current_node.start.column;
                     let line_end = line_starts[current_node.end.line] + current_node.end.column;
                     content.push_str(&buffer[line_start..line_end]);
                     has_next = self.next(&mut descent_to_line.path);
                     current_node = Self::last(&descent_to_line.path);
                 } else {
-                    let line_start =
-                        line_starts[current_node.start.line] + current_node.start.column;
                     let line_end = if current_node.start.line + 1 < line_starts.len() {
                         line_starts[current_node.start.line + 1]
                     } else {
@@ -583,17 +586,17 @@ impl PieceTree {
         let mut current_node = root;
         let mut path = NodePath::new();
 
-        let black_leaf = self.black_leaf.deref();
+        let black_leaf = &*self.black_leaf;
         if line_number == 0 {
             let mut dest = current_node;
             while !std::ptr::eq(current_node, black_leaf) {
                 path.push(current_node);
                 dest = current_node;
-                current_node = current_node.left.as_ref().unwrap().deref();
+                current_node = current_node.left_child().as_ref();
             }
             let (buffer, line_starts) = self.buffer_and_lines(dest.buffer_type);
+            let line_start = line_starts[dest.start.line] + dest.start.column;
             if dest.line_feed_count == 0 {
-                let line_start = line_starts[dest.start.line] + dest.start.column;
                 let line_end = line_starts[dest.end.line] + dest.end.column;
                 content.push_str(&buffer[line_start..line_end]);
                 return LineDescent {
@@ -601,7 +604,6 @@ impl PieceTree {
                     path,
                 };
             } else {
-                let line_start = line_starts[dest.start.line] + dest.start.column;
                 let line_end = if dest.start.line + 1 < line_starts.len() {
                     line_starts[dest.start.line + 1]
                 } else {
@@ -617,17 +619,17 @@ impl PieceTree {
         while !std::ptr::eq(current_node, black_leaf) {
             path.push(current_node);
             if line_number <= current_node.left_subtree_line_feed_count {
-                current_node = current_node.left.as_ref().unwrap();
+                current_node = current_node.left_child();
             } else if current_node.left_subtree_line_feed_count + current_node.line_feed_count
                 >= line_number
             {
                 let offset_in_node = line_number - current_node.left_subtree_line_feed_count;
                 let line = current_node.start.line + offset_in_node;
                 let (buffer, line_starts) = self.buffer_and_lines(current_node.buffer_type);
+                let line_start = line_starts[line];
                 if line_number
                     < current_node.left_subtree_line_feed_count + current_node.line_feed_count
                 {
-                    let line_start = line_starts[line];
                     let line_end = if line + 1 < line_starts.len() {
                         line_starts[line + 1]
                     } else {
@@ -639,7 +641,6 @@ impl PieceTree {
                         path,
                     };
                 } else {
-                    let line_start = line_starts[line];
                     let line_end = line_starts[current_node.end.line] + current_node.end.column;
                     content.push_str(&buffer[line_start..line_end]);
                     return LineDescent {
@@ -650,7 +651,7 @@ impl PieceTree {
             } else {
                 line_number -=
                     current_node.left_subtree_line_feed_count + current_node.line_feed_count;
-                current_node = current_node.right.as_ref().unwrap();
+                current_node = current_node.right_child();
             }
         }
 
@@ -660,6 +661,7 @@ impl PieceTree {
         }
     }
 
+    #[must_use]
     pub fn get_start_offset_of_a_line(&self, line_number: usize) -> usize {
         if line_number == 0 {
             return 0;
@@ -678,19 +680,16 @@ impl PieceTree {
         let mut line_number = line_number;
         let mut current_node = root;
         let mut start_offset = 0;
-        let black_leaf = self.black_leaf.deref();
+        let black_leaf = &*self.black_leaf;
         while !std::ptr::eq(current_node, black_leaf) {
             if line_number <= current_node.left_subtree_line_feed_count {
-                current_node = current_node.left.as_ref().unwrap();
+                current_node = current_node.left_child();
             } else if current_node.left_subtree_line_feed_count + current_node.line_feed_count
                 >= line_number
             {
                 let offset_in_node = line_number - current_node.left_subtree_line_feed_count;
                 let line = current_node.start.line + offset_in_node;
-                let line_starts = match current_node.buffer_type {
-                    BufferType::Original => &self.original_line_starts,
-                    BufferType::Add => &self.add_line_starts,
-                };
+                let (_, line_starts) = self.buffer_and_lines(current_node.buffer_type);
                 let start_of_this_node =
                     line_starts[current_node.start.line] + current_node.start.column;
                 let start_of_line = line_starts[line];
@@ -701,7 +700,7 @@ impl PieceTree {
                 line_number -=
                     current_node.left_subtree_line_feed_count + current_node.line_feed_count;
                 start_offset += current_node.left_subtree_len + current_node.length;
-                current_node = current_node.right.as_ref().unwrap();
+                current_node = current_node.right_child();
             }
         }
         start_offset
@@ -729,18 +728,18 @@ impl PieceTree {
         start_line_num: usize,
         num_of_lines: usize,
     ) {
-        if std::ptr::eq(current_node, self.black_leaf.deref()) {
+        if std::ptr::eq(current_node, &*self.black_leaf) {
             return;
         }
         let mut start_line_num = start_line_num;
         let mut num_of_lines = num_of_lines;
         if start_line_num == 0 && num_of_lines > current_node.left_subtree_line_feed_count {
-            self.in_order_traversal(current_node.left.as_ref().unwrap(), content);
+            self.in_order_traversal(current_node.left_child(), content);
             num_of_lines = num_of_lines.saturating_sub(current_node.left_subtree_line_feed_count);
             start_line_num = current_node.left_subtree_line_feed_count;
         } else if start_line_num <= current_node.left_subtree_line_feed_count {
             self.get_lines_helper(
-                current_node.left.as_ref().unwrap(),
+                current_node.left_child(),
                 content,
                 start_line_num,
                 num_of_lines,
@@ -791,10 +790,10 @@ impl PieceTree {
             - current_node.left_subtree_line_feed_count
             - current_node.line_feed_count;
         if start_line_num == 0 && num_of_lines > right_subtree_line_feed_count {
-            self.in_order_traversal(current_node.right.as_ref().unwrap(), content);
+            self.in_order_traversal(current_node.right_child(), content);
         } else {
             self.get_lines_helper(
-                current_node.right.as_ref().unwrap(),
+                current_node.right_child(),
                 content,
                 start_line_num,
                 num_of_lines,
@@ -808,17 +807,17 @@ impl PieceTree {
         index: usize,
         length: usize,
     ) {
-        if std::ptr::eq(current_node, self.black_leaf.deref()) {
+        if std::ptr::eq(current_node, &*self.black_leaf) {
             return;
         }
         let mut index = index;
         let mut length = length;
         if index == 0 && length >= current_node.left_subtree_len {
-            self.in_order_traversal(current_node.left.as_ref().unwrap(), content);
+            self.in_order_traversal(current_node.left_child(), content);
             length = length.saturating_sub(current_node.left_subtree_len);
             index = current_node.left_subtree_len;
         } else if index < current_node.left_subtree_len {
-            self.get_sub_text_helper(current_node.left.as_ref().unwrap(), content, index, length);
+            self.get_sub_text_helper(current_node.left_child(), content, index, length);
             let length_taken = min(current_node.left_subtree_len - index, length);
             length -= length_taken;
             index = current_node.left_subtree_len;
@@ -868,9 +867,9 @@ impl PieceTree {
         let right_subtree_len =
             current_node.subtree_len - current_node.left_subtree_len - current_node.length;
         if index == 0 && length >= right_subtree_len {
-            self.in_order_traversal(current_node.right.as_ref().unwrap(), content);
+            self.in_order_traversal(current_node.right_child(), content);
         } else {
-            self.get_sub_text_helper(current_node.right.as_ref().unwrap(), content, index, length);
+            self.get_sub_text_helper(current_node.right_child(), content, index, length);
         }
     }
     fn push_undo(&mut self, node: Option<Rc<Node>>) {
@@ -960,8 +959,8 @@ impl PieceTree {
                 self.batch_undo_journal
                     .push(UndoJournalOp::PoppedBack(replacement_root.clone()));
             }
-            self.push_redo(self.root.clone());
-            self.root = replacement_root;
+            let prev_root = std::mem::replace(&mut self.root, replacement_root);
+            self.push_redo(prev_root);
         };
     }
     pub fn redo(&mut self) {
@@ -970,8 +969,8 @@ impl PieceTree {
                 self.batch_redo_journal
                     .push(RedoJournalOp::PoppedBack(replacement_root.clone()));
             }
-            self.push_undo(self.root.clone());
-            self.root = replacement_root;
+            let prev_root = std::mem::replace(&mut self.root, replacement_root);
+            self.push_undo(prev_root);
         };
     }
 
@@ -1061,22 +1060,22 @@ impl PieceTree {
     /// Reclaims unreachable bytes from the append-only `add` buffer by compacting
     /// every Add piece referenced by the current tree and undo/redo history.
     fn compact_add_buffer(&mut self) {
-        let black_leaf = self.black_leaf.clone();
-        let double_black_leaf = self.double_black_leaf.clone();
+        let black_leaf: &Node = self.black_leaf.as_ref();
+        let double_black_leaf: &Node = self.double_black_leaf.as_ref();
         let mut intervals: Vec<(usize, usize)> = Vec::new();
         let mut visited: HashSet<*const Node> = HashSet::new();
-        let mut stack: Vec<Rc<Node>> = Vec::new();
-        if let Some(root) = self.root.as_ref() {
-            stack.push(root.clone());
+        let mut stack: Vec<&Node> = Vec::new();
+        if let Some(root) = self.root.as_deref() {
+            stack.push(root);
         }
-        stack.extend(self.undo_stack.iter().flatten().cloned());
-        stack.extend(self.redo_stack.iter().flatten().cloned());
+        stack.extend(self.undo_stack.iter().flatten().map(Rc::as_ref));
+        stack.extend(self.redo_stack.iter().flatten().map(Rc::as_ref));
 
         while let Some(node) = stack.pop() {
-            if Rc::ptr_eq(&node, &black_leaf) || Rc::ptr_eq(&node, &double_black_leaf) {
+            if std::ptr::eq(node, black_leaf) || std::ptr::eq(node, double_black_leaf) {
                 continue;
             }
-            if !visited.insert(Rc::as_ptr(&node)) {
+            if !visited.insert(node) {
                 continue;
             }
             if node.buffer_type == BufferType::Add && node.length > 0 {
@@ -1086,18 +1085,18 @@ impl PieceTree {
                     intervals.push((start, end));
                 }
             }
-            if let Some(left) = node.left.as_ref() {
-                stack.push(left.clone());
+            if let Some(left) = node.left.as_deref() {
+                stack.push(left);
             }
-            if let Some(right) = node.right.as_ref() {
-                stack.push(right.clone());
+            if let Some(right) = node.right.as_deref() {
+                stack.push(right);
             }
         }
 
         if intervals.is_empty() {
-            self.add.clear();
-            self.add_line_starts.clear();
-            self.add_line_starts.push(0);
+            // Release the oversized add-buffer heap allocation instead of retaining capacity.
+            self.add = String::new();
+            self.add_line_starts = vec![0];
             self.last_change_in_buffer = BufferPosition::default();
             return;
         }
@@ -1116,7 +1115,8 @@ impl PieceTree {
 
         let total_bytes: usize = merged.iter().map(|(start, end)| end - start).sum();
         let mut new_add = String::with_capacity(total_bytes);
-        let mut new_line_starts = vec![0usize];
+        let mut new_line_starts = Vec::with_capacity((total_bytes / 40).max(16));
+        new_line_starts.push(0);
         let mut segments = Vec::with_capacity(merged.len());
         for (old_start, old_end) in merged {
             let new_start = new_add.len();
@@ -1142,8 +1142,8 @@ impl PieceTree {
         let mut rewrite = |node: &Rc<Node>| {
             rewrite_node_for_compaction(
                 node,
-                &black_leaf,
-                &double_black_leaf,
+                &self.black_leaf,
+                &self.double_black_leaf,
                 &old_line_starts,
                 &segments,
                 &new_line_starts,
@@ -1184,10 +1184,10 @@ impl PieceTree {
     }
 
     fn in_order_traversal(&self, node: &Node, content: &mut String) {
-        if std::ptr::eq(node, self.black_leaf.deref()) {
+        if std::ptr::eq(node, &*self.black_leaf) {
             return;
         }
-        self.in_order_traversal(node.left.as_ref().unwrap(), content);
+        self.in_order_traversal(node.left_child(), content);
         let content_str = match node.buffer_type {
             BufferType::Original => {
                 let start_offset = self.original_line_starts[node.start.line] + node.start.column;
@@ -1201,36 +1201,34 @@ impl PieceTree {
             }
         };
         content.push_str(content_str);
-        self.in_order_traversal(node.right.as_ref().unwrap(), content);
+        self.in_order_traversal(node.right_child(), content);
     }
     fn remove_right_most(&self, node: &Node) -> Rc<Node> {
-        if Rc::ptr_eq(node.right.as_ref().unwrap(), &self.black_leaf) {
-            let left = node.left.as_ref().unwrap().clone();
-            if Rc::ptr_eq(&left, &self.black_leaf) {
+        if Rc::ptr_eq(node.right_child(), &self.black_leaf) {
+            let left = node.left_child();
+            if Rc::ptr_eq(left, &self.black_leaf) {
                 if node.color == Color::Black {
                     return self.double_black_leaf.clone();
                 } else {
                     return self.black_leaf.clone();
                 }
+            } else if node.color == Color::Black {
+                let new_node = Rc::new(Node::new(
+                    left.start,
+                    left.end,
+                    left.line_feed_count,
+                    left.length,
+                    left.buffer_type,
+                    left.color.plus_black(),
+                    left.left.clone(),
+                    left.right.clone(),
+                ));
+                return new_node;
             } else {
-                if node.color == Color::Black {
-                    let new_node = Rc::new(Node::new(
-                        left.start,
-                        left.end,
-                        left.line_feed_count,
-                        left.length,
-                        left.buffer_type,
-                        left.color.plus_black(),
-                        left.left.clone(),
-                        left.right.clone(),
-                    ));
-                    return new_node;
-                } else {
-                    return left;
-                }
+                return left.clone();
             }
         }
-        let new_right = self.remove_right_most(node.right.as_ref().unwrap());
+        let new_right = self.remove_right_most(node.right_child());
         let new_current_node = Rc::new(Node::new(
             node.start,
             node.end,
@@ -1246,10 +1244,10 @@ impl PieceTree {
     fn find_right_most(&self, node: &Node) -> NodeInfo {
         let mut current = node;
         let mut dest = current;
-        let black_leaf = self.black_leaf.deref();
+        let black_leaf = &*self.black_leaf;
         while !std::ptr::eq(current, black_leaf) {
             dest = current;
-            current = current.right.as_ref().unwrap();
+            current = current.right_child();
         }
         NodeInfo {
             start: dest.start,
@@ -1264,12 +1262,12 @@ impl PieceTree {
         let mut offset = offset;
         let mut start_offset = 0;
         let mut current_node = root;
-        let black_leaf = self.black_leaf.deref();
+        let black_leaf = &*self.black_leaf;
         let mut last_valid = root;
         while !std::ptr::eq(current_node, black_leaf) {
             last_valid = current_node;
             if offset < current_node.left_subtree_len {
-                current_node = current_node.left.as_ref().unwrap().deref();
+                current_node = current_node.left_child().as_ref();
             } else if current_node.left_subtree_len + current_node.length >= offset {
                 let offset_in_node = offset - current_node.left_subtree_len;
                 return (
@@ -1280,7 +1278,7 @@ impl PieceTree {
             } else {
                 offset -= current_node.left_subtree_len + current_node.length;
                 start_offset += current_node.left_subtree_len + current_node.length;
-                current_node = current_node.right.as_ref().unwrap().deref();
+                current_node = current_node.right_child().as_ref();
             }
         }
         (last_valid, start_offset, 0)
@@ -1290,16 +1288,16 @@ impl PieceTree {
         let mut offset = offset;
         let mut current_node = root;
         let mut path = NodePath::new();
-        let black_leaf = self.black_leaf.deref();
+        let black_leaf = &*self.black_leaf;
         while !std::ptr::eq(current_node, black_leaf) {
             path.push(current_node);
             if offset < current_node.left_subtree_len {
-                current_node = current_node.left.as_ref().unwrap();
+                current_node = current_node.left_child();
             } else if current_node.left_subtree_len + current_node.length >= offset {
                 return path;
             } else {
                 offset -= current_node.left_subtree_len + current_node.length;
-                current_node = current_node.right.as_ref().unwrap();
+                current_node = current_node.right_child();
             }
         }
         path
@@ -1311,7 +1309,7 @@ impl PieceTree {
         let offset_in_node;
         loop {
             if offset < current_node.left_subtree_len {
-                let candidate_next_node = current_node.left.as_ref().unwrap();
+                let candidate_next_node = current_node.left_child();
                 if Rc::ptr_eq(candidate_next_node, black_leaf) {
                     offset_in_node = offset.min(current_node.length);
                     break;
@@ -1323,7 +1321,7 @@ impl PieceTree {
 
                 break;
             } else {
-                let candidate_next_node = current_node.right.as_ref().unwrap();
+                let candidate_next_node = current_node.right_child();
                 if Rc::ptr_eq(candidate_next_node, black_leaf) {
                     offset_in_node = offset.min(current_node.length);
                     break;
@@ -1353,12 +1351,11 @@ impl PieceTree {
         }
     }
     fn insert_at(&self, current_node: &Node, offset: usize, node_to_insert: Rc<Node>) -> Rc<Node> {
-        if std::ptr::eq(current_node, self.black_leaf.deref()) {
+        if std::ptr::eq(current_node, &*self.black_leaf) {
             return node_to_insert;
         }
         if offset <= current_node.left_subtree_len {
-            let left_path =
-                self.insert_at(current_node.left.as_ref().unwrap(), offset, node_to_insert);
+            let left_path = self.insert_at(current_node.left_child(), offset, node_to_insert);
             let new_current_node = Rc::new(Node::new(
                 current_node.start,
                 current_node.end,
@@ -1372,11 +1369,8 @@ impl PieceTree {
             Self::rebalance(new_current_node)
         } else {
             let right_offset = offset.checked_sub(current_node.left_subtree_len + current_node.length).expect("in our current insert inserts only happen at boundaries ,so it this is occurring there is an issue");
-            let right_path = self.insert_at(
-                current_node.right.as_ref().unwrap(),
-                right_offset,
-                node_to_insert,
-            );
+            let right_path =
+                self.insert_at(current_node.right_child(), right_offset, node_to_insert);
             let new_current_node = Rc::new(Node::new(
                 current_node.start,
                 current_node.end,
@@ -1392,7 +1386,7 @@ impl PieceTree {
     }
     fn delete_at(&self, current_node: &Node, offset: usize) -> Rc<Node> {
         if offset < current_node.left_subtree_len {
-            let left_path = self.delete_at(current_node.left.as_ref().unwrap(), offset);
+            let left_path = self.delete_at(current_node.left_child(), offset);
 
             self.bubble(Rc::new(Node::new(
                 current_node.start,
@@ -1406,7 +1400,7 @@ impl PieceTree {
             )))
         } else if offset >= current_node.left_subtree_len + current_node.length {
             let right_offset = offset - (current_node.left_subtree_len + current_node.length);
-            let right_path = self.delete_at(current_node.right.as_ref().unwrap(), right_offset);
+            let right_path = self.delete_at(current_node.right_child(), right_offset);
 
             self.bubble(Rc::new(Node::new(
                 current_node.start,
@@ -1423,8 +1417,8 @@ impl PieceTree {
         }
     }
     fn remove_node(&self, node: &Node) -> Rc<Node> {
-        let left = node.left.as_ref().unwrap();
-        let right = node.right.as_ref().unwrap();
+        let left = node.left_child();
+        let right = node.right_child();
         let black_leaf = &self.black_leaf;
         if !Rc::ptr_eq(left, black_leaf) && !Rc::ptr_eq(right, black_leaf) {
             let node_info = self.find_right_most(left);
@@ -1549,28 +1543,14 @@ impl PieceTree {
         }
     }
     fn get_correct_ending_boundary(&self, piece: &Node, remainder: usize) -> usize {
-        let buff = match piece.buffer_type {
-            BufferType::Original => &self.original,
-            BufferType::Add => &self.add,
-        };
-        let line_starts = match piece.buffer_type {
-            BufferType::Original => &self.original_line_starts,
-            BufferType::Add => &self.add_line_starts,
-        };
+        let (buff, line_starts) = self.buffer_and_lines(piece.buffer_type);
         let start_offset = line_starts[piece.start.line] + piece.start.column;
         let offset = start_offset + remainder;
         let current_boundary = buff.ceil_char_boundary(offset);
         current_boundary - start_offset
     }
     fn get_correct_starting_boundary(&self, piece: &Node, remainder: usize) -> usize {
-        let buff = match piece.buffer_type {
-            BufferType::Original => &self.original,
-            BufferType::Add => &self.add,
-        };
-        let line_starts = match piece.buffer_type {
-            BufferType::Original => &self.original_line_starts,
-            BufferType::Add => &self.add_line_starts,
-        };
+        let (buff, line_starts) = self.buffer_and_lines(piece.buffer_type);
         let start_offset = line_starts[piece.start.line] + piece.start.column;
         let offset = start_offset + remainder;
         let current_boundary = buff.floor_char_boundary(offset);
@@ -1593,7 +1573,7 @@ impl PieceTree {
                 return;
             }
 
-            let root_node_deref = root_node.deref();
+            let root_node_deref = &*root_node;
             let (start_piece, start_piece_offset, start_remainder) =
                 self.find_node_at(root_node_deref, offset);
             let (end_piece, end_piece_offset, end_remainder) =
@@ -1658,7 +1638,7 @@ impl PieceTree {
                             Some(self.black_leaf.clone()),
                         ));
                         let new_root = self.insert_at(
-                            new_root.deref(),
+                            &new_root,
                             start_piece_offset + snapped_remainder_start,
                             suffix,
                         );
@@ -1679,18 +1659,18 @@ impl PieceTree {
                     at += Self::last(&path).length;
                 }
                 let mut new_root = if right.length == 0 {
-                    self.blacken(self.delete_at(root_node_deref, end_piece_offset))
+                    Self::blacken(self.delete_at(root_node_deref, end_piece_offset))
                 } else {
                     Self::replace_at(root_node_deref, end_piece_offset, right)
                 };
 
                 for &at in between.iter().rev() {
-                    new_root = self.blacken(self.delete_at(new_root.deref(), at));
+                    new_root = Self::blacken(self.delete_at(&new_root, at));
                 }
                 let final_root = if left.length == 0 {
-                    self.delete_at(new_root.deref(), start_piece_offset)
+                    self.delete_at(&new_root, start_piece_offset)
                 } else {
-                    Self::replace_at(new_root.deref(), start_piece_offset, left)
+                    Self::replace_at(&new_root, start_piece_offset, left)
                 };
                 self.set_root_from(final_root);
             }
@@ -1702,20 +1682,20 @@ impl PieceTree {
     }
     fn next<'a>(&self, path: &mut NodePath<'a>) -> bool {
         let mut node = Self::last(path);
-        let right = node.right.as_ref().unwrap().deref();
-        let black_leaf = self.black_leaf.deref();
+        let right = node.right_child().as_ref();
+        let black_leaf = &*self.black_leaf;
         if !std::ptr::eq(right, black_leaf) {
             let mut n = right;
             while !std::ptr::eq(n, black_leaf) {
                 path.push(n);
-                n = n.left.as_ref().unwrap().deref();
+                n = n.left_child().as_ref();
             }
             return true;
         }
         while path.len() > 1 {
             path.pop();
             let parent = Self::last(path);
-            if std::ptr::eq(parent.left.as_ref().unwrap().deref(), node) {
+            if std::ptr::eq(parent.left_child().as_ref(), node) {
                 return true;
             }
             node = parent;
@@ -1726,11 +1706,7 @@ impl PieceTree {
 
     fn replace_at(current_node: &Node, offset: usize, node_that_replaces: NodeInfo) -> Rc<Node> {
         if offset < current_node.left_subtree_len {
-            let left_path = Self::replace_at(
-                current_node.left.as_ref().unwrap(),
-                offset,
-                node_that_replaces,
-            );
+            let left_path = Self::replace_at(current_node.left_child(), offset, node_that_replaces);
 
             Rc::new(Node::new(
                 current_node.start,
@@ -1744,11 +1720,8 @@ impl PieceTree {
             ))
         } else if offset >= current_node.left_subtree_len + current_node.length {
             let right_offset = offset - (current_node.left_subtree_len + current_node.length);
-            let right_path = Self::replace_at(
-                current_node.right.as_ref().unwrap(),
-                right_offset,
-                node_that_replaces,
-            );
+            let right_path =
+                Self::replace_at(current_node.right_child(), right_offset, node_that_replaces);
 
             Rc::new(Node::new(
                 current_node.start,
@@ -1807,7 +1780,7 @@ impl PieceTree {
             self.push_undo(Some(root_node.clone()));
             self.clear_redo();
 
-            let root_node_deref = root_node.deref();
+            let root_node_deref = &*root_node;
             let (piece, piece_start_offset, piece_remainder) =
                 self.find_node_at(root_node_deref, offset);
             let can_coalesce = piece.buffer_type == BufferType::Add
@@ -1820,7 +1793,7 @@ impl PieceTree {
                 let replacement = self.expand_piece(piece, content.len());
                 self.last_change_in_buffer = replacement.end;
                 let new_root = Self::replace_at(root_node_deref, piece_start_offset, replacement);
-                self.root = Some(self.blacken(new_root));
+                self.root = Some(Self::blacken(new_root));
                 self.maybe_compact_add();
                 return;
             }
@@ -1831,7 +1804,7 @@ impl PieceTree {
                     self.last_change_in_buffer = node_to_insert.end;
                     let new_root =
                         self.insert_at(root_node_deref, piece_start_offset, node_to_insert);
-                    self.root = Some(self.blacken(new_root));
+                    self.root = Some(Self::blacken(new_root));
                 } else {
                     let first_part = self.shrink_piece_to_prefix(piece, snapped_remainder);
                     let new_root =
@@ -1850,36 +1823,35 @@ impl PieceTree {
                     ));
                     self.last_change_in_buffer = node_to_insert.end;
                     let insert_pos = piece_start_offset + snapped_remainder;
-                    let new_root = self.insert_at(new_root.deref(), insert_pos, node_to_insert);
+                    let new_root = self.insert_at(&new_root, insert_pos, node_to_insert);
                     let new_root =
-                        self.insert_at(new_root.deref(), insert_pos + content.len(), second_part);
-                    self.root = Some(self.blacken(new_root));
+                        self.insert_at(&new_root, insert_pos + content.len(), second_part);
+                    self.root = Some(Self::blacken(new_root));
                 }
             } else {
                 self.last_change_in_buffer = node_to_insert.end;
                 let new_root = self.insert_at(root_node_deref, offset, node_to_insert);
-                self.root = Some(self.blacken(new_root));
+                self.root = Some(Self::blacken(new_root));
             }
-            self.maybe_compact_add();
         } else {
             self.push_undo(None);
             self.clear_redo();
             let node_to_insert = self.pre_insert(content);
             self.last_change_in_buffer = node_to_insert.end;
-            self.root = Some(self.blacken(node_to_insert));
-            self.maybe_compact_add();
+            self.root = Some(Self::blacken(node_to_insert));
         }
+        self.maybe_compact_add();
     }
 
     fn set_root_from(&mut self, node: Rc<Node>) {
         if Rc::ptr_eq(&node, &self.black_leaf) || Rc::ptr_eq(&node, &self.double_black_leaf) {
             self.root = None;
         } else {
-            self.root = Some(self.blacken(node));
+            self.root = Some(Self::blacken(node));
         }
     }
 
-    fn blacken(&self, node: Rc<Node>) -> Rc<Node> {
+    fn blacken(node: Rc<Node>) -> Rc<Node> {
         if node.color == Color::Black {
             return node;
         }
@@ -1897,8 +1869,8 @@ impl PieceTree {
 
     fn bubble(&self, y: Rc<Node>) -> Rc<Node> {
         if y.left_color() == Color::DoubleBlack || y.right_color() == Color::DoubleBlack {
-            let x = self.redder(y.left.as_ref().unwrap());
-            let z = self.redder(y.right.as_ref().unwrap());
+            let x = self.redder(y.left_child());
+            let z = self.redder(y.right_child());
             let new_y = Rc::new(Node::new(
                 y.start,
                 y.end,
@@ -1918,8 +1890,8 @@ impl PieceTree {
         if z.color == Color::Black || z.color == Color::DoubleBlack {
             let z_original_color = z.color;
             if z.left_color() == Color::Red && z.left_right_color() == Color::Red {
-                let x = z.left.as_ref().unwrap().clone();
-                let y = x.right.as_ref().unwrap().clone();
+                let x = z.left_child();
+                let y = x.right_child();
                 let new_x = Rc::new(Node::new(
                     x.start,
                     x.end,
@@ -1957,8 +1929,8 @@ impl PieceTree {
                 ));
                 return new_y;
             } else if z.left_color() == Color::Red && z.left_left_color() == Color::Red {
-                let y = z.left.as_ref().unwrap().clone();
-                let x = y.left.as_ref().unwrap().clone();
+                let y = z.left_child();
+                let x = y.left_child();
                 let new_x = Rc::new(Node::new(
                     x.start,
                     x.end,
@@ -1996,9 +1968,9 @@ impl PieceTree {
                 ));
                 return new_y;
             } else if z.right_color() == Color::Red && z.right_left_color() == Color::Red {
-                let x = z;
-                let z = x.right.as_ref().unwrap().clone();
-                let y = z.left.as_ref().unwrap().clone();
+                let x = &z;
+                let z_right = x.right_child();
+                let y = z_right.left_child();
                 let new_x = Rc::new(Node::new(
                     x.start,
                     x.end,
@@ -2010,14 +1982,14 @@ impl PieceTree {
                     y.left.clone(),
                 ));
                 let new_z = Rc::new(Node::new(
-                    z.start,
-                    z.end,
-                    z.line_feed_count,
-                    z.length,
-                    z.buffer_type,
+                    z_right.start,
+                    z_right.end,
+                    z_right.line_feed_count,
+                    z_right.length,
+                    z_right.buffer_type,
                     Color::Black,
                     y.right.clone(),
-                    z.right.clone(),
+                    z_right.right.clone(),
                 ));
                 let new_y_color = if z_original_color == Color::Black {
                     Color::Red
@@ -2036,9 +2008,9 @@ impl PieceTree {
                 ));
                 return new_y;
             } else if z.right_color() == Color::Red && z.right_right_color() == Color::Red {
-                let x = z;
-                let y = x.right.as_ref().unwrap().clone();
-                let z = y.right.as_ref().unwrap().clone();
+                let x = &z;
+                let y = x.right_child();
+                let z_right = y.right_child();
                 let new_x = Rc::new(Node::new(
                     x.start,
                     x.end,
@@ -2050,14 +2022,14 @@ impl PieceTree {
                     y.left.clone(),
                 ));
                 let new_z = Rc::new(Node::new(
-                    z.start,
-                    z.end,
-                    z.line_feed_count,
-                    z.length,
-                    z.buffer_type,
+                    z_right.start,
+                    z_right.end,
+                    z_right.line_feed_count,
+                    z_right.length,
+                    z_right.buffer_type,
                     Color::Black,
-                    z.left.clone(),
-                    z.right.clone(),
+                    z_right.left.clone(),
+                    z_right.right.clone(),
                 ));
                 let new_y_color = if z_original_color == Color::Black {
                     Color::Red
@@ -2079,14 +2051,11 @@ impl PieceTree {
         }
         if z.color == Color::DoubleBlack
             && z.left_color() == Color::NegativeBlack
-            && z.left
-                .as_ref()
-                .unwrap()
-                .has_legitimate_black_internal_children()
+            && z.left_child().has_legitimate_black_internal_children()
         {
-            let x = z.left.as_ref().unwrap().clone();
-            let w = x.left.as_ref().unwrap().clone();
-            let y = x.right.as_ref().unwrap().clone();
+            let x = z.left_child();
+            let w = x.left_child();
+            let y = x.right_child();
             let new_w = Rc::new(Node::new(
                 w.start,
                 w.end,
@@ -2131,15 +2100,12 @@ impl PieceTree {
             return new_y;
         } else if z.color == Color::DoubleBlack
             && z.right_color() == Color::NegativeBlack
-            && z.right
-                .as_ref()
-                .unwrap()
-                .has_legitimate_black_internal_children()
+            && z.right_child().has_legitimate_black_internal_children()
         {
-            let x = z;
-            let z = x.right.as_ref().unwrap().clone();
-            let y = z.left.as_ref().unwrap().clone();
-            let w = z.right.as_ref().unwrap().clone();
+            let x = &z;
+            let z_right = x.right_child();
+            let y = z_right.left_child();
+            let w = z_right.right_child();
             let new_w = Rc::new(Node::new(
                 w.start,
                 w.end,
@@ -2161,11 +2127,11 @@ impl PieceTree {
                 y.left.clone(),
             ));
             let new_z = Rc::new(Node::new(
-                z.start,
-                z.end,
-                z.line_feed_count,
-                z.length,
-                z.buffer_type,
+                z_right.start,
+                z_right.end,
+                z_right.line_feed_count,
+                z_right.length,
+                z_right.buffer_type,
                 Color::Black,
                 y.right.clone(),
                 Some(new_w),
@@ -2217,8 +2183,8 @@ struct Node {
     color: Color,
     left_subtree_len: usize,
     subtree_len: usize,
-    left: Option<Rc<Node>>,
-    right: Option<Rc<Node>>,
+    left: Option<Rc<Self>>,
+    right: Option<Rc<Self>>,
 }
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
 struct BufferPosition {
@@ -2238,8 +2204,8 @@ impl Node {
         length: usize,
         buffer_type: BufferType,
         color: Color,
-        left: Option<Rc<Node>>,
-        right: Option<Rc<Node>>,
+        left: Option<Rc<Self>>,
+        right: Option<Rc<Self>>,
     ) -> Self {
         let left_subtree_len = match left.as_ref() {
             Some(l) => l.subtree_len,
@@ -2306,6 +2272,20 @@ impl Node {
             subtree_line_feed_count: 0,
             left_subtree_line_feed_count: 0,
         }
+    }
+
+    #[inline]
+    fn left_child(&self) -> &Rc<Self> {
+        self.left
+            .as_ref()
+            .expect("BUG: internal piece-tree node missing left child")
+    }
+
+    #[inline]
+    fn right_child(&self) -> &Rc<Self> {
+        self.right
+            .as_ref()
+            .expect("BUG: internal piece-tree node missing right child")
     }
 
     fn left_color(&self) -> Color {
@@ -2393,22 +2373,22 @@ enum Color {
 }
 
 impl Color {
-    fn minus_black(&self) -> Self {
+    const fn minus_black(self) -> Self {
         match self {
-            Color::NegativeBlack => {
+            Self::NegativeBlack => {
                 panic!("minusing a negative black should not possible")
             }
-            Color::Red => Color::NegativeBlack,
-            Color::Black => Color::Red,
-            Color::DoubleBlack => Color::Black,
+            Self::Red => Self::NegativeBlack,
+            Self::Black => Self::Red,
+            Self::DoubleBlack => Self::Black,
         }
     }
-    fn plus_black(&self) -> Self {
+    const fn plus_black(self) -> Self {
         match self {
-            Color::NegativeBlack => Color::Red,
-            Color::Red => Color::Black,
-            Color::Black => Color::DoubleBlack,
-            Color::DoubleBlack => {
+            Self::NegativeBlack => Self::Red,
+            Self::Red => Self::Black,
+            Self::Black => Self::DoubleBlack,
+            Self::DoubleBlack => {
                 panic!("plusing a double black should not possible")
             }
         }
@@ -2495,15 +2475,9 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         return h.find(n);
     }
     let first = needle[0];
-    let limit = haystack.len() - nlen;
-    let mut i = 0;
-    while i <= limit {
-        if haystack[i] == first && &haystack[i..i + nlen] == needle {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
+    haystack
+        .windows(nlen)
+        .position(|w| w[0] == first && w == needle)
 }
 
 fn rfind_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -2518,17 +2492,9 @@ fn rfind_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         return h.rfind(n);
     }
     let first = needle[0];
-    let mut i = haystack.len() - nlen;
-    loop {
-        if haystack[i] == first && &haystack[i..i + nlen] == needle {
-            return Some(i);
-        }
-        if i == 0 {
-            break;
-        }
-        i -= 1;
-    }
-    None
+    haystack
+        .windows(nlen)
+        .rposition(|w| w[0] == first && w == needle)
 }
 fn map_compacted_offset(segments: &[(usize, usize, usize)], offset: usize) -> usize {
     if segments.is_empty() {
@@ -2743,7 +2709,7 @@ impl PieceTree {
         }
         let left_region = if is_root { 1 } else { region };
         self.region_walk(
-            node.left.as_ref().unwrap(),
+            node.left_child(),
             left_region,
             false,
             running,
@@ -2766,7 +2732,7 @@ impl PieceTree {
 
         let right_region = if is_root { 3 } else { region };
         self.region_walk(
-            node.right.as_ref().unwrap(),
+            node.right_child(),
             right_region,
             false,
             running,
@@ -2800,7 +2766,7 @@ impl PieceTree {
     /// for the subtree rooted at `node`, recording any invariant violations.
     fn check_node_invariants(
         node: &Node,
-        tree: &PieceTree,
+        tree: &Self,
         violations: &mut Vec<String>,
     ) -> (usize, usize, usize) {
         // A sentinel leaf must be pointer-equal to the plain black leaf.
@@ -2826,10 +2792,7 @@ impl PieceTree {
             ));
         }
 
-        let (buffer, line_starts) = match node.buffer_type {
-            BufferType::Original => (&tree.original, &tree.original_line_starts),
-            BufferType::Add => (&tree.add, &tree.add_line_starts),
-        };
+        let (buffer, line_starts) = tree.buffer_and_lines(node.buffer_type);
         if node.start.line >= line_starts.len() || node.end.line >= line_starts.len() {
             violations.push("node buffer position line out of range".to_string());
         } else {
@@ -2903,7 +2866,7 @@ impl PieceTree {
 
 impl TextSource for PieceTree {
     fn len(&self) -> usize {
-        PieceTree::len(self)
+        Self::len(self)
     }
 
     fn line_count(&self) -> usize {
@@ -2976,7 +2939,7 @@ impl TextSource for PieceTree {
         cursor_offset: usize,
         direction: SearchDirection,
     ) -> Option<usize> {
-        PieceTree::find_wrapped(self, query, cursor_offset, direction)
+        Self::find_wrapped(self, query, cursor_offset, direction)
     }
 
     fn copy_lines(&self, start_line: usize, line_count: usize, out: &mut String) {

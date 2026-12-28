@@ -12,7 +12,7 @@ use ratatui::{
 
 use crate::{
     render::{
-        ActiveLineHighlight, EditorViewportOptions, draw_editor_viewport,
+        ActiveLineHighlight, EditorViewportOptions, draw_editor_viewport_with_scratch,
         viewport::{fill_row_rest, render_spans_row, write_str_to_row},
     },
     text::{fast_str_width, fast_unicode_truncate},
@@ -124,6 +124,7 @@ enum FramePlan<'app> {
 ///
 /// Holds a shared borrow of [`App`] so rendering is strictly immutable, and
 /// consumes itself on [`PreparedFrame::render`].
+#[must_use]
 pub(super) struct PreparedFrame<'app> {
     app: &'app App,
     area: Rect,
@@ -227,14 +228,18 @@ impl PreparedFrame<'_> {
             },
             gutter_line_color: (!doc.diagnostics.is_empty()).then_some(&gutter_line_color_fn),
         };
-        draw_editor_viewport(
-            frame,
-            layout.gutter,
-            layout.text,
-            app.active_viewport(),
-            layers,
-            opts,
-        );
+        {
+            let mut scratch = app.render_scratch.borrow_mut();
+            draw_editor_viewport_with_scratch(
+                frame,
+                layout.gutter,
+                layout.text,
+                app.active_viewport(),
+                layers,
+                opts,
+                &mut scratch,
+            );
+        }
 
         if matches!(focus, FocusTarget::Editor | FocusTarget::CompletionList)
             && layout.text.width > 0
@@ -348,7 +353,7 @@ impl PreparedFrame<'_> {
             app.draw_help_popup(frame, area, cursor);
         }
         if let Some(request) = app.lsp.show_message_request() {
-            app.draw_show_message_popup(frame, area, request);
+            App::draw_show_message_popup(frame, area, request);
         }
         if close_tab_confirm {
             App::draw_confirm_dialog(
@@ -477,13 +482,20 @@ impl App {
         max_height: usize,
     ) -> Rect {
         let max_content_w =
-            crate::render::max_line_width(pane.buffer.text()).clamp(28, max_width) as u16;
-        let body_height =
-            crate::text::TextSource::line_count(pane.buffer.text()).clamp(1, max_height) as u16;
-        let popup_width = (max_content_w + 4).min(area.width);
-        let popup_height = (body_height + 2).min(area.height);
-        let x = area.x + (area.width.saturating_sub(popup_width)) / 2;
-        let y = area.y + (area.height.saturating_sub(popup_height)) / 2;
+            u16::try_from(crate::render::max_line_width(pane.buffer.text()).clamp(28, max_width))
+                .unwrap_or(u16::MAX);
+        let body_height = u16::try_from(
+            crate::text::TextSource::line_count(pane.buffer.text()).clamp(1, max_height),
+        )
+        .unwrap_or(u16::MAX);
+        let popup_width = max_content_w.saturating_add(4).min(area.width);
+        let popup_height = body_height.saturating_add(2).min(area.height);
+        let x = area
+            .x
+            .saturating_add(area.width.saturating_sub(popup_width) / 2);
+        let y = area
+            .y
+            .saturating_add(area.height.saturating_sub(popup_height) / 2);
         Rect::new(x, y, popup_width, popup_height)
     }
 
@@ -528,15 +540,15 @@ impl App {
             let rect =
                 Self::floating_pane_rect(area, pane, HOVER_MAX_INNER_WIDTH, HOVER_MAX_HEIGHT);
             pane.resize(
-                rect.width.saturating_sub(2).max(1) as usize,
-                rect.height.saturating_sub(2).max(1) as usize,
+                usize::from(rect.width.saturating_sub(2).max(1)),
+                usize::from(rect.height.saturating_sub(2).max(1)),
             );
         }
         if let Some(ref mut pane) = self.active_document_mut().help_popup {
             let rect = Self::floating_pane_rect(area, pane, HELP_MAX_INNER_WIDTH, HELP_MAX_HEIGHT);
             pane.resize(
-                rect.width.saturating_sub(2).max(1) as usize,
-                rect.height.saturating_sub(2).max(1) as usize,
+                usize::from(rect.width.saturating_sub(2).max(1)),
+                usize::from(rect.height.saturating_sub(2).max(1)),
             );
         }
 
@@ -572,7 +584,7 @@ impl App {
         }
         let tab_area = Rect::new(area.x, area.y, area.width, 1);
         let crumb_area = Rect::new(area.x, area.y + 1, area.width, 1);
-        let width = tab_area.width as usize;
+        let width = usize::from(tab_area.width);
 
         // ── Tab strip ──────────────────────────────────────────────────
         let mut spans = vec![
@@ -599,21 +611,22 @@ impl App {
         let left_width: usize = spans.iter().map(|s| fast_str_width(&s.content)).sum();
 
         let lang = Self::language_label(&self.active_document().file_path);
-        let right = vec![
-            Span::styled(
-                format!(" {lang} "),
-                Style::default()
-                    .fg(theme::CYAN)
-                    .bg(theme::BADGE_BG)
-                    .add_modifier(Modifier::BOLD),
-            ),
+        let badge_style = Style::default()
+            .fg(theme::CYAN)
+            .bg(theme::BADGE_BG)
+            .add_modifier(Modifier::BOLD);
+        let muted_style = Style::default().fg(theme::TEXT_MUTED).bg(theme::BG_HEADER);
+        let right = [
+            Span::styled(" ", badge_style),
+            Span::styled(lang, badge_style),
+            Span::styled(" ", badge_style),
             Span::styled(
                 format!(
                     "  {} tab{}  ",
                     tab_count,
                     if tab_count == 1 { "" } else { "s" }
                 ),
-                Style::default().fg(theme::TEXT_MUTED).bg(theme::BG_HEADER),
+                muted_style,
             ),
         ];
         let right_width: usize = right.iter().map(|s| fast_str_width(&s.content)).sum();
@@ -704,7 +717,7 @@ impl App {
             ));
         }
         let crumb_left: usize = crumbs.iter().map(|s| fast_str_width(&s.content)).sum();
-        let mut right = Vec::new();
+        let mut right = Vec::with_capacity(4);
         if let Some(info) = self.lsp.server_info() {
             let server_name = Self::sanitize_single_line(&info.name);
             if !server_name.is_empty() {
@@ -731,7 +744,7 @@ impl App {
                 .bg(theme::BG_BREADCRUMB),
         ));
         let right_width: usize = right.iter().map(|s| fast_str_width(&s.content)).sum();
-        let width = crumb_area.width as usize;
+        let width = usize::from(crumb_area.width);
         if crumb_left + right_width <= width {
             let gap = width - crumb_left - right_width;
             if gap > 0 {
@@ -761,7 +774,7 @@ impl App {
         let status_area = Rect::new(area.x, area.y, area.width, 1);
         let message_area = Rect::new(area.x, area.y + 1, area.width, 1);
         let hint_area = Rect::new(area.x, area.y + 2, area.width, 1);
-        let width = area.width as usize;
+        let width = usize::from(area.width);
 
         // ── Status line ────────────────────────────────────────────────
         let (mode_label, mode_color) = match self.active_document().mode {
@@ -806,7 +819,7 @@ impl App {
         }
 
         let (errors, warnings) = self.active_document().diagnostics.counts();
-        let mut right = Vec::new();
+        let mut right = Vec::with_capacity(8);
         if errors > 0 {
             right.push(Span::styled(
                 format!("✖ {errors}"),
@@ -846,13 +859,12 @@ impl App {
             "  │  ",
             Style::default().fg(theme::BORDER).bg(theme::BG_HEADER),
         ));
+        let lang_style = Style::default().fg(theme::CYAN).bg(theme::BG_HEADER);
         right.push(Span::styled(
-            format!(
-                "{}  ",
-                Self::language_label(&self.active_document().file_path)
-            ),
-            Style::default().fg(theme::CYAN).bg(theme::BG_HEADER),
+            Self::language_label(&self.active_document().file_path),
+            lang_style,
         ));
+        right.push(Span::styled("  ", lang_style));
 
         let left_width: usize = left.iter().map(|s| fast_str_width(&s.content)).sum();
         let right_width: usize = right.iter().map(|s| fast_str_width(&s.content)).sum();
@@ -1081,23 +1093,25 @@ impl App {
         let lines = vec![
             Line::from(""),
             Line::from(Span::styled(
-                question.to_string(),
+                question,
                 Style::default()
                     .fg(theme::TEXT_BRIGHT)
                     .add_modifier(Modifier::BOLD),
             )),
             Line::from(""),
             Line::from(vec![
-                Span::styled(format!(" {save_key} "), theme::key_style(theme::GREEN)),
-                Span::styled(
-                    format!(" {save_label}     "),
-                    Style::default().fg(theme::TEXT),
-                ),
-                Span::styled(format!(" {discard_key} "), theme::key_style(theme::YELLOW)),
-                Span::styled(
-                    format!(" {discard_label} "),
-                    Style::default().fg(theme::TEXT),
-                ),
+                Span::styled(" ", theme::key_style(theme::GREEN)),
+                Span::styled(save_key, theme::key_style(theme::GREEN)),
+                Span::styled(" ", theme::key_style(theme::GREEN)),
+                Span::styled(" ", Style::default().fg(theme::TEXT)),
+                Span::styled(save_label, Style::default().fg(theme::TEXT)),
+                Span::styled("     ", Style::default().fg(theme::TEXT)),
+                Span::styled(" ", theme::key_style(theme::YELLOW)),
+                Span::styled(discard_key, theme::key_style(theme::YELLOW)),
+                Span::styled(" ", theme::key_style(theme::YELLOW)),
+                Span::styled(" ", Style::default().fg(theme::TEXT)),
+                Span::styled(discard_label, Style::default().fg(theme::TEXT)),
+                Span::styled(" ", Style::default().fg(theme::TEXT)),
             ]),
             Line::from(""),
             Line::from(Span::styled(hint, Style::default().fg(theme::TEXT_DIM))),
@@ -1107,7 +1121,7 @@ impl App {
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(accent))
             .title(Span::styled(
-                title.to_string(),
+                title,
                 Style::default().fg(accent).add_modifier(Modifier::BOLD),
             ))
             .style(Style::default().bg(theme::OVERLAY));
@@ -1202,29 +1216,28 @@ impl App {
             ));
         }
     }
-    pub(super) fn tab_bar_spans(&self) -> Vec<Span<'static>> {
-        let mut spans = Vec::new();
+    pub(super) fn tab_bar_spans(&self) -> Vec<Span<'_>> {
         let Some(ws) = self.editor() else {
-            return spans;
+            return Vec::new();
         };
+        let mut spans = Vec::with_capacity(ws.len() * 5);
         for (idx, doc) in ws.documents().iter().enumerate() {
-            let name = if doc.file_path.is_empty() {
-                "untitled".to_string()
+            let name: &str = if doc.file_path.is_empty() {
+                "untitled"
             } else {
                 Path::new(&doc.file_path)
                     .file_name()
                     .and_then(|n| n.to_str())
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|| doc.file_path.clone())
+                    .unwrap_or(&doc.file_path)
             };
             let (truncated, _) = name.unicode_truncate(22);
-            let name = if truncated.len() < name.len() {
-                format!("{truncated}…")
-            } else {
-                name
-            };
+            let is_truncated = truncated.len() < name.len();
             let dirty = doc.is_dirty();
             if idx == ws.active_index() {
+                let active_style = Style::default()
+                    .fg(theme::TEXT_BRIGHT)
+                    .bg(theme::TAB_ACTIVE_BG)
+                    .add_modifier(Modifier::BOLD);
                 spans.push(Span::styled(
                     "▌",
                     Style::default()
@@ -1232,13 +1245,12 @@ impl App {
                         .bg(theme::TAB_ACTIVE_BG)
                         .add_modifier(Modifier::BOLD),
                 ));
-                spans.push(Span::styled(
-                    format!(" {name} "),
-                    Style::default()
-                        .fg(theme::TEXT_BRIGHT)
-                        .bg(theme::TAB_ACTIVE_BG)
-                        .add_modifier(Modifier::BOLD),
-                ));
+                spans.push(Span::styled(" ", active_style));
+                spans.push(Span::styled(truncated, active_style));
+                if is_truncated {
+                    spans.push(Span::styled("…", active_style));
+                }
+                spans.push(Span::styled(" ", active_style));
                 if dirty {
                     spans.push(Span::styled(
                         "●",
@@ -1250,10 +1262,13 @@ impl App {
                 }
                 spans.push(Span::styled(" ", Style::default().bg(theme::TAB_ACTIVE_BG)));
             } else {
-                spans.push(Span::styled(
-                    format!("  {name} "),
-                    Style::default().fg(theme::TEXT_MUTED).bg(theme::BG_HEADER),
-                ));
+                let inactive_style = Style::default().fg(theme::TEXT_MUTED).bg(theme::BG_HEADER);
+                spans.push(Span::styled("  ", inactive_style));
+                spans.push(Span::styled(truncated, inactive_style));
+                if is_truncated {
+                    spans.push(Span::styled("…", inactive_style));
+                }
+                spans.push(Span::styled(" ", inactive_style));
                 if dirty {
                     spans.push(Span::styled(
                         "●",
@@ -1272,7 +1287,6 @@ impl App {
         formatted_doc_text_cached_in(&mut self.active_document_mut().doc_lines_cache, doc)
     }
     pub(super) fn draw_show_message_popup(
-        &self,
         frame: &mut Frame,
         area: Rect,
         request: &ShowMessageRequestState,
@@ -1283,7 +1297,7 @@ impl App {
         const MAX_VISIBLE: usize = 8;
         let msg = Self::sanitize_single_line(request.message());
         let hint = "Enter: choose / Esc: dismiss / j,k or 1-9: navigate";
-        let sanitized_actions: Vec<String> = request
+        let sanitized_actions: Vec<Cow<'_, str>> = request
             .actions()
             .iter()
             .map(|action| Self::sanitize_single_line(&action.title))
@@ -1307,7 +1321,7 @@ impl App {
                         .skip(initial_start)
                         .take(initial_visible)
                         .map(|(idx, title)| {
-                            let prefix_w = (idx + 1).to_string().len() + 2;
+                            let prefix_w = crate::render::decimal_digits(idx + 1) + 2;
                             prefix_w + fast_str_width(title)
                         }),
                 )
@@ -1317,10 +1331,10 @@ impl App {
         )
         .unwrap_or(76);
         let popup_width = max_w.saturating_add(4).min(area.width);
-        let inner_width = popup_width.saturating_sub(2).max(1) as usize;
+        let inner_width = usize::from(popup_width.saturating_sub(2).max(1));
         let msg_rows = wrapped_line_count(&msg, inner_width);
         let hint_rows = wrapped_line_count(hint, inner_width);
-        let max_inner_height = area.height.saturating_sub(2) as usize;
+        let max_inner_height = usize::from(area.height.saturating_sub(2));
         let fixed_rows = msg_rows
             .saturating_add(1 /* blank */)
             .saturating_add(hint_rows);
@@ -1335,10 +1349,12 @@ impl App {
         let x = area.x + (area.width.saturating_sub(popup_width)) / 2;
         let y = area.y + (area.height.saturating_sub(popup_height)) / 2;
         let popup_rect = Rect::new(x, y, popup_width, popup_height);
-        let mut lines = vec![
-            Line::from(Span::styled(msg, Style::default().fg(theme::TEXT_BRIGHT))),
-            Line::from(""),
-        ];
+        let mut lines = Vec::with_capacity(visible_count + 3);
+        lines.push(Line::from(Span::styled(
+            msg,
+            Style::default().fg(theme::TEXT_BRIGHT),
+        )));
+        lines.push(Line::from(""));
         let start = if visible_count == 0 {
             0
         } else {
@@ -1361,9 +1377,10 @@ impl App {
             } else {
                 Style::default().fg(theme::TEXT).bg(theme::OVERLAY)
             };
-            let raw_row = format!(" {} {}", idx + 1, title);
-            let (row, _) = fast_unicode_truncate(&raw_row, inner_width);
-            lines.push(Line::from(Span::styled(row.to_string(), style)));
+            let mut raw_row = format!(" {} {}", idx + 1, title);
+            let trunc_len = fast_unicode_truncate(&raw_row, inner_width).0.len();
+            raw_row.truncate(trunc_len);
+            lines.push(Line::from(Span::styled(raw_row, style)));
         }
         lines.push(Line::from(Span::styled(
             hint,
@@ -1393,12 +1410,15 @@ impl App {
         let cursor_pos = self.byte_offset_to_lsp_position(self.active_viewport().cursor_index());
         self.active_document().diagnostics.at_position(cursor_pos)
     }
-    pub(super) fn sanitize_single_line(text: &str) -> String {
+    pub(super) fn sanitize_single_line(text: &str) -> Cow<'_, str> {
         let first = text
             .lines()
             .map(str::trim)
             .find(|line| !line.is_empty())
             .unwrap_or("");
+        if !first.chars().any(char::is_control) {
+            return Cow::Borrowed(first);
+        }
         let mut out = String::with_capacity(first.len());
         let mut chars = first.chars().peekable();
         while let Some(ch) = chars.next() {
@@ -1431,7 +1451,7 @@ impl App {
                 c => out.push(c),
             }
         }
-        out
+        Cow::Owned(out)
     }
     pub(super) fn logs_footer_shows_server_logs(&self) -> bool {
         let Some(ws) = self.editor() else {
@@ -1441,11 +1461,12 @@ impl App {
             && self.lsp.is_progress_empty()
             && self.diagnostic_at_cursor_or_line().is_none()
     }
-    pub(super) fn format_progress_item(item: &LspProgressItem) -> String {
+    fn write_progress_item(out: &mut String, item: &LspProgressItem) {
         use std::fmt::Write as _;
 
-        let mut out = Self::sanitize_single_line(item.title());
+        out.push_str(&Self::sanitize_single_line(item.title()));
         if let Some(pct) = item.percentage() {
+            // INTENTIONAL: writing to String is infallible.
             let _ = write!(out, " {pct}%");
         }
         if let Some(msg) = item.message() {
@@ -1455,6 +1476,10 @@ impl App {
                 out.push_str(&clean_msg);
             }
         }
+    }
+    pub(super) fn format_progress_item(item: &LspProgressItem) -> String {
+        let mut out = String::new();
+        Self::write_progress_item(&mut out, item);
         out
     }
     pub(super) fn build_logs_footer(&self) -> Line<'_> {
@@ -1517,13 +1542,13 @@ impl App {
             if !spans.is_empty() {
                 spans.push(Span::raw(" | "));
             }
-            let progress_text = self
-                .lsp
-                .progress_items()
-                .iter()
-                .map(Self::format_progress_item)
-                .collect::<Vec<_>>()
-                .join(" | ");
+            let mut progress_text = String::new();
+            for (idx, item) in self.lsp.progress_items().iter().enumerate() {
+                if idx > 0 {
+                    progress_text.push_str(" | ");
+                }
+                Self::write_progress_item(&mut progress_text, item);
+            }
             spans.push(Span::styled(
                 progress_text,
                 Style::default().fg(theme::CYAN),
@@ -1587,14 +1612,13 @@ impl App {
             layers.push_shared(layer);
         }
         if !self.active_document().diagnostics.is_empty() {
-            let diagnostics: Vec<(Color, Range<usize>)> = self
-                .active_document()
-                .diagnostics
-                .visible_ranges(visible_start, visible_end, self.active_document().tree())
-                .into_iter()
-                .map(|(severity, range)| (diagnostics::severity_color(severity), range))
-                .collect();
-            layers.push(crate::render::diagnostic_spans(&diagnostics));
+            layers.push(crate::render::diagnostic_spans(
+                self.active_document()
+                    .diagnostics
+                    .visible_ranges(visible_start, visible_end, self.active_document().tree())
+                    .into_iter()
+                    .map(|(severity, range)| (diagnostics::severity_color(severity), range)),
+            ));
         }
         if let Some(range) = self.visual_selection_range() {
             layers.push(crate::render::visual_selection_spans(range));
@@ -1987,10 +2011,9 @@ mod tests {
 
     #[test]
     fn draw_show_message_popup_clamps_huge_wrapped_height_instead_of_wrapping_u16() {
-        let app = ui_test_app("fn main() {}\n", 80, 24);
         let hint = "Enter: choose / Esc: dismiss / j,k or 1-9: navigate";
         let hint_rows = wrapped_line_count(hint, 1);
-        let word_count = (u16::MAX as usize + 1).saturating_sub(hint_rows + 3);
+        let word_count = (usize::from(u16::MAX) + 1).saturating_sub(hint_rows + 3);
         let message = "a ".repeat(word_count);
         let request =
             ShowMessageRequestState::new_for_test(RequestId::from(42), message, Vec::new(), 0);
@@ -1998,7 +2021,7 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(3, 50)).unwrap();
         terminal
             .draw(|frame| {
-                app.draw_show_message_popup(frame, frame.area(), &request);
+                App::draw_show_message_popup(frame, frame.area(), &request);
             })
             .unwrap();
         let buf = terminal.backend().buffer();

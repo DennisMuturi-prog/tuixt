@@ -145,8 +145,7 @@ impl Viewport {
     pub fn new(width: usize, height: usize, wrap: bool) -> Self {
         let width = width.max(1);
         let height = height.max(1);
-        let mut window_text = String::new();
-        window_text.reserve(height.saturating_mul(width).min(64 * 1024));
+        let window_text = String::with_capacity(height.saturating_mul(width).min(64 * 1024));
         Self {
             cursor: Cursor::default(),
             width,
@@ -154,7 +153,7 @@ impl Viewport {
             wrap,
             visual_anchor: None,
             window_text,
-            render_lines: Vec::new(),
+            render_lines: Vec::with_capacity(height.saturating_add(2)),
             top_visible_line: TopVisibleLine::default(),
             buffer_start_index: 0,
             no_of_hard_lines_queried: 0,
@@ -169,76 +168,91 @@ impl Viewport {
 
     // ── Pure getters ──────────────────────────────────────────────────────────
 
+    #[inline]
     #[must_use]
-    pub fn cursor_index(&self) -> usize {
+    pub const fn cursor_index(&self) -> usize {
         self.cursor.index
     }
 
+    #[inline]
     #[must_use]
-    pub fn col_hint(&self) -> usize {
+    pub const fn col_hint(&self) -> usize {
         self.cursor.col_hint
     }
 
+    #[inline]
     #[must_use]
-    pub fn width(&self) -> usize {
+    pub const fn width(&self) -> usize {
         self.width
     }
 
+    #[inline]
     #[must_use]
-    pub fn height(&self) -> usize {
+    pub const fn height(&self) -> usize {
         self.height
     }
 
+    #[inline]
     #[must_use]
-    pub fn wrap(&self) -> bool {
+    pub const fn wrap(&self) -> bool {
         self.wrap
     }
 
+    #[inline]
     #[must_use]
-    pub fn visual_anchor(&self) -> Option<usize> {
+    pub const fn visual_anchor(&self) -> Option<usize> {
         self.visual_anchor
     }
 
+    #[inline]
     #[must_use]
-    pub fn row_number(&self) -> usize {
+    pub const fn row_number(&self) -> usize {
         self.row_number
     }
 
+    #[inline]
     #[must_use]
-    pub fn line_column(&self) -> usize {
+    pub const fn line_column(&self) -> usize {
         self.line_column
     }
 
+    #[inline]
     #[must_use]
-    pub fn column_number(&self) -> usize {
+    pub const fn column_number(&self) -> usize {
         self.column_number
     }
 
+    #[inline]
     #[must_use]
-    pub fn start_of_line(&self) -> usize {
+    pub const fn start_of_line(&self) -> usize {
         self.start_of_line
     }
 
+    #[inline]
     #[must_use]
-    pub fn top_visible_line(&self) -> TopVisibleLine {
+    pub const fn top_visible_line(&self) -> TopVisibleLine {
         self.top_visible_line
     }
 
+    #[inline]
     #[must_use]
-    pub fn buffer_start_index(&self) -> usize {
+    pub const fn buffer_start_index(&self) -> usize {
         self.buffer_start_index
     }
 
+    #[inline]
     #[must_use]
-    pub fn no_of_hard_lines_queried(&self) -> usize {
+    pub const fn no_of_hard_lines_queried(&self) -> usize {
         self.no_of_hard_lines_queried
     }
 
+    #[inline]
     #[must_use]
     pub fn window_text(&self) -> &str {
         &self.window_text
     }
 
+    #[inline]
     #[must_use]
     pub fn render_lines(&self) -> &[TextEditorLine] {
         &self.render_lines
@@ -263,6 +277,7 @@ impl Viewport {
             .saturating_add(bytes_before_visible)
     }
 
+    #[inline]
     #[must_use]
     pub fn visible_end_byte(&self) -> usize {
         self.buffer_start_index
@@ -273,14 +288,16 @@ impl Viewport {
     pub fn query_range(&self, start: usize, text_len: usize) -> Range<usize> {
         let start = start.min(text_len);
         let mut end = start;
-        let mut render_lines_crossed = 0;
-        let mut i = self.top_visible_line.pos_into_render_lines;
-        while i < self.render_lines.len() && render_lines_crossed < self.height && end < text_len {
-            end = end
-                .saturating_add(self.render_lines[i].length)
-                .min(text_len);
-            render_lines_crossed += 1;
-            i += 1;
+        for line in self
+            .render_lines
+            .iter()
+            .skip(self.top_visible_line.pos_into_render_lines)
+            .take(self.height)
+        {
+            if end >= text_len {
+                break;
+            }
+            end = end.saturating_add(line.length).min(text_len);
         }
         start..end
     }
@@ -310,7 +327,10 @@ impl Viewport {
                 no_of_hard_lines_passed += 1;
             }
         }
-        self.top_visible_line.hard_line_info.hard_line_no + no_of_hard_lines_passed
+        self.top_visible_line
+            .hard_line_info
+            .hard_line_no
+            .saturating_add(no_of_hard_lines_passed)
     }
 
     #[must_use]
@@ -342,6 +362,7 @@ impl Viewport {
                 < text.len()
     }
 
+    #[inline]
     #[must_use]
     pub fn has_pending_wrap_content(&self) -> bool {
         self.wrap
@@ -508,7 +529,10 @@ impl Viewport {
             },
         };
         self.refresh_window(tree);
-        while self.cursor.index >= self.buffer_start_index + self.window_text.len()
+        while self.cursor.index
+            >= self
+                .buffer_start_index
+                .saturating_add(self.window_text.len())
             && self.has_more_hard_lines(tree)
         {
             let prev_len = self.window_text.len();
@@ -735,7 +759,7 @@ impl Viewport {
         }
         // Fast path directly on `window_text` without allocating a line String.
         let buf_start = self.buffer_start_index;
-        if cursor > buf_start && cursor <= buf_start + self.window_text.len() {
+        if cursor > buf_start && cursor <= buf_start.saturating_add(self.window_text.len()) {
             let rel = cursor - buf_start;
             let bytes = self.window_text.as_bytes();
             let prev = bytes[rel - 1];
@@ -758,12 +782,10 @@ impl Viewport {
         if rel == 0 {
             // Cursor is at the beginning of a line: the preceding grapheme is
             // a newline (including CRLF when present).
-            let bytes = tree.get_bytes_starting_at(cursor - 1);
-            if bytes.starts_with(b"\r\n") {
-                return Some((2, 0));
-            }
-            let bytes_before = tree.get_bytes_starting_at(cursor.saturating_sub(2));
-            if bytes_before.starts_with(b"\r\n") {
+            if cursor >= 2
+                && tree.get_bytes_starting_at(cursor - 1).starts_with(b"\n")
+                && tree.get_bytes_starting_at(cursor - 2).starts_with(b"\r")
+            {
                 return Some((2, 0));
             }
             return Some((1, 0));
@@ -778,7 +800,7 @@ impl Viewport {
     pub fn grapheme_at_cursor_metrics(&self, tree: &PieceTree) -> Option<(usize, usize)> {
         let cursor = self.cursor.index;
         let buf_start = self.buffer_start_index;
-        if cursor >= buf_start && cursor < buf_start + self.window_text.len() {
+        if cursor >= buf_start && cursor < buf_start.saturating_add(self.window_text.len()) {
             let rel = cursor - buf_start;
             let bytes = self.window_text.as_bytes();
             let cur = bytes[rel];

@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     rc::Rc,
     time::Instant,
@@ -588,7 +589,12 @@ impl CompletionSession {
                     had_visible_loading,
                 }
             }
-            _ => CompletionCancelOutcome::Ignored,
+            LspRequestKind::CodeAction
+            | LspRequestKind::CodeActionResolve
+            | LspRequestKind::Formatting
+            | LspRequestKind::ExecuteCommand
+            | LspRequestKind::Definition
+            | LspRequestKind::Hover => CompletionCancelOutcome::Ignored,
         }
     }
 
@@ -686,6 +692,7 @@ impl CompletionSession {
         }
         match serde_json::to_value(item) {
             Ok(params) => CompletionResolvePlan::Request { item_idx, params },
+            // INTENTIONAL: skip resolving completion items that fail JSON serialization.
             Err(_) => CompletionResolvePlan::None,
         }
     }
@@ -755,10 +762,13 @@ impl CompletionSession {
         if matches!(key.code, KeyCode::Enter | KeyCode::Tab) && !is_searching {
             return CompletionDocsKeyOutcome::Accept;
         }
+        // INTENTIONAL: sync doc pane best-effort; handle_embedded_key handles empty/unchanged panes safely.
         let _ = self.sync_doc_pane(doc_lines_cache, width, height);
         let outcome = match self.state {
             CompletionState::Open(ref mut list) => list.doc_pane.handle_embedded_key(&key),
-            _ => return CompletionDocsKeyOutcome::Handled,
+            CompletionState::Closed | CompletionState::Pending { .. } => {
+                return CompletionDocsKeyOutcome::Handled;
+            }
         };
         match outcome {
             PaneKeyOutcome::Handled => CompletionDocsKeyOutcome::Handled,
@@ -807,6 +817,7 @@ impl CompletionSession {
             }
             KeyCode::PageDown | KeyCode::PageUp => {
                 if let Some((width, height)) = self.doc_pane_dims() {
+                    // INTENTIONAL: sync doc pane best-effort before scrolling; scroll_motion is a no-op if empty.
                     let _ = self.sync_doc_pane(doc_lines_cache, width, height);
                     let motion = if key.code == KeyCode::PageDown {
                         Motion::PageDown
@@ -881,8 +892,8 @@ impl CompletionSession {
     ) -> Option<Rect> {
         let popup_rect = self.popup_rect(area, anchor)?;
         let doc_rect = Self::doc_rect(area, popup_rect)?;
-        let inner_width = doc_rect.width.saturating_sub(2).max(1) as usize;
-        let inner_height = doc_rect.height.saturating_sub(2).max(1) as usize;
+        let inner_width = usize::from(doc_rect.width.saturating_sub(2).max(1));
+        let inner_height = usize::from(doc_rect.height.saturating_sub(2).max(1));
         self.sync_doc_pane(doc_lines_cache, inner_width, inner_height)
             .then_some(doc_rect)
     }
@@ -932,11 +943,13 @@ impl CompletionSession {
 
     #[must_use]
     pub(super) fn doc_rect(area: Rect, popup_rect: Rect) -> Option<Rect> {
-        let area_right = area.x + area.width;
-        let area_bottom = area.y + area.height;
-        let space_right = area_right.saturating_sub(popup_rect.x + popup_rect.width);
+        let area_right = area.right();
+        let area_bottom = area.bottom();
+        let popup_right = popup_rect.right();
+        let popup_bottom = popup_rect.bottom();
+        let space_right = area_right.saturating_sub(popup_right);
         let space_left = popup_rect.x.saturating_sub(area.x);
-        let space_below = area_bottom.saturating_sub(popup_rect.y + popup_rect.height);
+        let space_below = area_bottom.saturating_sub(popup_bottom);
         let space_above = popup_rect.y.saturating_sub(area.y);
 
         if space_right >= 28 {
@@ -946,12 +959,7 @@ impl CompletionSession {
                     .height
                     .min(area_bottom.saturating_sub(popup_rect.y)),
             );
-            Some(Rect::new(
-                popup_rect.x + popup_rect.width,
-                popup_rect.y,
-                width,
-                height,
-            ))
+            Some(Rect::new(popup_right, popup_rect.y, width, height))
         } else if space_left >= 28 {
             let width = space_left.min(54);
             let height = (area_bottom.saturating_sub(popup_rect.y)).min(18).max(
@@ -969,7 +977,7 @@ impl CompletionSession {
             let height = space_below.min(10);
             Some(Rect::new(
                 popup_rect.x,
-                popup_rect.y + popup_rect.height,
+                popup_bottom,
                 popup_rect
                     .width
                     .max(36)
@@ -1012,7 +1020,7 @@ impl CompletionSession {
         let border_color = theme::BORDER_FOCUS;
         let prefix_lower = prefix.to_lowercase();
         let visible_count = list.filtered_indices.len().min(POPUP_MAX_VISIBLE);
-        let inner_width = popup_rect.width.saturating_sub(2) as usize;
+        let inner_width = usize::from(popup_rect.width.saturating_sub(2));
         let items: Vec<ListItem> = list
             .filtered_indices
             .iter()
@@ -1068,30 +1076,49 @@ impl CompletionSession {
                 let mut used_width = 5usize;
                 let sanitized_label = App::sanitize_single_line(&item.label);
                 used_width += fast_str_width(&sanitized_label);
-                if !deprecated
-                    && let Some(split_byte) =
-                        prefix_highlight_split_byte(&sanitized_label, &prefix_lower)
-                {
-                    let highlight_fg = if is_selected {
-                        theme::YELLOW
-                    } else {
-                        theme::CYAN
-                    };
-                    spans.push(Span::styled(
-                        sanitized_label[..split_byte].to_string(),
-                        Style::default()
-                            .bg(row_bg)
-                            .fg(highlight_fg)
-                            .add_modifier(Modifier::BOLD),
-                    ));
-                    if split_byte < sanitized_label.len() {
-                        spans.push(Span::styled(
-                            sanitized_label[split_byte..].to_string(),
-                            label_style,
-                        ));
-                    }
+                let highlight_fg = if is_selected {
+                    theme::YELLOW
                 } else {
-                    spans.push(Span::styled(sanitized_label, label_style));
+                    theme::CYAN
+                };
+                match sanitized_label {
+                    Cow::Borrowed(s) => {
+                        if !deprecated
+                            && let Some(split_byte) = prefix_highlight_split_byte(s, &prefix_lower)
+                        {
+                            spans.push(Span::styled(
+                                &s[..split_byte],
+                                Style::default()
+                                    .bg(row_bg)
+                                    .fg(highlight_fg)
+                                    .add_modifier(Modifier::BOLD),
+                            ));
+                            if split_byte < s.len() {
+                                spans.push(Span::styled(&s[split_byte..], label_style));
+                            }
+                        } else {
+                            spans.push(Span::styled(s, label_style));
+                        }
+                    }
+                    Cow::Owned(mut s) => {
+                        if !deprecated
+                            && let Some(split_byte) = prefix_highlight_split_byte(&s, &prefix_lower)
+                        {
+                            let rest = (split_byte < s.len()).then(|| s.split_off(split_byte));
+                            spans.push(Span::styled(
+                                s,
+                                Style::default()
+                                    .bg(row_bg)
+                                    .fg(highlight_fg)
+                                    .add_modifier(Modifier::BOLD),
+                            ));
+                            if let Some(rest) = rest {
+                                spans.push(Span::styled(rest, label_style));
+                            }
+                        } else {
+                            spans.push(Span::styled(s, label_style));
+                        }
+                    }
                 }
 
                 if let Some(ref ld) = item.label_details
@@ -1114,16 +1141,31 @@ impl CompletionSession {
                     if !sanitized_detail.is_empty() {
                         let max_detail_w = inner_width.saturating_sub(used_width + 3).min(28);
                         if max_detail_w >= 4 {
-                            let (shown, shown_w) = sanitized_detail.unicode_truncate(max_detail_w);
+                            let (shown_cow, shown_w): (Cow<'_, str>, usize) = match sanitized_detail
+                            {
+                                Cow::Borrowed(s) => {
+                                    let (shown, w) = s.unicode_truncate(max_detail_w);
+                                    (Cow::Borrowed(shown), w)
+                                }
+                                Cow::Owned(mut s) => {
+                                    let (shown, w) = s.unicode_truncate(max_detail_w);
+                                    let len = shown.len();
+                                    s.truncate(len);
+                                    (Cow::Owned(s), w)
+                                }
+                            };
                             let pad = inner_width.saturating_sub(used_width + shown_w + 1).max(1);
                             let detail_fg = if is_selected {
                                 theme::TEXT_MUTED
                             } else {
                                 theme::TEXT_DIM
                             };
-                            spans.push(Span::styled(" ".repeat(pad), Style::default().bg(row_bg)));
                             spans.push(Span::styled(
-                                shown.to_string(),
+                                super::spaces(pad),
+                                Style::default().bg(row_bg),
+                            ));
+                            spans.push(Span::styled(
+                                shown_cow,
                                 Style::default().bg(row_bg).fg(detail_fg),
                             ));
                         }
@@ -1640,7 +1682,7 @@ fn build_completion_doc_buffer_with_formatted(
     builder.push_line_segments(&[
         (badge, badge_style),
         (" ", Style::default()),
-        (sanitized_label.as_str(), label_style),
+        (sanitized_label.as_ref(), label_style),
     ]);
     if let Some(ref detail) = item.detail {
         let sanitized_detail = App::sanitize_single_line(detail);

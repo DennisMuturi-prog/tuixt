@@ -2,6 +2,7 @@ use std::{
     env,
     error::Error,
     fmt, fs, io,
+    process::ExitCode,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -40,6 +41,47 @@ impl Error for InitFileError {
     }
 }
 
+#[derive(Debug)]
+enum StartupError {
+    InitFile(InitFileError),
+    TerminalSize(io::Error),
+    TerminalTooSmall { width: u16, height: u16 },
+    Runtime(Box<dyn Error>),
+}
+
+impl fmt::Display for StartupError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InitFile(err) => write!(f, "{err}"),
+            Self::TerminalSize(err) => write!(f, "could not find window dimensions: {err}"),
+            Self::TerminalTooSmall { width, height } => write!(
+                f,
+                "terminal too small ({width}x{height}); \
+                 resize to at least {MIN_TERMINAL_SIZE}x{MIN_TERMINAL_SIZE} and start again"
+            ),
+            Self::Runtime(err) => write!(f, "{err}"),
+        }
+    }
+}
+
+impl Error for StartupError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::InitFile(err) => Some(err),
+            Self::TerminalSize(err) => Some(err),
+            Self::TerminalTooSmall { .. } => None,
+            Self::Runtime(err) => Some(err.as_ref()),
+        }
+    }
+}
+
+impl From<InitFileError> for StartupError {
+    fn from(err: InitFileError) -> Self {
+        Self::InitFile(err)
+    }
+}
+
+#[must_use = "dropping TerminalExtrasGuard immediately disables bracketed paste and resets cursor style"]
 struct TerminalExtrasGuard;
 
 impl TerminalExtrasGuard {
@@ -51,6 +93,7 @@ impl TerminalExtrasGuard {
 
 impl Drop for TerminalExtrasGuard {
     fn drop(&mut self) {
+        // INTENTIONAL: terminal teardown is best-effort during exit or unwinding.
         let _ = execute!(
             io::stdout(),
             DisableBracketedPaste,
@@ -59,6 +102,7 @@ impl Drop for TerminalExtrasGuard {
     }
 }
 
+#[must_use = "dropping InputThreadGuard immediately stops and joins the input thread"]
 struct InputThreadGuard {
     stop: Arc<AtomicBool>,
     handle: Option<thread::JoinHandle<()>>,
@@ -71,10 +115,10 @@ impl InputThreadGuard {
         let handle = thread::Builder::new()
             .name("tuixt-input".to_string())
             .spawn(move || {
-                while !thread_stop.load(Ordering::Acquire) {
+                while !thread_stop.load(Ordering::Relaxed) {
                     match event::poll(Duration::from_millis(50)) {
                         Ok(true) => {
-                            if thread_stop.load(Ordering::Acquire) {
+                            if thread_stop.load(Ordering::Relaxed) {
                                 break;
                             }
                             match event::read() {
@@ -84,6 +128,7 @@ impl InputThreadGuard {
                                     }
                                 }
                                 Err(err) => {
+                                    // INTENTIONAL: UI receiver may already be dropped during shutdown.
                                     let _ = tx.send(UIEvent::InputError(err));
                                     break;
                                 }
@@ -91,6 +136,7 @@ impl InputThreadGuard {
                         }
                         Ok(false) => {}
                         Err(err) => {
+                            // INTENTIONAL: UI receiver may already be dropped during shutdown.
                             let _ = tx.send(UIEvent::InputError(err));
                             break;
                         }
@@ -106,8 +152,9 @@ impl InputThreadGuard {
 
 impl Drop for InputThreadGuard {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
+        self.stop.store(true, Ordering::Relaxed);
         if let Some(handle) = self.handle.take() {
+            // INTENTIONAL: ignore input thread panic on teardown so terminal restores cleanly.
             let _ = handle.join();
         }
     }
@@ -134,24 +181,17 @@ fn load_initial_file(file_arg: Option<String>) -> Result<(String, String), InitF
     }
 }
 
-fn main() -> Result<(), Box<dyn Error>> {
+fn run() -> Result<(), StartupError> {
     let file_arg = env::args().nth(1);
     let (file_path, file_contents) = load_initial_file(file_arg)?;
     let received_file = !file_path.is_empty();
-    let (initial_window_width, initial_window_height) = match size() {
-        Ok(dimensions) => dimensions,
-        Err(err) => {
-            eprintln!("error occurred: could not find window dimensions: {err}");
-            return Err(Box::new(err));
-        }
-    };
+    let (initial_window_width, initial_window_height) =
+        size().map_err(StartupError::TerminalSize)?;
     if initial_window_height < MIN_TERMINAL_SIZE || initial_window_width < MIN_TERMINAL_SIZE {
-        let msg = format!(
-            "terminal too small ({initial_window_width}x{initial_window_height}); \
-             resize to at least {MIN_TERMINAL_SIZE}x{MIN_TERMINAL_SIZE} and start again"
-        );
-        eprintln!("{msg}");
-        return Err(msg.into());
+        return Err(StartupError::TerminalTooSmall {
+            width: initial_window_width,
+            height: initial_window_height,
+        });
     }
 
     let (ui_event_tx, ui_event_rx) = mpsc::channel::<UIEvent>();
@@ -177,15 +217,30 @@ fn main() -> Result<(), Box<dyn Error>> {
         let root_uri = root_path.and_then(path_to_uri);
         let tx = lsp_ui_event_tx.clone();
         start_lsp_for_session(session_id, language, root_uri, project_name, move |ev| {
-            let _ = tx.send(UIEvent::Lsp(ev));
+            // INTENTIONAL: UI receiver may already be dropped during shutdown.
+            let _ = tx.send(UIEvent::Lsp(Box::new(ev)));
         })
     });
     ratatui::run(|terminal| -> Result<(), Box<dyn Error>> {
         let _terminal_extras = TerminalExtrasGuard::enter()?;
         let _input_guard = InputThreadGuard::spawn(term_ui_event_tx)?;
         app.run(terminal)
-    })?;
+    })
+    .map_err(StartupError::Runtime)?;
     Ok(())
+}
+
+fn main() -> ExitCode {
+    if let Err(err) = run() {
+        eprintln!("error: {err}");
+        let mut source = err.source();
+        while let Some(cause) = source {
+            eprintln!("  caused by: {cause}");
+            source = cause.source();
+        }
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
 }
 
 #[cfg(test)]
@@ -195,17 +250,32 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::AtomicUsize;
 
-    fn unique_temp_dir(label: &str) -> PathBuf {
-        static COUNTER: AtomicUsize = AtomicUsize::new(0);
-        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = env::temp_dir().join(format!(
-            "tuixt_main_test_{}_{}_{}",
-            std::process::id(),
-            label,
-            id
-        ));
-        fs::create_dir_all(&dir).expect("create temp test dir");
-        dir
+    struct TempTestDir(PathBuf);
+
+    impl TempTestDir {
+        fn new(label: &str) -> Self {
+            static COUNTER: AtomicUsize = AtomicUsize::new(0);
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = env::temp_dir().join(format!(
+                "tuixt_main_test_{}_{}_{}",
+                std::process::id(),
+                label,
+                id
+            ));
+            fs::create_dir_all(&dir).expect("create temp test dir");
+            Self(dir)
+        }
+
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempTestDir {
+        fn drop(&mut self) {
+            // INTENTIONAL: best-effort test directory cleanup.
+            let _ = fs::remove_dir_all(&self.0);
+        }
     }
 
     #[test]
@@ -214,22 +284,20 @@ mod tests {
         assert!(path.is_empty());
         assert!(contents.is_empty());
 
-        let dir = unique_temp_dir("missing");
-        let missing = dir.join("does_not_exist.txt");
+        let dir = TempTestDir::new("missing");
+        let missing = dir.path().join("does_not_exist.txt");
         let missing_str = missing.to_string_lossy().into_owned();
 
         let (path, contents) =
             load_initial_file(Some(missing_str.clone())).expect("missing file should succeed");
         assert_eq!(path, missing_str);
         assert!(contents.is_empty());
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn load_initial_file_reads_existing_utf8_file() {
-        let dir = unique_temp_dir("existing");
-        let file = dir.join("sample.txt");
+        let dir = TempTestDir::new("existing");
+        let file = dir.path().join("sample.txt");
         fs::write(&file, "hello tuixt\n").expect("write sample file");
         let file_str = file.to_string_lossy().into_owned();
 
@@ -237,14 +305,12 @@ mod tests {
             load_initial_file(Some(file_str.clone())).expect("existing file should succeed");
         assert_eq!(path, file_str);
         assert_eq!(contents, "hello tuixt\n");
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn load_initial_file_returns_err_for_directory_without_panicking() {
-        let dir = unique_temp_dir("dir_err");
-        let dir_str = dir.to_string_lossy().into_owned();
+        let dir = TempTestDir::new("dir_err");
+        let dir_str = dir.path().to_string_lossy().into_owned();
 
         let err = load_initial_file(Some(dir_str.clone()))
             .expect_err("opening a directory should return Err");
@@ -256,14 +322,12 @@ mod tests {
             err.source().is_some(),
             "error should expose underlying io::Error"
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn load_initial_file_returns_err_for_invalid_utf8_without_panicking() {
-        let dir = unique_temp_dir("invalid_utf8");
-        let file = dir.join("binary.bin");
+        let dir = TempTestDir::new("invalid_utf8");
+        let file = dir.path().join("binary.bin");
         fs::write(&file, [0xff, 0xfe, 0xfd]).expect("write invalid utf8 bytes");
         let file_str = file.to_string_lossy().into_owned();
 
@@ -273,8 +337,6 @@ mod tests {
             err.to_string().contains(&file_str),
             "error should mention target path: {err}"
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

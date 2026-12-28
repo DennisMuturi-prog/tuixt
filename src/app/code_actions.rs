@@ -59,7 +59,7 @@ pub(super) enum CodeActionResolveOutcome {
 #[derive(Debug)]
 pub(super) enum CodeActionSelection {
     ExecuteAction(Box<CodeAction>),
-    ExecuteCommand(Command),
+    ExecuteCommand(Box<Command>),
     Resolve(Box<CodeAction>),
     Disabled(String),
     StaleVersion,
@@ -291,7 +291,7 @@ impl CodeActionMenu {
             return CodeActionSelection::Disabled(format!("Action disabled: {reason}"));
         }
         match action {
-            CodeActionResponse::Command(cmd) => CodeActionSelection::ExecuteCommand(cmd),
+            CodeActionResponse::Command(cmd) => CodeActionSelection::ExecuteCommand(Box::new(cmd)),
             CodeActionResponse::CodeAction(ca) => {
                 if ca.edit.is_none() && ca.command.is_none() && ca.data.is_some() {
                     CodeActionSelection::Resolve(Box::new(ca))
@@ -511,7 +511,7 @@ fn draw_list_popup(frame: &mut Frame, area: Rect, list: &CodeActionList) {
         .map(|(idx, action)| {
             let is_selected = idx == list.selected;
             let disabled = code_action_disabled_reason(action);
-            let mut spans = Vec::new();
+            let mut spans = Vec::with_capacity(4);
             let row_bg = if is_selected {
                 theme::SELECTION_BG
             } else {
@@ -529,13 +529,13 @@ fn draw_list_popup(frame: &mut Frame, area: Rect, list: &CodeActionList) {
                     } else {
                         theme::CYAN
                     };
-                    spans.push(Span::styled(
-                        format!("[{kind}] "),
-                        Style::default()
-                            .fg(kind_color)
-                            .bg(row_bg)
-                            .add_modifier(Modifier::BOLD),
-                    ));
+                    let kind_style = Style::default()
+                        .fg(kind_color)
+                        .bg(row_bg)
+                        .add_modifier(Modifier::BOLD);
+                    spans.push(Span::styled("[", kind_style));
+                    spans.push(Span::styled(kind, kind_style));
+                    spans.push(Span::styled("] ", kind_style));
                 }
             }
             let title_style = if disabled.is_some() {
@@ -560,10 +560,10 @@ fn draw_list_popup(frame: &mut Frame, area: Rect, list: &CodeActionList) {
             }
             if let Some(reason) = disabled {
                 let reason = App::sanitize_single_line(reason);
-                spans.push(Span::styled(
-                    format!(" (disabled: {reason})"),
-                    Style::default().fg(theme::TEXT_DIM).bg(row_bg),
-                ));
+                let disabled_style = Style::default().fg(theme::TEXT_DIM).bg(row_bg);
+                spans.push(Span::styled(" (disabled: ", disabled_style));
+                spans.push(Span::styled(reason, disabled_style));
+                spans.push(Span::styled(")", disabled_style));
             }
             let row_style = Style::default().bg(row_bg).fg(if is_selected {
                 theme::TEXT_BRIGHT

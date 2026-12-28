@@ -439,7 +439,7 @@ fn lsp_diagnostics_filtering_counts_and_current_line() {
 
     // Diagnostics for a different file are ignored
     app.handle_lsp_diagnostics(
-        other_uri,
+        &other_uri,
         None,
         vec![make_diag(0, 0, 2, DiagnosticSeverity::Error, "wrong file")],
     );
@@ -448,7 +448,7 @@ fn lsp_diagnostics_filtering_counts_and_current_line() {
     // Stale version diagnostics are ignored
     app.active_document_mut().lsp.set_version_for_test(3);
     app.handle_lsp_diagnostics(
-        doc_uri.clone(),
+        &doc_uri,
         Some(2),
         vec![make_diag(0, 0, 2, DiagnosticSeverity::Error, "stale")],
     );
@@ -456,7 +456,7 @@ fn lsp_diagnostics_filtering_counts_and_current_line() {
 
     // Matching version diagnostics are stored, sorted, counted, and shown on cursor line
     app.handle_lsp_diagnostics(
-        doc_uri,
+        &doc_uri,
         Some(3),
         vec![
             make_diag(2, 8, 9, DiagnosticSeverity::Warning, "unused variable `y`"),
@@ -497,7 +497,7 @@ fn lsp_diagnostics_navigation_and_rendering() {
     let mut app = make_test_app("fn main() {\n    let a = ;\n    let b = ;\n}\n");
     let doc_uri = app.active_document().lsp.uri().cloned().unwrap();
     app.handle_lsp_diagnostics(
-        doc_uri,
+        &doc_uri,
         None,
         vec![
             make_diag(1, 12, 13, DiagnosticSeverity::Error, "err 1"),
@@ -559,7 +559,7 @@ fn leader_key_triggers_code_actions_and_formatting_and_cancels() {
     // Place a diagnostic on line 1 and move cursor there
     let doc_uri = app.active_document().lsp.uri().cloned().unwrap();
     app.handle_lsp_diagnostics(
-        doc_uri,
+        &doc_uri,
         None,
         vec![make_diag(
             1,
@@ -903,7 +903,7 @@ fn formatting_applies_edits_preserves_cursor_undoes_and_discards_stale() {
     press_key(&mut app, KeyCode::Char('f'));
     let _ = lsp_rx.try_recv().unwrap();
 
-    app.handle_lsp_formatting_edits(vec![TextEdit::new(
+    app.handle_lsp_formatting_edits(&[TextEdit::new(
         LspRange::new(LspPosition::new(0, 0), LspPosition::new(2, 0)),
         formatted.to_string(),
     )]);
@@ -935,7 +935,7 @@ fn formatting_applies_edits_preserves_cursor_undoes_and_discards_stale() {
     press_key(&mut app, KeyCode::Char('l'));
     press_key(&mut app, KeyCode::Char('f'));
     let _ = lsp_rx.try_recv().unwrap();
-    app.handle_lsp_formatting_edits(vec![]);
+    app.handle_lsp_formatting_edits(&[]);
     assert_eq!(
         app.active_document()
             .lsp_status_message
@@ -950,7 +950,7 @@ fn formatting_applies_edits_preserves_cursor_undoes_and_discards_stale() {
     press_key(&mut app, KeyCode::Char('f'));
     let _ = lsp_rx.try_recv().unwrap();
     app.insert(0, "// edit\n");
-    app.handle_lsp_formatting_edits(vec![TextEdit::new(
+    app.handle_lsp_formatting_edits(&[TextEdit::new(
         LspRange::new(LspPosition::new(0, 0), LspPosition::new(5, 0)),
         "stale".to_string(),
     )]);
@@ -1272,7 +1272,7 @@ fn zero_width_diagnostic_on_multibyte_char_snaps_to_char_boundary() {
     let mut app = App::with_viewport("🦀ok", 20, 10, false, "test.rs".to_string(), rx);
     let uri = app.active_document().lsp.uri().cloned().unwrap();
     app.handle_lsp_diagnostics(
-        uri,
+        &uri,
         None,
         vec![Diagnostic {
             range: LspRange::new(LspPosition::new(0, 0), LspPosition::new(0, 0)),
@@ -1297,7 +1297,15 @@ fn zero_width_diagnostic_on_multibyte_char_snaps_to_char_boundary() {
 
 #[test]
 fn move_down_scrolled_near_eof_does_not_panic() {
-    let content: String = (0..25).map(|i| format!("line{i}\n")).collect();
+    let content = {
+        use std::fmt::Write as _;
+        let mut s = String::with_capacity(25 * 7);
+        for i in 0..25 {
+            // INTENTIONAL: writing to String is infallible.
+            let _ = writeln!(s, "line{i}");
+        }
+        s
+    };
     let (_tx, rx) = mpsc::channel();
     let mut app = App::with_viewport(&content, 40, 10, false, "test.txt".to_string(), rx);
     // Simulate scrolled viewport where remaining render_lines < window_height.
@@ -1385,19 +1393,19 @@ fn stale_lsp_completion_and_failure_events_are_ignored() {
         label: "stale".to_string(),
         ..Default::default()
     }];
-    app.process_ui_event(UIEvent::Lsp(LspEvent::Completions {
+    app.process_ui_event(UIEvent::Lsp(Box::new(LspEvent::Completions {
         token: 9,
         items: stale_items,
         is_incomplete: false,
-    }))
+    })))
     .unwrap();
     assert!(app.active_document().completion.is_pending());
 
-    app.process_ui_event(UIEvent::Lsp(LspEvent::RequestFailed {
+    app.process_ui_event(UIEvent::Lsp(Box::new(LspEvent::RequestFailed {
         token: 9,
         kind: LspRequestKind::Completion,
         message: "old failure".to_string(),
-    }))
+    })))
     .unwrap();
     assert!(app.active_document().completion.is_pending());
     assert!(app.active_document().lsp_status_message.is_none());
@@ -1412,11 +1420,11 @@ fn stale_lsp_completion_and_failure_events_are_ignored() {
             ..Default::default()
         },
     ];
-    app.process_ui_event(UIEvent::Lsp(LspEvent::Completions {
+    app.process_ui_event(UIEvent::Lsp(Box::new(LspEvent::Completions {
         token: 10,
         items: fresh_items,
         is_incomplete: false,
-    }))
+    })))
     .unwrap();
     assert!(app.active_document().completion.is_open());
     assert_eq!(
@@ -1478,7 +1486,7 @@ fn completion_refresh_preserves_selection_and_does_not_mix_resolved_items() {
         .set_resolved_indices_for_test(HashSet::from([1]));
     app.lsp
         .insert_pending_request_for_test(LspRequestKind::Completion, 21);
-    app.process_ui_event(UIEvent::Lsp(LspEvent::Completions {
+    app.process_ui_event(UIEvent::Lsp(Box::new(LspEvent::Completions {
         token: 21,
         items: vec![
             CompletionItem {
@@ -1489,7 +1497,7 @@ fn completion_refresh_preserves_selection_and_does_not_mix_resolved_items() {
             overloaded_a,
         ],
         is_incomplete: false,
-    }))
+    })))
     .unwrap();
     assert!(app.active_document().completion.is_open());
     assert_eq!(app.active_document().completion.selected_index(), Some(2));
@@ -2107,7 +2115,7 @@ fn goto_definition_and_hover_requests_and_handlers() {
 
     // A same-file definition moves the cursor to the target range start.
     let doc_uri = app.active_document().lsp.uri().cloned().unwrap();
-    app.handle_lsp_definition(vec![Location::new(
+    app.handle_lsp_definition(&[Location::new(
         doc_uri,
         LspRange::new(LspPosition::new(0, 3), LspPosition::new(0, 6)),
     )]);
@@ -2115,7 +2123,7 @@ fn goto_definition_and_hover_requests_and_handlers() {
     assert!(app.active_document().lsp_status_message.is_none());
 
     // An empty result reports that no definition was found.
-    app.handle_lsp_definition(Vec::new());
+    app.handle_lsp_definition(&[]);
     assert_eq!(
         app.active_document()
             .lsp_status_message
@@ -2236,7 +2244,7 @@ fn goto_definition_opens_other_file_in_tab_and_jumps() {
     app.set_fs(mem);
     app.active_document_mut().compute_line_starts_with_no_wrap();
     let second_uri = file_path_to_uri(second).unwrap();
-    app.handle_lsp_definition(vec![Location::new(
+    app.handle_lsp_definition(&[Location::new(
         second_uri,
         LspRange::new(LspPosition::new(1, 3), LspPosition::new(1, 9)),
     )]);

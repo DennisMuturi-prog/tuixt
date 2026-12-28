@@ -37,12 +37,16 @@ pub trait WorkspaceFs {
     /// Resolves symlinks and relative segments to an absolute canonical path.
     fn canonicalize(&self, path: &Path) -> io::Result<PathBuf>;
     /// Returns `true` if `path` (following symlinks) exists and is a directory.
+    #[must_use]
     fn is_dir(&self, path: &Path) -> bool;
     /// Returns `true` if `path` (following symlinks) exists and is a regular file.
+    #[must_use]
     fn is_file(&self, path: &Path) -> bool;
     /// Returns `true` if `path` (following symlinks) exists as a directory or regular file.
+    #[must_use]
     fn exists(&self, path: &Path) -> bool;
     /// Returns `true` if a filesystem entry (including a dangling symlink) exists at `path`.
+    #[must_use]
     fn symlink_exists(&self, path: &Path) -> bool;
     /// Lists the immediate entries of directory `dir`.
     fn read_dir(&self, dir: &Path) -> io::Result<Vec<DirEntryInfo>>;
@@ -170,16 +174,17 @@ impl WorkspaceFs for RealFs {
             let mut file = opts.open(&tmp_path)?;
             file.write_all(content.as_bytes())?;
             file.flush()?;
-            if let Some(ref perms) = existing_perms {
+            if let Some(perms) = existing_perms {
                 // Apply exact permissions (unaffected by process umask, preserving +x etc.)
                 // before atomically renaming into place.
-                file.set_permissions(perms.clone())?;
+                file.set_permissions(perms)?;
             }
             drop(file);
             fs::rename(&tmp_path, &write_target)
         })();
 
         if let Err(err) = write_result {
+            // INTENTIONAL: best-effort temp cleanup while preserving the primary write error.
             let _ = fs::remove_file(&tmp_path);
             return Err(err);
         }

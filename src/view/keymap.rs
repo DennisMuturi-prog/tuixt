@@ -47,6 +47,7 @@ pub enum SearchInputOutcome {
 }
 
 impl SearchInput {
+    #[must_use]
     pub fn new(forward: bool) -> Self {
         Self {
             forward,
@@ -61,7 +62,7 @@ impl SearchInput {
             KeyCode::Esc => SearchInputOutcome::Cancel,
             KeyCode::Enter => SearchInputOutcome::Submit {
                 forward: self.forward,
-                query: self.query.clone(),
+                query: std::mem::take(&mut self.query),
             },
             KeyCode::Backspace => {
                 self.query.pop();
@@ -157,7 +158,7 @@ impl NormalKeyParser {
             if ch == '0' && self.count.is_none() {
                 return NormalAction::Motion(Motion::LineStart, 1);
             }
-            self.push_digit(ch.to_digit(10).unwrap_or(0) as usize);
+            self.push_digit(usize::from((ch as u8) - b'0'));
             return NormalAction::Pending;
         }
 

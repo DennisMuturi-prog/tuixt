@@ -1,3 +1,7 @@
+//! `tuixt` is a terminal text editor library and application built on `ratatui`
+//! and `crossterm`, featuring a piece-tree buffer, tree-sitter syntax
+//! highlighting, file explorer, tabbed editing, and LSP integration.
+
 pub mod app;
 pub mod buffer;
 pub mod fs;

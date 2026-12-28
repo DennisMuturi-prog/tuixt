@@ -27,13 +27,15 @@ pub struct RenderLine {
 }
 
 impl RenderLine {
+    #[inline]
     #[must_use]
-    pub fn content_end(&self) -> usize {
-        self.start + self.content_len
+    pub const fn content_end(&self) -> usize {
+        self.start.saturating_add(self.content_len)
     }
 
+    #[inline]
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.content_len == 0
     }
 }
@@ -53,6 +55,9 @@ impl LineLayout {
         let logical_lines = text.line_count().max(1);
         let mut lines = Vec::with_capacity(logical_lines);
         let mut content = String::new();
+        let options = Options::new(width)
+            .wrap_algorithm(WrapAlgorithm::FirstFit)
+            .preserve_trailing_space(true);
 
         for logical_line in 0..logical_lines {
             let start = text.line_start(logical_line);
@@ -88,15 +93,9 @@ impl LineLayout {
                 continue;
             }
 
-            let options = Options::new(width)
-                .wrap_algorithm(WrapAlgorithm::FirstFit)
-                .preserve_trailing_space(true);
-            let pieces: Vec<(usize, usize)> = textwrap_wrap(&content, &options)
-                .into_iter()
-                .map(|piece| (piece.len(), fast_str_width(&piece)))
-                .collect();
-            let covered_bytes: usize = pieces.iter().map(|(len, _)| *len).sum();
-            if pieces.len() <= 1 || covered_bytes != content.len() {
+            let wrapped = textwrap_wrap(&content, &options);
+            let covered_bytes: usize = wrapped.iter().map(|piece| piece.len()).sum();
+            if wrapped.len() <= 1 || covered_bytes != content.len() {
                 lines.push(RenderLine {
                     start,
                     content_len: content.len(),
@@ -108,25 +107,27 @@ impl LineLayout {
                 continue;
             }
 
-            let total = pieces.len();
+            let total = wrapped.len();
             let mut offset = 0usize;
-            for (idx, (len, piece_width)) in pieces.iter().enumerate() {
+            for (idx, piece) in wrapped.iter().enumerate() {
+                let len = piece.len();
+                let is_last = idx + 1 == total;
                 let kind = if idx == 0 {
                     RenderLineKind::Start
-                } else if idx + 1 == total {
+                } else if is_last {
                     RenderLineKind::End
                 } else {
                     RenderLineKind::Between
                 };
                 lines.push(RenderLine {
-                    start: start + offset,
-                    content_len: *len,
-                    ending_len: if idx + 1 == total { ending_len } else { 0 },
-                    width: *piece_width,
+                    start: start.saturating_add(offset),
+                    content_len: len,
+                    ending_len: if is_last { ending_len } else { 0 },
+                    width: fast_str_width(piece),
                     kind,
                     logical_line,
                 });
-                offset += *len;
+                offset = offset.saturating_add(len);
             }
         }
 
@@ -167,7 +168,7 @@ impl LineLayout {
 
     #[must_use]
     pub fn render_line_content(&self, text: &dyn TextSource, line: &RenderLine) -> String {
-        let mut out = String::new();
+        let mut out = String::with_capacity(line.content_len);
         text.copy_range(line.start, line.content_end(), &mut out);
         out
     }

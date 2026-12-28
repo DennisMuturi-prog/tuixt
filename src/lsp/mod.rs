@@ -62,13 +62,21 @@ const LSP_REQUEST_CANCELLED: i32 = -32800;
 /// Categories of outgoing LSP requests tracked for cancellation and response correlation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LspRequestKind {
+    /// `textDocument/completion` request.
     Completion,
+    /// `completionItem/resolve` request.
     CompletionResolve,
+    /// `textDocument/codeAction` request.
     CodeAction,
+    /// `codeAction/resolve` request.
     CodeActionResolve,
+    /// `textDocument/formatting` request.
     Formatting,
+    /// `workspace/executeCommand` request.
     ExecuteCommand,
+    /// `textDocument/definition` request.
     Definition,
+    /// `textDocument/hover` request.
     Hover,
 }
 
@@ -94,31 +102,49 @@ impl LspRequestKind {
 /// Commands sent from the editor to the LSP writer thread.
 #[derive(Debug)]
 pub enum ToLspMessage {
+    /// Send a JSON-RPC request correlated by `kind` and `token`.
     Request {
+        /// LSP method name.
         method: String,
+        /// Serialized JSON-RPC request parameters.
         params: serde_json::Value,
+        /// Request category used for cancellation and response dispatch.
         kind: LspRequestKind,
+        /// Caller-supplied token echoed back on the corresponding event.
         token: u64,
     },
+    /// Cancel any in-flight request of the given kind.
     Cancel(LspRequestKind),
+    /// Send a response to a server-initiated request.
     Response(Response),
+    /// Send a one-way notification to the server.
     Notification(Notification),
+    /// Initiate graceful LSP shutdown and exit the writer loop.
     Shutdown,
 }
 
 /// Work-done progress notification state emitted by the server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LspProgressKind {
+    /// Start of a progress task.
     Begin {
+        /// Human-readable task title.
         title: String,
+        /// Optional initial status message.
         message: Option<String>,
+        /// Optional completion percentage (`0..=100`).
         percentage: Option<u32>,
     },
+    /// Incremental progress update.
     Report {
+        /// Optional updated status message.
         message: Option<String>,
+        /// Optional completion percentage (`0..=100`).
         percentage: Option<u32>,
     },
+    /// Completion of a progress task.
     End {
+        /// Optional final status message.
         message: Option<String>,
     },
 }
@@ -126,75 +152,131 @@ pub enum LspProgressKind {
 /// Events emitted by an LSP session toward its caller.
 #[derive(Debug)]
 pub enum LspEvent {
+    /// Handshake completed and the session is ready for requests.
     Initialized {
+        /// Session identifier supplied when starting the LSP.
         session_id: u64,
+        /// Channel sender for outgoing messages to the writer thread.
         sender: Sender<ToLspMessage>,
+        /// Capabilities advertised by the server.
         server_capabilities: Box<ServerCapabilities>,
+        /// Optional server name and version metadata.
         server_info: Option<ServerInfo>,
     },
+    /// Startup, connection, or background thread failed.
     SetupFailed {
+        /// Session identifier supplied when starting the LSP.
         session_id: u64,
+        /// Human-readable failure description.
         message: String,
     },
+    /// Log or showMessage notification from the server or stderr.
     Log {
+        /// Session identifier supplied when starting the LSP.
         session_id: u64,
+        /// Log message text.
         message: String,
+        /// LSP message severity.
         severity: MessageType,
     },
+    /// Server-initiated `window/showMessageRequest` awaiting a user response.
     ShowMessageRequest {
+        /// Session identifier supplied when starting the LSP.
         session_id: u64,
+        /// JSON-RPC request ID to reply to.
         id: RequestId,
+        /// Prompt message shown to the user.
         message: String,
+        /// LSP message severity.
         severity: MessageType,
+        /// Optional selectable action items.
         actions: Option<Vec<MessageActionItem>>,
     },
+    /// Work-done progress update from the server.
     Progress {
+        /// Session identifier supplied when starting the LSP.
         session_id: u64,
+        /// Progress token identifying the task.
         token: ProgressToken,
+        /// Progress lifecycle payload.
         kind: LspProgressKind,
     },
+    /// Diagnostics published for a document URI.
     Diagnostics {
+        /// Session identifier supplied when starting the LSP.
         session_id: u64,
+        /// Document URI.
         uri: Uri,
+        /// Optional document version associated with the diagnostics.
         version: Option<i32>,
+        /// Diagnostic entries for the document.
         diagnostics: Vec<Diagnostic>,
     },
+    /// Response to a completion request.
     Completions {
+        /// Request token echoed from [`ToLspMessage::Request`].
         token: u64,
+        /// Returned completion items.
         items: Vec<CompletionItem>,
+        /// Whether more items may be available on further typing.
         is_incomplete: bool,
     },
+    /// Response to a `completionItem/resolve` request.
     CompletionItemResolved {
+        /// Request token echoed from [`ToLspMessage::Request`].
         token: u64,
+        /// Resolved completion item.
         item: Box<CompletionItem>,
     },
+    /// Response to a `textDocument/codeAction` request.
     CodeActions {
+        /// Request token echoed from [`ToLspMessage::Request`].
         token: u64,
+        /// Returned code actions or commands.
         actions: Vec<CodeActionResponse>,
     },
+    /// Response to a `codeAction/resolve` request.
     CodeActionResolved {
+        /// Request token echoed from [`ToLspMessage::Request`].
         token: u64,
+        /// Resolved code action.
         action: Box<CodeAction>,
     },
+    /// Response to a `textDocument/formatting` request.
     FormattingEdits {
+        /// Request token echoed from [`ToLspMessage::Request`].
         token: u64,
+        /// Text edits returned by the formatter.
         edits: Vec<TextEdit>,
     },
+    /// Response to a `textDocument/definition` request.
     Definition {
+        /// Request token echoed from [`ToLspMessage::Request`].
         token: u64,
+        /// Resolved definition locations.
         locations: Vec<Location>,
     },
+    /// Response to a `textDocument/hover` request.
     Hover {
+        /// Request token echoed from [`ToLspMessage::Request`].
         token: u64,
+        /// Optional hover payload.
         hover: Option<Hover>,
     },
+    /// Request was cancelled by the server or superseded locally.
     RequestCancelled {
+        /// Request token echoed from [`ToLspMessage::Request`].
         token: u64,
+        /// Category of the cancelled request.
         kind: LspRequestKind,
     },
+    /// Request failed with a JSON-RPC or decode error.
     RequestFailed {
+        /// Request token echoed from [`ToLspMessage::Request`].
         token: u64,
+        /// Category of the failed request.
         kind: LspRequestKind,
+        /// Human-readable error message.
         message: String,
     },
 }
@@ -212,9 +294,13 @@ pub trait LspChildControl: Send + Sync {
 
 /// Transport-provided bidirectional byte streams and lifecycle hook.
 pub struct LspConnectionIo {
+    /// Outgoing byte stream to the language server's stdin.
     pub writer: Box<dyn Write + Send>,
+    /// Incoming byte stream from the language server's stdout.
     pub reader: Box<dyn Read + Send>,
+    /// Optional stderr stream forwarded as log events.
     pub stderr: Option<Box<dyn Read + Send>>,
+    /// Lifecycle handle used to signal and reap the server process.
     pub child_control: Arc<dyn LspChildControl>,
 }
 
@@ -243,17 +329,56 @@ impl LspChildControl for NoopChildControl {
     fn cleanup(&self) {}
 }
 
+#[cfg(unix)]
+fn isolate_process_group(cmd: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    let setup = || {
+        // SAFETY: `setpgid(0, 0)` has no memory-safety preconditions and is
+        // async-signal-safe per POSIX.
+        if unsafe { libc::setpgid(0, 0) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    };
+    // SAFETY: `setup` only invokes `libc::setpgid(0, 0)` and
+    // `io::Error::last_os_error()` (reads errno without allocating or locking),
+    // both async-signal-safe between `fork` and `exec`.
+    unsafe {
+        cmd.pre_exec(setup);
+    }
+}
+
+struct SpawnedIsolatedChild {
+    stdin: Option<std::process::ChildStdin>,
+    stdout: Option<std::process::ChildStdout>,
+    stderr: Option<std::process::ChildStderr>,
+    control: ProcessChildControl,
+}
+
 struct ProcessChildControl {
     // Holds the unreaped child process so only one caller can signal or take it
     // for reaping, preventing a recycled PGID from being signaled.
+    // INVARIANT: on Unix, `child` was spawned via `spawn_isolated` so it leads
+    // its own process group (`pgid == child.id()`).
     child: Mutex<Option<Child>>,
 }
 
 impl ProcessChildControl {
-    fn new(child: Child) -> Self {
-        Self {
-            child: Mutex::new(Some(child)),
-        }
+    fn spawn_isolated(cmd: &mut Command) -> io::Result<SpawnedIsolatedChild> {
+        #[cfg(unix)]
+        isolate_process_group(cmd);
+        let mut child = cmd.spawn()?;
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        Ok(SpawnedIsolatedChild {
+            stdin,
+            stdout,
+            stderr,
+            control: Self {
+                child: Mutex::new(Some(child)),
+            },
+        })
     }
 }
 
@@ -267,10 +392,14 @@ impl LspChildControl for ProcessChildControl {
     }
 
     fn cleanup(&self) {
-        let deadline = Instant::now() + CHILD_CLEANUP_TIMEOUT;
+        let deadline = Instant::now().checked_add(CHILD_CLEANUP_TIMEOUT);
         loop {
             let child_to_kill = {
-                let mut guard = self.child.lock().expect("LSP child lock poisoned");
+                // Recover poisoned lock so child reaping always completes during teardown.
+                let mut guard = self
+                    .child
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let Some(child) = guard.as_mut() else {
                     return;
                 };
@@ -279,7 +408,7 @@ impl LspChildControl for ProcessChildControl {
                         *guard = None;
                         return;
                     }
-                    Ok(None) if Instant::now() < deadline => None,
+                    Ok(None) if deadline.is_some_and(|d| Instant::now() < d) => None,
                     Ok(None) | Err(_) => guard.take(),
                 }
             };
@@ -302,39 +431,20 @@ impl LspTransport for ProcessTransport {
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            // SAFETY: `setpgid(0, 0)` is async-signal-safe and places the spawned
-            // LSP server into its own process group so grandchildren can be killed
-            // together on shutdown.
-            unsafe {
-                cmd.pre_exec(|| {
-                    if libc::setpgid(0, 0) != 0 {
-                        return Err(io::Error::last_os_error());
-                    }
-                    Ok(())
-                });
-            }
-        }
-        let mut child = cmd.spawn().map_err(|err| err.to_string())?;
-        let stdin = child
+        let spawned =
+            ProcessChildControl::spawn_isolated(&mut cmd).map_err(|err| err.to_string())?;
+        let stdin = spawned
             .stdin
-            .take()
-            .expect("stdin configured as Stdio::piped()");
-        let stdout = child
+            .expect("BUG: stdin configured as Stdio::piped()");
+        let stdout = spawned
             .stdout
-            .take()
-            .expect("stdout configured as Stdio::piped()");
-        let stderr = child
-            .stderr
-            .take()
-            .map(|s| Box::new(s) as Box<dyn Read + Send>);
+            .expect("BUG: stdout configured as Stdio::piped()");
+        let stderr = spawned.stderr.map(|s| Box::new(s) as Box<dyn Read + Send>);
         Ok(LspConnectionIo {
             writer: Box::new(stdin),
             reader: Box::new(stdout),
             stderr,
-            child_control: Arc::new(ProcessChildControl::new(child)),
+            child_control: Arc::new(spawned.control),
         })
     }
 }
@@ -369,6 +479,7 @@ impl Write for PipeWriter {
             return Err(io::Error::new(io::ErrorKind::BrokenPipe, "pipe closed"));
         }
         state.buf.extend(buf);
+        drop(state);
         cvar.notify_all();
         Ok(buf.len())
     }
@@ -404,6 +515,7 @@ impl Read for PipeReader {
         for slot in &mut buf[..n] {
             *slot = state.buf.pop_front().expect("checked non-empty");
         }
+        drop(state);
         Ok(n)
     }
 }
@@ -495,10 +607,11 @@ impl LspLifecycle {
     }
 
     fn cleanup_child(&self) {
+        // Recover poisoned lock so child cleanup always runs during teardown.
         let control = self
             .child_control
             .lock()
-            .expect("LSP child control lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         control.cleanup();
     }
@@ -525,21 +638,24 @@ fn send_sigkill_only(child: &mut Child) {
             && pgid > 0
         {
             // SAFETY: `child` has not been reaped yet and was placed in its own
-            // process group via `setpgid(0, 0)` in `ProcessTransport::connect`.
+            // process group via `ProcessChildControl::spawn_isolated` (`setpgid(0, 0)`).
             unsafe {
                 libc::killpg(pgid, libc::SIGKILL);
             }
         }
     }
+    // INTENTIONAL: best-effort kill; process may have already exited.
     let _ = child.kill();
 }
 
 fn force_kill_child(child: &mut Child) {
     send_sigkill_only(child);
+    // INTENTIONAL: best-effort reap during force termination; exit status is irrelevant.
     let _ = child.wait();
 }
 
 /// Owns the background threads and lifecycle of one LSP session.
+#[must_use = "dropping LspHandle immediately force-kills the LSP server"]
 pub struct LspHandle {
     lifecycle: Arc<LspLifecycle>,
     join_handle: Option<JoinHandle<()>>,
@@ -557,7 +673,6 @@ impl std::fmt::Debug for LspHandle {
 
 impl LspHandle {
     /// Creates an already-finished handle without spawning any threads (for tests).
-    #[must_use]
     pub fn noop(session_id: u64) -> Self {
         let lifecycle = Arc::new(LspLifecycle::with_session(session_id));
         lifecycle.mark_finished();
@@ -581,28 +696,31 @@ impl LspHandle {
         self.shut_down = true;
         self.lifecycle
             .shutdown_requested
-            .store(true, Ordering::Release);
+            .store(true, Ordering::Relaxed);
 
         let sent_shutdown = {
+            // Recover poisoned lock so shutdown never panics during teardown.
             let guard = self
                 .lifecycle
                 .to_lsp_tx
                 .lock()
-                .expect("LSP lifecycle lock poisoned");
-            if let Some(tx) = guard.as_ref() {
-                tx.send(ToLspMessage::Shutdown).is_ok()
-            } else {
-                false
-            }
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard
+                .as_ref()
+                .is_some_and(|tx| tx.send(ToLspMessage::Shutdown).is_ok())
         };
 
         let mut finished = if sent_shutdown {
             let (lock, cvar) = &self.lifecycle.finished;
-            let guard = lock.lock().expect("LSP finished lock poisoned");
-            let wait_result = cvar
-                .wait_timeout_while(guard, HANDLE_SHUTDOWN_TIMEOUT, |done| !*done)
-                .expect("LSP finished lock poisoned");
-            *wait_result.0
+            *cvar
+                .wait_timeout_while(
+                    lock.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                    HANDLE_SHUTDOWN_TIMEOUT,
+                    |done| !*done,
+                )
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0
         } else {
             false
         };
@@ -611,16 +729,21 @@ impl LspHandle {
             self.lifecycle.signal_kill_nonblocking();
             self.lifecycle.cleanup_child();
             let (lock, cvar) = &self.lifecycle.finished;
-            let guard = lock.lock().expect("LSP finished lock poisoned");
-            let wait_result = cvar
-                .wait_timeout_while(guard, POST_KILL_WAIT_TIMEOUT, |done| !*done)
-                .expect("LSP finished lock poisoned");
-            finished = *wait_result.0;
+            finished = *cvar
+                .wait_timeout_while(
+                    lock.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                    POST_KILL_WAIT_TIMEOUT,
+                    |done| !*done,
+                )
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0;
         }
 
         if let Some(handle) = self.join_handle.take()
             && finished
         {
+            // INTENTIONAL: background thread panics are reported via SetupFailed; do not propagate on shutdown.
             let _ = handle.join();
         }
     }
@@ -634,11 +757,12 @@ impl Drop for LspHandle {
         self.shut_down = true;
         self.lifecycle
             .shutdown_requested
-            .store(true, Ordering::Release);
+            .store(true, Ordering::Relaxed);
         self.lifecycle.signal_kill_nonblocking();
     }
 }
 
+#[must_use = "dropping FinishGuard immediately marks the LSP session finished"]
 struct FinishGuard(Arc<LspLifecycle>);
 
 impl Drop for FinishGuard {
@@ -655,7 +779,7 @@ pub fn start_lsp_for_session(
     session_id: u64,
     language: Language,
     root_uri: Option<Uri>,
-    project_name: String,
+    project_name: impl Into<String>,
     event_sink: impl Fn(LspEvent) + Send + Sync + 'static,
 ) -> LspHandle {
     start_lsp_with_transport(
@@ -673,26 +797,41 @@ pub fn start_lsp_with_transport(
     session_id: u64,
     language: Language,
     root_uri: Option<Uri>,
-    project_name: String,
+    project_name: impl Into<String>,
     transport: impl LspTransport,
     event_sink: impl Fn(LspEvent) + Send + Sync + 'static,
 ) -> LspHandle {
+    let project_name = project_name.into();
     let sink: LspEventSink = Arc::new(event_sink);
     let lifecycle = Arc::new(LspLifecycle::with_session(session_id));
     let thread_lifecycle = Arc::clone(&lifecycle);
-    let join_handle = thread::spawn(move || {
-        lsp_setup(
-            language,
-            root_uri,
-            project_name,
-            transport,
-            sink,
-            thread_lifecycle,
-        );
-    });
+    let thread_sink = Arc::clone(&sink);
+    let spawn_result = thread::Builder::new()
+        .name("tuixt-lsp-setup".to_string())
+        .spawn(move || {
+            lsp_setup(
+                language,
+                root_uri,
+                project_name,
+                transport,
+                thread_sink,
+                thread_lifecycle,
+            );
+        });
+    let join_handle = match spawn_result {
+        Ok(handle) => Some(handle),
+        Err(err) => {
+            sink(LspEvent::SetupFailed {
+                session_id,
+                message: format!("failed to spawn LSP setup thread: {err}"),
+            });
+            lifecycle.mark_finished();
+            None
+        }
+    };
     LspHandle {
         lifecycle,
-        join_handle: Some(join_handle),
+        join_handle,
         shut_down: false,
     }
 }
@@ -930,10 +1069,13 @@ fn spawn_stderr_logger(
     language: Language,
     session_id: u64,
     sink: LspEventSink,
-) {
-    thread::spawn(move || {
-        read_stderr_logs(stderr, language, session_id, &sink);
-    });
+) -> Option<JoinHandle<()>> {
+    thread::Builder::new()
+        .name("tuixt-lsp-stderr".to_string())
+        .spawn(move || {
+            read_stderr_logs(stderr, language, session_id, &sink);
+        })
+        .ok()
 }
 
 struct UninitializedLspWire<W: Write, R> {
@@ -959,7 +1101,7 @@ impl<W: Write, R: Read> UninitializedLspWire<W, R> {
         sink: &LspEventSink,
         lifecycle: &LspLifecycle,
     ) -> Option<InitializedLspWire<W, R>> {
-        if lifecycle.shutdown_requested.load(Ordering::Acquire) {
+        if lifecycle.shutdown_requested.load(Ordering::Relaxed) {
             return None;
         }
 
@@ -976,7 +1118,7 @@ impl<W: Write, R: Read> UninitializedLspWire<W, R> {
             method: "initialize".to_string(),
             params: initialize_params,
         };
-        if let Err(err) = write_and_flush(&mut self.writer, Message::Request(req)) {
+        if let Err(err) = write_and_flush(&mut self.writer, &Message::Request(req)) {
             sink(LspEvent::SetupFailed {
                 session_id: lifecycle.session_id,
                 message: err.to_string(),
@@ -990,7 +1132,7 @@ impl<W: Write, R: Read> UninitializedLspWire<W, R> {
         loop {
             match Message::read(&mut self.reader) {
                 Ok(Some(msg)) => {
-                    if lifecycle.shutdown_requested.load(Ordering::Acquire) {
+                    if lifecycle.shutdown_requested.load(Ordering::Relaxed) {
                         break;
                     }
                     match msg {
@@ -1003,7 +1145,7 @@ impl<W: Write, R: Read> UninitializedLspWire<W, R> {
                             );
                         }
                         Message::Response(response) => {
-                            if lifecycle.shutdown_requested.load(Ordering::Acquire) {
+                            if lifecycle.shutdown_requested.load(Ordering::Relaxed) {
                                 break;
                             }
                             if response.id != RequestId::from(0) {
@@ -1031,7 +1173,7 @@ impl<W: Write, R: Read> UninitializedLspWire<W, R> {
                             };
                             if let Err(err) = write_and_flush(
                                 &mut self.writer,
-                                Message::Notification(notification),
+                                &Message::Notification(notification),
                             ) {
                                 sink(LspEvent::SetupFailed {
                                     session_id: lifecycle.session_id,
@@ -1057,7 +1199,7 @@ impl<W: Write, R: Read> UninitializedLspWire<W, R> {
         }
 
         let Some(init_result) = init_result else {
-            if !setup_failed_sent && !lifecycle.shutdown_requested.load(Ordering::Acquire) {
+            if !setup_failed_sent && !lifecycle.shutdown_requested.load(Ordering::Relaxed) {
                 let message = match read_error {
                     Some(err) => format!("LSP initialization failed: {err}"),
                     None => "LSP server exited during initialization".to_string(),
@@ -1067,11 +1209,13 @@ impl<W: Write, R: Read> UninitializedLspWire<W, R> {
                     message,
                 });
             }
+            // INTENTIONAL: best-effort exit notification when initialization fails.
             let _ = send_exit_notification(&mut self.writer);
             return None;
         };
 
-        if lifecycle.shutdown_requested.load(Ordering::Acquire) {
+        if lifecycle.shutdown_requested.load(Ordering::Relaxed) {
+            // INTENTIONAL: best-effort exit notification when shutdown races initialization.
             let _ = send_exit_notification(&mut self.writer);
             return None;
         }
@@ -1100,10 +1244,12 @@ impl<W: Write, R: Read> UninitializedLspWire<W, R> {
                     "Invalid params for window/showMessageRequest".to_string(),
                 )
             };
-            let _ = write_and_flush(writer, Message::Response(resp));
+            // INTENTIONAL: write failure is detected by the surrounding read loop on EOF/error.
+            let _ = write_and_flush(writer, &Message::Response(resp));
         } else {
             handle_request(session_id, request, sink, |resp| {
-                let _ = write_and_flush(writer, Message::Response(resp));
+                // INTENTIONAL: write failure is detected by the surrounding read loop on EOF/error.
+                let _ = write_and_flush(writer, &Message::Response(resp));
             });
         }
     }
@@ -1127,7 +1273,7 @@ impl<W: Write, R> InitializedLspWire<W, R> {
             .to_lsp_tx
             .lock()
             .expect("LSP lifecycle lock poisoned");
-        if lifecycle.shutdown_requested.load(Ordering::Acquire) {
+        if lifecycle.shutdown_requested.load(Ordering::Relaxed) {
             return None;
         }
         *tx_guard = Some(to_lsp_tx.clone());
@@ -1157,7 +1303,7 @@ fn lsp_setup(
 ) {
     let _finish_guard = FinishGuard(Arc::clone(&lifecycle));
 
-    if lifecycle.shutdown_requested.load(Ordering::Acquire) {
+    if lifecycle.shutdown_requested.load(Ordering::Relaxed) {
         return;
     }
 
@@ -1172,38 +1318,84 @@ fn lsp_setup(
         }
     };
     lifecycle.set_child_control(io.child_control);
-    if let Some(stderr) = io.stderr {
-        spawn_stderr_logger(stderr, language, lifecycle.session_id, Arc::clone(&sink));
-    }
+    let stderr_handle = io.stderr.and_then(|stderr| {
+        spawn_stderr_logger(stderr, language, lifecycle.session_id, Arc::clone(&sink))
+    });
 
-    if lifecycle.shutdown_requested.load(Ordering::Acquire) {
+    if lifecycle.shutdown_requested.load(Ordering::Relaxed) {
         lifecycle.signal_kill_nonblocking();
         lifecycle.cleanup_child();
+        if let Some(handle) = stderr_handle {
+            // INTENTIONAL: ignore stderr logger thread panic during shutdown.
+            let _ = handle.join();
+        }
         return;
     }
 
     let wire = UninitializedLspWire::new(BufWriter::new(io.writer), BufReader::new(io.reader));
     let Some(initialized) = wire.initialize(root_uri, project_name, &sink, &lifecycle) else {
         lifecycle.cleanup_child();
+        if let Some(handle) = stderr_handle {
+            // INTENTIONAL: ignore stderr logger thread panic during failed setup.
+            let _ = handle.join();
+        }
         return;
     };
 
     let Some(parts) = initialized.install_and_split(&lifecycle, &sink) else {
         lifecycle.cleanup_child();
+        if let Some(handle) = stderr_handle {
+            // INTENTIONAL: ignore stderr logger thread panic during shutdown.
+            let _ = handle.join();
+        }
         return;
     };
 
     let state = LspThreadState::new(Arc::clone(&lifecycle));
     let writer_state = state.clone();
-    let writer_handle = thread::spawn(move || {
-        writer_loop(parts.writer, parts.to_lsp_rx, writer_state);
-    });
+    let writer_spawn = thread::Builder::new()
+        .name("tuixt-lsp-writer".to_string())
+        .spawn(move || {
+            writer_loop(parts.writer, parts.to_lsp_rx, &writer_state);
+        });
+    let writer_handle = match writer_spawn {
+        Ok(handle) => handle,
+        Err(err) => {
+            sink(LspEvent::SetupFailed {
+                session_id: lifecycle.session_id,
+                message: format!("failed to spawn LSP writer thread: {err}"),
+            });
+            lifecycle.cleanup_child();
+            if let Some(handle) = stderr_handle {
+                let _ = handle.join();
+            }
+            return;
+        }
+    };
 
     let reader_state = state;
     let join_sink = Arc::clone(&sink);
-    let reader_handle = thread::spawn(move || {
-        reader_loop(parts.reader, parts.to_lsp_tx, sink, reader_state);
-    });
+    let reader_spawn = thread::Builder::new()
+        .name("tuixt-lsp-reader".to_string())
+        .spawn(move || {
+            reader_loop(parts.reader, &parts.to_lsp_tx, &sink, &reader_state);
+        });
+    let reader_handle = match reader_spawn {
+        Ok(handle) => handle,
+        Err(err) => {
+            join_sink(LspEvent::SetupFailed {
+                session_id: lifecycle.session_id,
+                message: format!("failed to spawn LSP reader thread: {err}"),
+            });
+            lifecycle.signal_kill_nonblocking();
+            lifecycle.cleanup_child();
+            let _ = writer_handle.join();
+            if let Some(handle) = stderr_handle {
+                let _ = handle.join();
+            }
+            return;
+        }
+    };
 
     if writer_handle.join().is_err() {
         join_sink(LspEvent::SetupFailed {
@@ -1218,25 +1410,35 @@ fn lsp_setup(
             message: "LSP reader thread panicked".to_string(),
         });
     }
+    if let Some(handle) = stderr_handle {
+        // INTENTIONAL: ignore stderr logger thread panic after child is already reaped.
+        let _ = handle.join();
+    }
+}
+
+struct LspThreadStateInner {
+    pending_shutdown_id: Mutex<Option<RequestId>>,
+    shutdown_ack: (Mutex<bool>, Condvar),
+    pending_requests: Mutex<BTreeMap<RequestId, (LspRequestKind, u64)>>,
+    reader_exited: AtomicBool,
 }
 
 #[derive(Clone)]
 struct LspThreadState {
     lifecycle: Arc<LspLifecycle>,
-    pending_shutdown_id: Arc<Mutex<Option<RequestId>>>,
-    shutdown_ack: Arc<(Mutex<bool>, Condvar)>,
-    pending_requests: Arc<Mutex<BTreeMap<RequestId, (LspRequestKind, u64)>>>,
-    reader_exited: Arc<AtomicBool>,
+    inner: Arc<LspThreadStateInner>,
 }
 
 impl LspThreadState {
     fn new(lifecycle: Arc<LspLifecycle>) -> Self {
         Self {
             lifecycle,
-            pending_shutdown_id: Arc::new(Mutex::new(None)),
-            shutdown_ack: Arc::new((Mutex::new(false), Condvar::new())),
-            pending_requests: Arc::new(Mutex::new(BTreeMap::new())),
-            reader_exited: Arc::new(AtomicBool::new(false)),
+            inner: Arc::new(LspThreadStateInner {
+                pending_shutdown_id: Mutex::new(None),
+                shutdown_ack: (Mutex::new(false), Condvar::new()),
+                pending_requests: Mutex::new(BTreeMap::new()),
+                reader_exited: AtomicBool::new(false),
+            }),
         }
     }
 }
@@ -1244,7 +1446,7 @@ impl LspThreadState {
 fn writer_loop<W: Write>(
     mut writer: BufWriter<W>,
     to_lsp_rx: Receiver<ToLspMessage>,
-    state: LspThreadState,
+    state: &LspThreadState,
 ) {
     let mut next_request_id: i32 = 1;
     let mut shutdown_sent = false;
@@ -1258,7 +1460,8 @@ fn writer_loop<W: Write>(
                 token,
             } => {
                 if kind.cancels_previous()
-                    && cancel_pending_requests(&state.pending_requests, &mut writer, kind).is_err()
+                    && cancel_pending_requests(&state.inner.pending_requests, &mut writer, kind)
+                        .is_err()
                 {
                     break;
                 }
@@ -1268,6 +1471,7 @@ fn writer_loop<W: Write>(
                     next_request_id = 1;
                 }
                 state
+                    .inner
                     .pending_requests
                     .lock()
                     .expect("LSP pending_requests lock poisoned")
@@ -1277,8 +1481,9 @@ fn writer_loop<W: Write>(
                     method,
                     params,
                 };
-                if write_and_flush(&mut writer, Message::Request(req)).is_err() {
+                if write_and_flush(&mut writer, &Message::Request(req)).is_err() {
                     state
+                        .inner
                         .pending_requests
                         .lock()
                         .expect("LSP pending_requests lock poisoned")
@@ -1287,27 +1492,30 @@ fn writer_loop<W: Write>(
                 }
             }
             ToLspMessage::Cancel(kind) => {
-                if cancel_pending_requests(&state.pending_requests, &mut writer, kind).is_err() {
+                if cancel_pending_requests(&state.inner.pending_requests, &mut writer, kind)
+                    .is_err()
+                {
                     break;
                 }
             }
             ToLspMessage::Response(resp) => {
-                if write_and_flush(&mut writer, Message::Response(resp)).is_err() {
+                if write_and_flush(&mut writer, &Message::Response(resp)).is_err() {
                     break;
                 }
             }
             ToLspMessage::Notification(notif) => {
-                if write_and_flush(&mut writer, Message::Notification(notif)).is_err() {
+                if write_and_flush(&mut writer, &Message::Notification(notif)).is_err() {
                     break;
                 }
             }
             ToLspMessage::Shutdown => {
-                if state.reader_exited.load(Ordering::Acquire) {
+                if state.inner.reader_exited.load(Ordering::Relaxed) {
                     shutdown_sent = true;
                     break;
                 }
                 let shutdown_id: RequestId = next_request_id.into();
                 *state
+                    .inner
                     .pending_shutdown_id
                     .lock()
                     .expect("LSP shutdown lock poisoned") = Some(shutdown_id.clone());
@@ -1317,12 +1525,16 @@ fn writer_loop<W: Write>(
                     method: "shutdown".to_string(),
                     params: serde_json::Value::Null,
                 };
-                if write_and_flush(&mut writer, Message::Request(shutdown_req)).is_ok() {
-                    let (lock, cvar) = &*state.shutdown_ack;
-                    let guard = lock.lock().expect("LSP shutdown lock poisoned");
-                    let _ =
-                        cvar.wait_timeout_while(guard, LSP_SHUTDOWN_ACK_TIMEOUT, |acked| !*acked);
-                    if !state.reader_exited.load(Ordering::Acquire) {
+                if write_and_flush(&mut writer, &Message::Request(shutdown_req)).is_ok() {
+                    let (lock, cvar) = &state.inner.shutdown_ack;
+                    // INTENTIONAL: proceed to exit notification whether acked or timed out.
+                    let _ = cvar.wait_timeout_while(
+                        lock.lock().expect("LSP shutdown lock poisoned"),
+                        LSP_SHUTDOWN_ACK_TIMEOUT,
+                        |acked| !*acked,
+                    );
+                    if !state.inner.reader_exited.load(Ordering::Relaxed) {
+                        // INTENTIONAL: best-effort exit notification during shutdown.
                         let _ = send_exit_notification(&mut writer);
                     }
                 }
@@ -1332,7 +1544,8 @@ fn writer_loop<W: Write>(
         }
     }
 
-    if !shutdown_sent && !state.reader_exited.load(Ordering::Acquire) {
+    if !shutdown_sent && !state.inner.reader_exited.load(Ordering::Relaxed) {
+        // INTENTIONAL: best-effort exit notification when channel closes without explicit shutdown.
         let _ = send_exit_notification(&mut writer);
     }
     drop(writer);
@@ -1340,41 +1553,44 @@ fn writer_loop<W: Write>(
 
 fn reader_loop<R: Read>(
     mut reader: BufReader<R>,
-    to_lsp_tx: Sender<ToLspMessage>,
-    sink: LspEventSink,
-    state: LspThreadState,
+    to_lsp_tx: &Sender<ToLspMessage>,
+    sink: &LspEventSink,
+    state: &LspThreadState,
 ) {
     let mut read_error = None;
     loop {
         match Message::read(&mut reader) {
             Ok(Some(msg)) => match msg {
                 Message::Request(request) => {
-                    handle_request(state.lifecycle.session_id, request, &sink, |resp| {
+                    handle_request(state.lifecycle.session_id, request, sink, |resp| {
+                        // INTENTIONAL: writer channel may already be closed during shutdown.
                         let _ = to_lsp_tx.send(ToLspMessage::Response(resp));
                     });
                 }
                 Message::Response(response) => {
                     let is_shutdown_resp = state
+                        .inner
                         .pending_shutdown_id
                         .lock()
                         .expect("LSP shutdown lock poisoned")
                         .as_ref()
                         == Some(&response.id);
                     if is_shutdown_resp {
-                        let (lock, cvar) = &*state.shutdown_ack;
+                        let (lock, cvar) = &state.inner.shutdown_ack;
                         *lock.lock().expect("LSP shutdown lock poisoned") = true;
                         cvar.notify_all();
                     } else if let Some((kind, token)) = state
+                        .inner
                         .pending_requests
                         .lock()
                         .expect("LSP pending_requests lock poisoned")
                         .remove(&response.id)
                     {
-                        handle_pending_response(kind, response, token, &sink);
+                        handle_pending_response(kind, response, token, sink);
                     }
                 }
                 Message::Notification(notification) => {
-                    handle_notification(state.lifecycle.session_id, &sink, notification);
+                    handle_notification(state.lifecycle.session_id, sink, notification);
                 }
             },
             Ok(None) => break,
@@ -1385,9 +1601,9 @@ fn reader_loop<R: Read>(
         }
     }
 
-    state.reader_exited.store(true, Ordering::Release);
+    state.inner.reader_exited.store(true, Ordering::Relaxed);
     {
-        let (lock, cvar) = &*state.shutdown_ack;
+        let (lock, cvar) = &state.inner.shutdown_ack;
         *lock.lock().expect("LSP shutdown lock poisoned") = true;
         cvar.notify_all();
     }
@@ -1396,7 +1612,7 @@ fn reader_loop<R: Read>(
         .to_lsp_tx
         .lock()
         .expect("LSP lifecycle lock poisoned") = None;
-    if !state.lifecycle.shutdown_requested.load(Ordering::Acquire) {
+    if !state.lifecycle.shutdown_requested.load(Ordering::Relaxed) {
         let message = match read_error {
             Some(err) => format!("LSP connection lost: {err}"),
             None => "LSP server exited unexpectedly".to_string(),
@@ -1406,6 +1622,7 @@ fn reader_loop<R: Read>(
             message,
         });
     }
+    // INTENTIONAL: writer thread may have already exited.
     let _ = to_lsp_tx.send(ToLspMessage::Shutdown);
 }
 
@@ -1414,31 +1631,23 @@ fn cancel_pending_requests<W: Write>(
     writer: &mut BufWriter<W>,
     kind: LspRequestKind,
 ) -> io::Result<()> {
-    let stale_ids: Vec<RequestId> = {
-        let mut pending = pending_requests
-            .lock()
-            .expect("LSP pending_requests lock poisoned");
-        let ids: Vec<RequestId> = pending
-            .iter()
-            .filter(|(_, (k, _))| *k == kind)
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in &ids {
-            pending.remove(id);
-        }
-        ids
-    };
+    let stale_ids: Vec<RequestId> = pending_requests
+        .lock()
+        .expect("LSP pending_requests lock poisoned")
+        .extract_if(.., |_, (k, _)| *k == kind)
+        .map(|(id, _)| id)
+        .collect();
     for old_id in stale_ids {
         let cancel = Notification {
             method: "$/cancelRequest".to_string(),
             params: serde_json::json!({ "id": old_id }),
         };
-        write_and_flush(writer, Message::Notification(cancel))?;
+        write_and_flush(writer, &Message::Notification(cancel))?;
     }
     Ok(())
 }
 
-fn write_and_flush<W: Write>(writer: &mut BufWriter<W>, msg: Message) -> io::Result<()> {
+fn write_and_flush<W: Write>(writer: &mut BufWriter<W>, msg: &Message) -> io::Result<()> {
     msg.write(writer)?;
     writer.flush()
 }
@@ -1448,7 +1657,7 @@ fn send_exit_notification<W: Write>(writer: &mut BufWriter<W>) -> io::Result<()>
         method: "exit".to_string(),
         params: serde_json::Value::Null,
     };
-    write_and_flush(writer, Message::Notification(exit_notif))
+    write_and_flush(writer, &Message::Notification(exit_notif))
 }
 
 fn handle_request(

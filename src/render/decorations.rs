@@ -1,4 +1,4 @@
-use std::{ops::Range, rc::Rc};
+use std::{fmt::Write, ops::Range, rc::Rc};
 
 use ratatui::style::{Color, Modifier, Style};
 
@@ -51,11 +51,13 @@ pub fn syntax_spans(ranges: &[(Style, Range<usize>)]) -> Vec<TextStyleSpan> {
 }
 
 #[must_use]
-pub fn diagnostic_spans(ranges: &[(Color, Range<usize>)]) -> Vec<TextStyleSpan> {
+pub fn diagnostic_spans(
+    ranges: impl IntoIterator<Item = (Color, Range<usize>)>,
+) -> Vec<TextStyleSpan> {
     ranges
-        .iter()
+        .into_iter()
         .filter(|(_, range)| range.start < range.end)
-        .map(|(color, range)| TextStyleSpan::new(range.clone(), diagnostic_style(*color)))
+        .map(|(color, range)| TextStyleSpan::new(range, diagnostic_style(color)))
         .collect()
 }
 
@@ -71,7 +73,7 @@ pub fn visual_selection_spans(range: Range<usize>) -> Vec<TextStyleSpan> {
 /// Indexed layer of style spans sorted by `range.start` with prefix max-end
 /// metadata for O(log N + K) range overlap queries while preserving original
 /// insertion order for tie-breaking and patching precedence.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct IndexedStyleLayer {
     spans: Vec<TextStyleSpan>,
     /// Original insertion index for each span in `spans` when the input was not
@@ -151,17 +153,31 @@ impl IndexedStyleLayer {
             }
         } else {
             let orders = &self.order[first..first + count];
-            let mut matching: Vec<(usize, usize)> = slice
-                .iter()
-                .enumerate()
-                .filter(|(_, span)| span.range.end > range.start)
-                .map(|(i, _)| (orders[i], i))
-                .collect();
-            if matching.len() > 1 {
-                matching.sort_unstable_by_key(|&(ord, _)| ord);
+            let mut single: Option<(usize, usize)> = None;
+            let mut multi: Vec<(usize, usize)> = Vec::new();
+            for (i, span) in slice.iter().enumerate() {
+                if span.range.end <= range.start {
+                    continue;
+                }
+                let entry = (orders[i], i);
+                if multi.is_empty() {
+                    if let Some(prev) = single.take() {
+                        multi.push(prev);
+                        multi.push(entry);
+                    } else {
+                        single = Some(entry);
+                    }
+                } else {
+                    multi.push(entry);
+                }
             }
-            for (_, i) in matching {
+            if let Some((_, i)) = single {
                 f(&slice[i]);
+            } else if !multi.is_empty() {
+                multi.sort_unstable_by_key(|&(ord, _)| ord);
+                for (_, i) in multi {
+                    f(&slice[i]);
+                }
             }
         }
     }
@@ -188,23 +204,40 @@ impl IndexedStyleLayer {
                 }
             }
         } else {
-            let mut matching: Vec<(usize, Style)> = Vec::new();
+            let mut single: Option<(usize, Style)> = None;
+            let mut multi: Vec<(usize, Style)> = Vec::new();
             for (offset, span) in self.spans[first..].iter().enumerate() {
                 if span.range.start > pos {
                     break;
                 }
-                if pos < span.range.end {
-                    matching.push((self.order[first + offset], span.style));
+                if pos >= span.range.end {
+                    continue;
+                }
+                let entry = (self.order[first + offset], span.style);
+                if multi.is_empty() {
+                    if let Some(prev) = single.take() {
+                        multi.push(prev);
+                        multi.push(entry);
+                    } else {
+                        single = Some(entry);
+                    }
+                } else {
+                    multi.push(entry);
                 }
             }
-            if matching.len() > 1 {
-                matching.sort_unstable_by_key(|&(ord, _)| ord);
-            }
-            for (_, sp_style) in matching {
+            if let Some((_, sp_style)) = single {
                 *style = Some(match *style {
                     Some(existing) => existing.patch(sp_style),
                     None => sp_style,
                 });
+            } else if !multi.is_empty() {
+                multi.sort_unstable_by_key(|&(ord, _)| ord);
+                for (_, sp_style) in multi {
+                    *style = Some(match *style {
+                        Some(existing) => existing.patch(sp_style),
+                        None => sp_style,
+                    });
+                }
             }
         }
     }
@@ -291,9 +324,9 @@ pub(crate) fn sweep_local_spans(
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum LayerStorage {
-    Owned(IndexedStyleLayer),
+    Owned(Box<IndexedStyleLayer>),
     Shared(Rc<IndexedStyleLayer>),
 }
 
@@ -313,7 +346,7 @@ impl LayerStorage {
 /// combined with diagnostic underlines and visual selection backgrounds. Both
 /// read-only text buffers and the windowed file editor resolve decorations with
 /// this type before rendering.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DecorationLayers {
     layers: Vec<LayerStorage>,
 }
@@ -331,8 +364,9 @@ impl DecorationLayers {
 
     pub fn push(&mut self, layer: Vec<TextStyleSpan>) {
         if !layer.is_empty() {
-            self.layers
-                .push(LayerStorage::Owned(IndexedStyleLayer::from_spans(layer)));
+            self.layers.push(LayerStorage::Owned(Box::new(
+                IndexedStyleLayer::from_spans(layer),
+            )));
         }
     }
 
@@ -523,6 +557,7 @@ pub fn help_read_only_text() -> ReadOnlyText {
     builder.push_styled_line("tuixt key reference", doc_heading_style());
     builder.push_styled_line("", doc_text_style());
     builder.push_styled_line("Editing (normal mode)", doc_heading_style());
+    let mut key_col = String::with_capacity(24);
     for (key, desc) in [
         ("i / a / o / O", "enter insert mode"),
         ("h j k l / arrows", "move cursor; counts such as 3j work"),
@@ -541,8 +576,10 @@ pub fn help_read_only_text() -> ReadOnlyText {
         ("Space e/l/c", "explorer / LSP actions / close tab"),
         ("gt / gT", "next / previous tab"),
     ] {
+        key_col.clear();
+        let _ = write!(&mut key_col, "  {key:<20}");
         builder.push_line_segments(&[
-            (format!("  {key:<20}").as_str(), doc_code_line_style()),
+            (key_col.as_str(), doc_code_line_style()),
             (desc, doc_text_style()),
         ]);
     }
@@ -613,7 +650,7 @@ mod tests {
     fn decoration_layers_patch_and_clip() {
         let mut layers = DecorationLayers::new();
         layers.push(syntax_spans(&[(Style::default().fg(Color::Red), 0..6)]));
-        layers.push(diagnostic_spans(&[(Color::Yellow, 2..8)]));
+        layers.push(diagnostic_spans([(Color::Yellow, 2..8)]));
         layers.push(visual_selection_spans(4..10));
         let resolved = layers.resolve(1..9);
         let style_at_5 = resolved

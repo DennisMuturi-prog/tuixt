@@ -144,6 +144,7 @@ impl InitScreenState {
         *self = Self::default();
     }
 
+    #[must_use]
     pub(super) fn is_input_active(&self) -> bool {
         matches!(self.view, InitView::Prompt { .. })
     }
@@ -281,7 +282,7 @@ impl InitScreenState {
 
         let selected = match &self.view {
             InitView::Prompt { mode, input, error } => {
-                self.draw_input(frame, area, *mode, input, error.as_deref());
+                Self::draw_input(frame, area, *mode, input, error.as_deref());
                 return;
             }
             InitView::Menu { selected, .. } => *selected,
@@ -312,12 +313,12 @@ impl InitScreenState {
         frame.render_widget(block, panel_rect);
 
         let inner = panel_rect.inner(ratatui::layout::Margin::new(3, 1));
-        let inner_w = inner.width as usize;
+        let inner_w = usize::from(inner.width);
         let compact = inner.height < 14;
         let divider_str = divider(inner_w.saturating_sub(2).max(1));
         let text =
             |s: &'static str, color: Color| Span::styled(s, Style::default().fg(color).bg(bg));
-        let mut lines: Vec<Line> = Vec::new();
+        let mut lines: Vec<Line> = Vec::with_capacity(16);
 
         // Hero / wordmark
         lines.push(Line::from(""));
@@ -452,7 +453,6 @@ impl InitScreenState {
     }
 
     fn draw_input(
-        &self,
         frame: &mut Frame,
         area: Rect,
         mode: InitInputMode,
@@ -486,7 +486,7 @@ impl InitScreenState {
             InitInputMode::OpenFile => ("Open file", "OPEN", "e.g. src/main.rs"),
         };
         let inner = panel_rect.inner(ratatui::layout::Margin::new(3, 1));
-        let inner_w = inner.width as usize;
+        let inner_w = usize::from(inner.width);
         let text =
             |s: &'static str, color: Color| Span::styled(s, Style::default().fg(color).bg(bg));
 
@@ -620,8 +620,8 @@ impl InitScreenState {
             let max_cursor_x = inner.x.saturating_add(inner.width - 1);
             let raw_cursor_x = inner
                 .x
-                .saturating_add(prompt_w.min(inner_w) as u16)
-                .saturating_add(visible_w as u16);
+                .saturating_add(u16::try_from(prompt_w.min(inner_w)).unwrap_or(u16::MAX))
+                .saturating_add(u16::try_from(visible_w).unwrap_or(u16::MAX));
             let cursor_x = raw_cursor_x.clamp(inner.x, max_cursor_x);
             if cursor_x < area.x.saturating_add(area.width)
                 && cursor_y < area.y.saturating_add(area.height)
@@ -637,7 +637,8 @@ impl InitScreenState {
             .bg(theme::BADGE_BG)
             .add_modifier(Modifier::BOLD);
         let desc_style = Style::default().fg(theme::TEXT_MUTED).bg(bg);
-        let mut spans = vec![Span::styled("  ", Style::default().bg(bg))];
+        let mut spans = Vec::with_capacity(1 + hints.len() * 6);
+        spans.push(Span::styled("  ", Style::default().bg(bg)));
         for (idx, (key, desc)) in hints.iter().enumerate() {
             if idx > 0 {
                 spans.push(Span::styled("   ", Style::default().bg(bg)));

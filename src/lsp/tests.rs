@@ -130,20 +130,40 @@ fn handles_code_action_and_formatting_responses() {
     ));
 }
 
+struct TempTestDir(std::path::PathBuf);
+
+impl TempTestDir {
+    fn new(prefix: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "{prefix}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempTestDir {
+    fn drop(&mut self) {
+        // INTENTIONAL: best-effort test directory cleanup.
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 #[test]
 fn path_to_uri_supports_existing_and_nonexistent_paths() {
-    let base = std::env::temp_dir().join(format!(
-        "tuixt_uri_test_{}_{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&base).unwrap();
-    let existing = base.join("existing.rs");
+    let base = TempTestDir::new("tuixt_uri_test");
+    let existing = base.path().join("existing.rs");
     std::fs::write(&existing, "").unwrap();
-    let missing = base.join("missing.rs");
+    let missing = base.path().join("missing.rs");
 
     let existing_uri = path_to_uri(&existing).unwrap();
     let missing_uri = path_to_uri(&missing).unwrap();
@@ -151,7 +171,6 @@ fn path_to_uri_supports_existing_and_nonexistent_paths() {
     assert!(missing_uri.0.as_str().starts_with("file://"));
     assert!(existing_uri.0.as_str().ends_with("/existing.rs"));
     assert!(missing_uri.0.as_str().ends_with("/missing.rs"));
-    let _ = std::fs::remove_dir_all(&base);
 }
 
 #[test]
@@ -244,7 +263,7 @@ fn initialize_lsp_completes_handshake_and_writes_initialized_notification() {
 fn install_and_split_skips_initialized_event_when_shutdown_requested() {
     let (sink, rx) = event_sink_channel();
     let lifecycle = LspLifecycle::with_session(99);
-    lifecycle.shutdown_requested.store(true, Ordering::Release);
+    lifecycle.shutdown_requested.store(true, Ordering::Relaxed);
 
     let wire = InitializedLspWire {
         writer: BufWriter::new(Vec::<u8>::new()),
@@ -278,7 +297,7 @@ fn install_and_split_skips_initialized_event_when_shutdown_requested() {
 fn initialize_lsp_aborts_when_shutdown_already_requested() {
     let (sink, rx) = event_sink_channel();
     let lifecycle = LspLifecycle::with_session(0);
-    lifecycle.shutdown_requested.store(true, Ordering::Release);
+    lifecycle.shutdown_requested.store(true, Ordering::Relaxed);
     let result = UninitializedLspWire::new(
         BufWriter::new(Vec::<u8>::new()),
         BufReader::new(io::Cursor::new(Vec::<u8>::new())),
@@ -306,11 +325,11 @@ fn reader_loop_reports_eof_and_read_errors() {
     let state = LspThreadState::new(Arc::clone(&lifecycle));
     reader_loop(
         BufReader::new(io::Cursor::new(Vec::<u8>::new())),
-        to_lsp_tx,
-        sink,
-        state.clone(),
+        &to_lsp_tx,
+        &sink,
+        &state,
     );
-    assert!(state.reader_exited.load(Ordering::Acquire));
+    assert!(state.inner.reader_exited.load(Ordering::Relaxed));
     assert!(lifecycle.to_lsp_tx.lock().unwrap().is_none());
     assert!(matches!(
         rx.try_recv().unwrap(),
@@ -325,7 +344,7 @@ fn reader_loop_reports_eof_and_read_errors() {
     let (to_lsp_tx, _to_lsp_rx) = mpsc::channel();
     let lifecycle = Arc::new(LspLifecycle::with_session(0));
     let state = LspThreadState::new(Arc::clone(&lifecycle));
-    reader_loop(BufReader::new(FailingReader), to_lsp_tx, sink, state);
+    reader_loop(BufReader::new(FailingReader), &to_lsp_tx, &sink, &state);
     assert!(matches!(
         rx.try_recv().unwrap(),
         LspEvent::SetupFailed { session_id: 0, message }
@@ -360,14 +379,14 @@ fn writer_loop_issues_requests_cancels_stale_ones_and_exits_on_close() {
     .unwrap();
     drop(tx);
 
-    writer_loop(BufWriter::new(Vec::<u8>::new()), rx, state.clone());
-    let pending = state.pending_requests.lock().unwrap();
+    writer_loop(BufWriter::new(Vec::<u8>::new()), rx, &state);
+    let pending = state.inner.pending_requests.lock().unwrap();
     assert_eq!(pending.len(), 1);
     assert_eq!(
         *pending.values().next().unwrap(),
         (LspRequestKind::Completion, 2)
     );
-    assert!(!state.reader_exited.load(Ordering::Acquire));
+    assert!(!state.inner.reader_exited.load(Ordering::Relaxed));
 }
 
 #[test]
@@ -398,7 +417,7 @@ fn writer_loop_capture_contains_requests_cancel_and_exit() {
     writer_loop(
         BufWriter::new(SharedCapture(Arc::clone(&captured))),
         rx,
-        state,
+        &state,
     );
     let text = String::from_utf8_lossy(&captured.lock().unwrap()).to_string();
     assert!(text.contains("textDocument/completion"));
@@ -772,16 +791,9 @@ fn build_client_capabilities_and_initialize_params_advertise_workspace_and_resol
 fn path_to_uri_canonicalizes_parent_dir_for_nonexistent_file_under_symlink() {
     use std::os::unix::fs::symlink;
 
-    let base = std::env::temp_dir().join(format!(
-        "tuixt_symlink_uri_test_{}_{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    let real_ws = base.join("real_workspace");
-    let link_ws = base.join("link_workspace");
+    let base = TempTestDir::new("tuixt_symlink_uri_test");
+    let real_ws = base.path().join("real_workspace");
+    let link_ws = base.path().join("link_workspace");
     std::fs::create_dir_all(&real_ws).unwrap();
     symlink(&real_ws, &link_ws).unwrap();
 
@@ -789,8 +801,6 @@ fn path_to_uri_canonicalizes_parent_dir_for_nonexistent_file_under_symlink() {
     let expected_uri = path_to_uri(&canonical_ws.join("unsaved.rs")).unwrap();
     let symlink_unsaved_uri = path_to_uri(&link_ws.join("unsaved.rs")).unwrap();
     assert_eq!(symlink_unsaved_uri, expected_uri);
-
-    let _ = std::fs::remove_dir_all(&base);
 }
 
 #[cfg(unix)]
@@ -810,20 +820,10 @@ fn shutdown_during_initialize_kills_process_group_promptly_without_hanging() {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        use std::os::unix::process::CommandExt;
-        // SAFETY: `setpgid(0, 0)` is async-signal-safe and isolates the test subprocess group.
-        unsafe {
-            cmd.pre_exec(|| {
-                if libc::setpgid(0, 0) != 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-        let mut child = cmd.spawn().expect("spawn sh");
-        let child_stdin = child.stdin.take().unwrap();
-        let child_stdout = child.stdout.take().unwrap();
-        thread_lifecycle.set_child_control(Arc::new(ProcessChildControl::new(child)));
+        let spawned_child = ProcessChildControl::spawn_isolated(&mut cmd).expect("spawn sh");
+        let child_stdin = spawned_child.stdin.unwrap();
+        let child_stdout = spawned_child.stdout.unwrap();
+        thread_lifecycle.set_child_control(Arc::new(spawned_child.control));
         thread_spawned.store(true, Ordering::Release);
 
         let _ =
@@ -855,13 +855,16 @@ fn shutdown_during_initialize_kills_process_group_promptly_without_hanging() {
 #[test]
 fn cleanup_child_clears_slot_so_subsequent_kill_child_is_noop() {
     #[cfg(unix)]
-    let child = Command::new("true").spawn().expect("spawn true");
+    let mut cmd = Command::new("true");
     #[cfg(windows)]
-    let child = Command::new("cmd")
-        .args(["/C", "exit 0"])
-        .spawn()
-        .expect("spawn cmd");
-    let control = ProcessChildControl::new(child);
+    let mut cmd = {
+        let mut c = Command::new("cmd");
+        c.args(["/C", "exit 0"]);
+        c
+    };
+    let control = ProcessChildControl::spawn_isolated(&mut cmd)
+        .expect("spawn child")
+        .control;
 
     control.cleanup();
     assert!(
@@ -873,6 +876,30 @@ fn cleanup_child_clears_slot_so_subsequent_kill_child_is_noop() {
         "cleanup should clear child slot after reaping"
     );
     control.signal_kill_nonblocking();
+}
+
+#[test]
+fn lsp_handle_shutdown_does_not_panic_when_lifecycle_mutexes_are_poisoned() {
+    let lifecycle = Arc::new(LspLifecycle::with_session(57));
+    let poison_lifecycle = Arc::clone(&lifecycle);
+    let _ = thread::spawn(move || {
+        let _tx = poison_lifecycle.to_lsp_tx.lock().unwrap();
+        let _finished = poison_lifecycle.finished.0.lock().unwrap();
+        let _child = poison_lifecycle.child_control.lock().unwrap();
+        panic!("poison lifecycle mutexes");
+    })
+    .join();
+    assert!(lifecycle.to_lsp_tx.is_poisoned());
+    assert!(lifecycle.finished.0.is_poisoned());
+    assert!(lifecycle.child_control.is_poisoned());
+
+    let handle = LspHandle {
+        lifecycle: Arc::clone(&lifecycle),
+        join_handle: None,
+        shut_down: false,
+    };
+    handle.shutdown();
+    assert!(lifecycle.shutdown_requested.load(Ordering::Relaxed));
 }
 
 #[test]
@@ -892,7 +919,7 @@ fn lsp_handle_drop_does_not_panic_when_child_mutex_is_poisoned() {
         shut_down: false,
     };
     drop(handle);
-    assert!(lifecycle.shutdown_requested.load(Ordering::Acquire));
+    assert!(lifecycle.shutdown_requested.load(Ordering::Relaxed));
 }
 
 #[test]

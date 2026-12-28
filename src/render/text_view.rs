@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use ratatui::{
     Frame,
     layout::{Margin, Position, Rect},
@@ -112,7 +114,7 @@ pub fn draw_text_view(
     let inner_width = inner.width as usize;
     let line_count = text.line_count().max(1);
     let gutter_width = if options.line_numbers {
-        line_count.to_string().len() + 1
+        super::viewport::decimal_digits(line_count) + 1
     } else {
         0
     };
@@ -181,15 +183,17 @@ fn draw_text_view_with_layout(
     let mut boundaries: Vec<usize> = Vec::with_capacity(32);
     let mut line_spans: Vec<(usize, usize, Style)> = Vec::with_capacity(16);
     let mut sweep_scratch = SweepScratch::default();
+    let mut content = String::new();
 
-    for row in 0..visible_row_count {
+    for (row, &render_line) in layout.lines[top..top + visible_row_count]
+        .iter()
+        .enumerate()
+    {
         let line_idx = top + row;
-        let render_line = layout.lines[line_idx];
-        let content = if visible_content_width > 0 {
-            layout.render_line_content(text, &render_line)
-        } else {
-            String::new()
-        };
+        content.clear();
+        if visible_content_width > 0 {
+            text.copy_range(render_line.start, render_line.content_end(), &mut content);
+        }
         let (visible_str, prefix_bytes, leading_pad) =
             if visible_content_width > 0 && !view.wrap && view.left_col > 0 {
                 let line_width = fast_str_width(&content);
@@ -302,7 +306,12 @@ fn draw_text_view_with_layout(
             ));
         }
         if leading_pad > 0 {
-            spans.push(Span::styled(" ".repeat(leading_pad), options.base_style));
+            let pad = if leading_pad == 1 {
+                Cow::Borrowed(" ")
+            } else {
+                Cow::Owned(" ".repeat(leading_pad))
+            };
+            spans.push(Span::styled(pad, options.base_style));
         }
         if !shown.is_empty() {
             sweep_local_spans(
@@ -344,15 +353,15 @@ fn draw_text_view_with_layout(
         && cursor_line_idx < top.saturating_add(inner.height as usize)
         && let Some(&cursor_line) = layout.lines.get(cursor_line_idx)
     {
-        let mut before = String::new();
+        content.clear();
         text.copy_range(
             cursor_line.start,
             view.cursor
                 .index
                 .clamp(cursor_line.start, cursor_line.content_end()),
-            &mut before,
+            &mut content,
         );
-        let mut col = fast_str_width(&before);
+        let mut col = fast_str_width(&content);
         if !view.wrap {
             if col < view.left_col {
                 return None;
@@ -362,10 +371,13 @@ fn draw_text_view_with_layout(
             col = visible_content_width - 1;
         }
         if col < visible_content_width {
-            return Some(Position::new(
-                inner.x + (gutter_width + col) as u16,
-                inner.y + (cursor_line_idx - top) as u16,
-            ));
+            let cursor_x = inner
+                .x
+                .saturating_add(u16::try_from(gutter_width.saturating_add(col)).ok()?);
+            let cursor_y = inner
+                .y
+                .saturating_add(u16::try_from(cursor_line_idx - top).ok()?);
+            return Some(Position::new(cursor_x, cursor_y));
         }
     }
     None
@@ -605,7 +617,7 @@ mod tests {
         viewport.refresh_window(&text);
         let mut layers = DecorationLayers::new();
         layers.push(syntax_spans(&[(Style::default().fg(Color::Red), 0..2)]));
-        layers.push(diagnostic_spans(&[(Color::Yellow, 0..2)]));
+        layers.push(diagnostic_spans([(Color::Yellow, 0..2)]));
         layers.push(visual_selection_spans(0..1));
         let lines = render_viewport_rows(&viewport, &layers);
         assert_eq!(lines.len(), 3);

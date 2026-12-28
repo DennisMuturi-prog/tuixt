@@ -42,15 +42,15 @@ pub struct SyntaxEdit {
     pub new_end_position: Point,
 }
 
-impl SyntaxEdit {
-    fn to_input_edit(self) -> InputEdit {
-        InputEdit {
-            start_byte: self.start_byte,
-            old_end_byte: self.old_end_byte,
-            new_end_byte: self.new_end_byte,
-            start_position: self.start_position,
-            old_end_position: self.old_end_position,
-            new_end_position: self.new_end_position,
+impl From<SyntaxEdit> for InputEdit {
+    fn from(edit: SyntaxEdit) -> Self {
+        Self {
+            start_byte: edit.start_byte,
+            old_end_byte: edit.old_end_byte,
+            new_end_byte: edit.new_end_byte,
+            start_position: edit.start_position,
+            old_end_position: edit.old_end_position,
+            new_end_position: edit.new_end_position,
         }
     }
 }
@@ -111,6 +111,14 @@ pub struct PreparedSyntax<'a> {
     range: Range<usize>,
 }
 
+impl std::fmt::Debug for PreparedSyntax<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparedSyntax")
+            .field("range", &self.range)
+            .finish_non_exhaustive()
+    }
+}
+
 impl PreparedSyntax<'_> {
     /// Returns cached syntax highlight spans covering the prepared range.
     #[must_use]
@@ -127,10 +135,21 @@ pub struct SyntaxHighlighter {
     tree: Tree,
     window: SyntaxWindow,
     query: Query,
-    styles: Vec<Style>,
+    styles: Box<[Style]>,
     query_cursor: RefCell<QueryCursor>,
     generation: u64,
     cache: RefCell<HighlightCache>,
+}
+
+impl std::fmt::Debug for SyntaxHighlighter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SyntaxHighlighter")
+            .field("language", &self.language)
+            .field("window", &self.window)
+            .field("generation", &self.generation)
+            .field("styles_len", &self.styles.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl SyntaxHighlighter {
@@ -143,7 +162,7 @@ impl SyntaxHighlighter {
         let mut parser = Parser::new();
         parser.set_language(&ts_lang).ok()?;
         let query = Query::new(&ts_lang, highlights_query_source).ok()?;
-        let styles = build_capture_styles(query.capture_names());
+        let styles = build_capture_styles(query.capture_names()).into_boxed_slice();
         let (tree, window) = parse_initial(&mut parser, initial_content)?;
         Some(Self {
             language,
@@ -252,6 +271,8 @@ impl SyntaxHighlighter {
                 dirty: false,
             };
             self.generation = self.generation.wrapping_add(1);
+        } else {
+            self.window = SyntaxWindow::Invalidated;
         }
     }
 
@@ -261,13 +282,16 @@ impl SyntaxHighlighter {
         let len = text.len();
 
         if self.window == SyntaxWindow::FullDocument && len <= FULL_SYNTAX_PARSE_LIMIT {
-            self.tree.edit(&edit.to_input_edit());
+            self.tree.edit(&edit.into());
             if let Some(new_tree) = self.parser.parse_with_options(
                 &mut |byte_offset: usize, _position: Point| -> &[u8] { text.chunk_at(byte_offset) },
                 Some(&self.tree),
                 None,
             ) {
                 self.tree = new_tree;
+            } else {
+                // Force a fresh parse on next query instead of retaining a partially edited tree.
+                self.window = SyntaxWindow::Invalidated;
             }
             return;
         }
@@ -284,7 +308,7 @@ impl SyntaxHighlighter {
                 .saturating_sub(edit.old_end_byte)
                 .saturating_add(edit.new_end_byte)
                 .clamp(win_start, len);
-            self.tree.edit(&edit.to_input_edit());
+            self.tree.edit(&edit.into());
             self.window = SyntaxWindow::Window {
                 start: win_start,
                 end: new_win_end,
@@ -327,6 +351,7 @@ impl SyntaxHighlighter {
     ///
     /// Refreshes a dirty or out-of-window parse before querying so callers on
     /// large files can never observe a stale tree.
+    #[must_use]
     pub fn is_in_comment_or_string(&mut self, text: &dyn TextSource, byte_offset: usize) -> bool {
         let probe = byte_offset.saturating_sub(1);
         let ensure_end = byte_offset.max(probe.saturating_add(1)).min(text.len());
@@ -372,9 +397,9 @@ impl SyntaxHighlighter {
             let capture = mat.captures()[*capture_index];
             let byte_range = capture.node.byte_range();
             if byte_range.start < byte_range.end {
-                let style = self
-                    .styles
-                    .get(capture.index as usize)
+                let style = usize::try_from(capture.index)
+                    .ok()
+                    .and_then(|idx| self.styles.get(idx))
                     .copied()
                     .unwrap_or(DEFAULT_SYNTAX_STYLE);
                 spans.push(TextStyleSpan::new(byte_range, style));
@@ -392,6 +417,7 @@ impl SyntaxHighlighter {
 
 fn parse_initial(parser: &mut Parser, initial_content: &str) -> Option<(Tree, SyntaxWindow)> {
     if initial_content.len() <= FULL_SYNTAX_PARSE_LIMIT {
+        // INTENTIONAL: resetting included ranges to empty is always valid.
         let _ = parser.set_included_ranges(&[]);
         return Some((
             parser.parse(initial_content, None)?,
@@ -428,6 +454,7 @@ fn parse_initial(parser: &mut Parser, initial_content: &str) -> Option<(Tree, Sy
             },
         ))
     } else {
+        // INTENTIONAL: resetting included ranges to empty is always valid.
         let _ = parser.set_included_ranges(&[]);
         Some((
             parser.parse(initial_content, None)?,

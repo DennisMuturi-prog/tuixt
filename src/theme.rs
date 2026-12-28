@@ -57,8 +57,8 @@ pub const DOC_INLINE_CODE_BG: Color = Color::Rgb(34, 43, 68);
 pub const DEFAULT_SYNTAX_STYLE: Style = Style::new().fg(Color::Rgb(0xCD, 0xD6, 0xF4));
 
 #[must_use]
-pub fn overlay_style() -> Style {
-    Style::default().bg(OVERLAY).fg(TEXT)
+pub const fn overlay_style() -> Style {
+    Style::new().bg(OVERLAY).fg(TEXT)
 }
 
 /// Maps a tree-sitter highlight capture name to a terminal [`Style`].
@@ -113,8 +113,8 @@ pub fn build_capture_styles(capture_names: &[&str]) -> Vec<Style> {
 
 /// A small "keycap" style used in hints and confirmation dialogs.
 #[must_use]
-pub fn key_style(accent: Color) -> Style {
-    Style::default()
+pub const fn key_style(accent: Color) -> Style {
+    Style::new()
         .fg(accent)
         .bg(BADGE_BG)
         .add_modifier(Modifier::BOLD)

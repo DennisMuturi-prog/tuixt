@@ -1,3 +1,5 @@
+use std::fmt;
+
 use ratatui::{
     Frame,
     layout::Rect,
@@ -33,10 +35,27 @@ pub struct EditorViewportOptions<'a> {
     pub gutter_line_color: Option<&'a dyn Fn(usize) -> Option<Color>>,
 }
 
+impl fmt::Debug for EditorViewportOptions<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EditorViewportOptions")
+            .field("active_line", &self.active_line)
+            .field("gutter_line_color", &self.gutter_line_color.map(|_| "<fn>"))
+            .finish()
+    }
+}
+
+/// Reusable per-frame scratch buffers for [`draw_editor_viewport_with_scratch`].
+#[derive(Debug, Default)]
+pub struct EditorRenderScratch {
+    local_spans: Vec<(usize, usize, Style)>,
+    boundaries: Vec<usize>,
+    sweep_scratch: SweepScratch,
+}
+
 /// Returns the number of base-10 digits required to format `n`.
 #[inline]
 #[must_use]
-pub fn decimal_digits(mut n: usize) -> usize {
+pub const fn decimal_digits(mut n: usize) -> usize {
     let mut digits = 1usize;
     while n >= 10 {
         n /= 10;
@@ -155,7 +174,7 @@ pub fn render_spans_row(
         return;
     }
     let y = area.y;
-    let max_x = area.x + area.width;
+    let max_x = area.right();
     let base = Style::default().bg(bg);
     let mut x = area.x;
     for span in spans {
@@ -199,11 +218,37 @@ pub fn draw_editor_viewport(
     layers: &DecorationLayers,
     opts: EditorViewportOptions<'_>,
 ) {
+    draw_editor_viewport_with_scratch(
+        frame,
+        gutter_rect,
+        text_rect,
+        viewport,
+        layers,
+        opts,
+        &mut EditorRenderScratch::default(),
+    );
+}
+
+/// Direct renderer for the editor gutter and text viewport that reuses
+/// caller-owned scratch buffers across frames.
+pub fn draw_editor_viewport_with_scratch(
+    frame: &mut Frame,
+    gutter_rect: Rect,
+    text_rect: Rect,
+    viewport: &Viewport,
+    layers: &DecorationLayers,
+    opts: EditorViewportOptions<'_>,
+    scratch: &mut EditorRenderScratch,
+) {
     let window_text = viewport.window_text();
     let active_row = viewport.row_number();
     let show_active = opts.active_line == ActiveLineHighlight::Enabled;
     let number_width = (gutter_rect.width as usize).saturating_sub(1);
-    let mut line_number_display = viewport.top_visible_line().hard_line_info.hard_line_no + 1;
+    let mut line_number_display = viewport
+        .top_visible_line()
+        .hard_line_info
+        .hard_line_no
+        .saturating_add(1);
 
     let base_text_style = Style::default().fg(theme::TEXT).bg(theme::BG);
     let gutter_bg_style = Style::default().bg(theme::BG_GUTTER);
@@ -212,16 +257,23 @@ pub fn draw_editor_viewport(
     let text_max_x = text_rect.x.saturating_add(text_rect.width);
     let gutter_max_x = gutter_rect.x.saturating_add(gutter_rect.width);
 
-    let mut local_spans: Vec<(usize, usize, Style)> = Vec::with_capacity(32);
-    let mut boundaries: Vec<usize> = Vec::with_capacity(64);
-    let mut sweep_scratch = SweepScratch::default();
+    scratch.local_spans.clear();
+    scratch.boundaries.clear();
+    if !layers.is_empty() {
+        if scratch.local_spans.capacity() < 32 {
+            scratch.local_spans.reserve(32);
+        }
+        if scratch.boundaries.capacity() < 64 {
+            scratch.boundaries.reserve(64);
+        }
+    }
     let mut num_buf = [b' '; 20];
 
     let top_idx = viewport.top_visible_line().pos_into_render_lines;
     let max_rows = (text_rect.height as usize).min(viewport.height());
     let render_lines = viewport.render_lines();
     let render_slice = if top_idx < render_lines.len() {
-        let end = (top_idx + max_rows).min(render_lines.len());
+        let end = top_idx.saturating_add(max_rows).min(render_lines.len());
         &render_lines[top_idx..end]
     } else {
         &[]
@@ -243,33 +295,35 @@ pub fn draw_editor_viewport(
             } else {
                 theme::BG_GUTTER
             };
-            let diag_style = opts
-                .gutter_line_color
-                .and_then(|color_fn| color_fn(line_number_display - 1))
-                .map(|fg| {
-                    Style::default()
-                        .fg(fg)
-                        .bg(row_bg)
-                        .add_modifier(Modifier::BOLD)
-                });
-            let number_style = diag_style.unwrap_or_else(|| {
-                if is_current {
-                    Style::default()
-                        .fg(theme::ACCENT_BRIGHT)
-                        .bg(row_bg)
-                        .add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default().fg(theme::TEXT_DIM).bg(row_bg)
-                }
-            });
             let (show_num, next_line) = match line.line_type {
-                LineType::Independent | LineType::Empty => (true, Some(line_number_display + 1)),
+                LineType::Independent | LineType::Empty => {
+                    (true, Some(line_number_display.saturating_add(1)))
+                }
                 LineType::Start => (true, None),
                 LineType::Between => (false, None),
-                LineType::End => (false, Some(line_number_display + 1)),
+                LineType::End => (false, Some(line_number_display.saturating_add(1))),
             };
             let mut gx = gutter_rect.x;
             if show_num && number_width > 0 {
+                let diag_style = opts
+                    .gutter_line_color
+                    .and_then(|color_fn| color_fn(line_number_display - 1))
+                    .map(|fg| {
+                        Style::default()
+                            .fg(fg)
+                            .bg(row_bg)
+                            .add_modifier(Modifier::BOLD)
+                    });
+                let number_style = diag_style.unwrap_or_else(|| {
+                    if is_current {
+                        Style::default()
+                            .fg(theme::ACCENT_BRIGHT)
+                            .bg(row_bg)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(theme::TEXT_DIM).bg(row_bg)
+                    }
+                });
                 let w = format_right_aligned_usize(line_number_display, number_width, &mut num_buf);
                 let count = w.min(number_width);
                 let count_u16 = u16::try_from(count).unwrap_or(u16::MAX);
@@ -363,18 +417,18 @@ pub fn draw_editor_viewport(
                 let global_end = global_start.saturating_add(content.len());
                 layers.collect_local_spans(
                     global_start..global_end,
-                    &mut local_spans,
-                    &mut boundaries,
+                    &mut scratch.local_spans,
+                    &mut scratch.boundaries,
                 );
-                if local_spans.is_empty() {
+                if scratch.local_spans.is_empty() {
                     x = write_str_to_row(buf, x, y, text_max_x, content, base_text_style);
                 } else {
-                    boundaries.sort_unstable();
-                    boundaries.dedup();
+                    scratch.boundaries.sort_unstable();
+                    scratch.boundaries.dedup();
                     sweep_local_spans(
-                        &local_spans,
-                        &boundaries,
-                        &mut sweep_scratch,
+                        &scratch.local_spans,
+                        &scratch.boundaries,
+                        &mut scratch.sweep_scratch,
                         |seg_start, seg_end, resolved_style| {
                             if x >= text_max_x
                                 || !content.is_char_boundary(seg_start)

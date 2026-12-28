@@ -46,10 +46,12 @@ impl Viewport {
                 for _ in 0..count {
                     if self.line_column > 0 {
                         self.move_left(tree);
-                        self.cursor.col_hint = self.line_column;
-                        self.compute_new_horizontal_start_line();
+                    } else {
+                        break;
                     }
                 }
+                self.cursor.col_hint = self.line_column;
+                self.compute_new_horizontal_start_line();
             }
             Motion::Right => {
                 let content_len = tree.get_tree_len();
@@ -214,7 +216,9 @@ impl Viewport {
 
     pub fn jump_to_byte_offset(&mut self, tree: &PieceTree, target_offset: usize) {
         let target_offset = target_offset.min(tree.get_tree_len());
-        let buf_end = self.buffer_start_index + self.window_text.len();
+        let buf_end = self
+            .buffer_start_index
+            .saturating_add(self.window_text.len());
         if target_offset < self.buffer_start_index || target_offset >= buf_end {
             let total_lines = tree.get_line_feed_count() + 1;
             let target_line = tree
@@ -352,7 +356,7 @@ impl Viewport {
         }
         if !self.wrap {
             let top_hard = self.top_visible_line.hard_line_info.hard_line_no;
-            let cur_hard = top_hard + self.row_number;
+            let cur_hard = top_hard.saturating_add(self.row_number);
             let target_hard = cur_hard.saturating_sub(steps);
             if target_hard >= top_hard {
                 self.row_number = target_hard - top_hard;
@@ -408,7 +412,7 @@ impl Viewport {
                     let mut cur_end_hard = top_hard;
                     let mut rows_remaining = rem;
                     let mut bytes_scanned = 0usize;
-                    let mut temp_vp = Viewport::new(width, height, true);
+                    let mut temp_vp = Self::new(width, height, true);
                     let mut found = (0usize, 0usize);
 
                     while cur_end_hard > 0 {
@@ -507,11 +511,15 @@ impl Viewport {
             let max_line = total_lines.saturating_sub(1);
             let height = self.height.max(1);
             let top_hard = self.top_visible_line.hard_line_info.hard_line_no;
-            let cur_hard = top_hard + self.row_number;
+            let cur_hard = top_hard.saturating_add(self.row_number);
             let target_hard = cur_hard.saturating_add(steps).min(max_line);
-            if target_hard < top_hard + height {
+            if target_hard < top_hard.saturating_add(height) {
                 let target_row = target_hard - top_hard;
-                let needed_render = self.top_visible_line.pos_into_render_lines + target_row + 1;
+                let needed_render = self
+                    .top_visible_line
+                    .pos_into_render_lines
+                    .saturating_add(target_row)
+                    .saturating_add(1);
                 if needed_render > self.render_lines.len() {
                     self.fill_render_lines_for_viewport(tree);
                 }
@@ -521,7 +529,7 @@ impl Viewport {
                     .saturating_sub(self.top_visible_line.pos_into_render_lines);
                 self.row_number = min(target_row, remaining.saturating_sub(1));
             } else {
-                let new_top = target_hard + 1 - height;
+                let new_top = target_hard.saturating_add(1).saturating_sub(height);
                 let offset = tree.get_start_offset_of_a_line(new_top);
                 self.buffer_start_index = offset;
                 self.top_visible_line = TopVisibleLine {
@@ -611,13 +619,13 @@ impl Viewport {
         let start_scan_offset = cur_top_offset;
 
         for step_idx in 0..steps {
-            if self.row_number + 1 >= height {
+            if self.row_number.saturating_add(1) >= height {
                 let pos = self.top_visible_line.pos_into_render_lines;
-                if pos + height < self.render_lines.len() {
+                if pos.saturating_add(height) < self.render_lines.len() {
                     self.step_top_visible_down_buffered();
                 } else if self.has_more_render_lines_available(tree) {
                     self.fill_render_lines_for_viewport(tree);
-                    if pos + height < self.render_lines.len() {
+                    if pos.saturating_add(height) < self.render_lines.len() {
                         self.step_top_visible_down_buffered();
                     } else {
                         break;
@@ -884,8 +892,9 @@ impl Viewport {
         }
         let local_index = self.cursor.index.saturating_sub(self.buffer_start_index);
         let bytes = self.window_text.as_bytes();
-        let step = if bytes.get(local_index) == Some(&b'\r')
-            && bytes.get(local_index + 1) == Some(&b'\n')
+        let step = if bytes
+            .get(local_index..)
+            .is_some_and(|s| s.starts_with(b"\r\n"))
         {
             2
         } else {
@@ -1165,7 +1174,7 @@ impl Viewport {
             self.column_number = self.line_column.min(max_visible_col);
             return;
         }
-        let end_of_line = self.start_of_line + max_visible_col;
+        let end_of_line = self.start_of_line.saturating_add(max_visible_col);
         if self.line_column < self.start_of_line {
             self.start_of_line = self.line_column;
         } else if self.line_column > end_of_line {

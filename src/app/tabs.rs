@@ -95,6 +95,7 @@ impl App {
             return;
         };
         for doc in ws.documents_mut() {
+            // INTENTIONAL: clearing LSP state during session teardown/reset; caller discards closed status.
             let _ = doc.lsp.mark_closed();
             doc.diagnostics.clear();
         }
@@ -280,7 +281,7 @@ impl App {
                 }
                 self.close_current_tab();
             }
-            KeyCode::Char('n') | KeyCode::Char('q') => {
+            KeyCode::Char('n' | 'q') => {
                 if let Some(ws) = self.editor_mut() {
                     ws.set_close_tab_confirm(false);
                 }
@@ -448,21 +449,21 @@ mod tests {
         let active_id = app.lsp.session_id().unwrap();
         let (lsp_tx, _lsp_rx) = mpsc::channel();
 
-        app.process_ui_event(UIEvent::Lsp(LspEvent::Initialized {
+        app.process_ui_event(UIEvent::Lsp(Box::new(LspEvent::Initialized {
             session_id: active_id + 100,
             sender: lsp_tx.clone(),
             server_capabilities: Box::default(),
             server_info: None,
-        }))
+        })))
         .unwrap();
         assert!(!app.lsp.is_ready());
 
-        app.process_ui_event(UIEvent::Lsp(LspEvent::Initialized {
+        app.process_ui_event(UIEvent::Lsp(Box::new(LspEvent::Initialized {
             session_id: active_id,
             sender: lsp_tx,
             server_capabilities: Box::default(),
             server_info: None,
-        }))
+        })))
         .unwrap();
         assert!(app.lsp.is_ready());
         app.lsp.set_show_message_request_for_test(
@@ -474,18 +475,18 @@ mod tests {
             ),
         );
 
-        app.process_ui_event(UIEvent::Lsp(LspEvent::SetupFailed {
+        app.process_ui_event(UIEvent::Lsp(Box::new(LspEvent::SetupFailed {
             session_id: active_id + 100,
             message: "stale failure".to_string(),
-        }))
+        })))
         .unwrap();
         assert!(app.lsp.has_session());
         assert!(app.lsp.is_ready());
 
-        app.process_ui_event(UIEvent::Lsp(LspEvent::SetupFailed {
+        app.process_ui_event(UIEvent::Lsp(Box::new(LspEvent::SetupFailed {
             session_id: active_id,
             message: "clangd missing".to_string(),
-        }))
+        })))
         .unwrap();
         assert!(!app.lsp.has_session());
         assert!(!app.lsp.is_ready());

@@ -36,6 +36,16 @@ pub(super) fn clamp_popup_scroll(selected: usize, scroll_offset: &mut usize, max
     }
 }
 
+const fn matching_pair_str(ch: char) -> Option<&'static str> {
+    match ch {
+        '(' => Some("()"),
+        '[' => Some("[]"),
+        '{' => Some("{}"),
+        '"' => Some("\"\""),
+        _ => None,
+    }
+}
+
 fn split_line_ending(line: &str) -> (&str, &str) {
     if let Some(content) = line.strip_suffix("\r\n") {
         (content, "\r\n")
@@ -68,7 +78,7 @@ impl App {
 
     pub(super) fn yank_current_line(&mut self) {
         let range = self.current_line_byte_range();
-        let mut yanked = String::new();
+        let mut yanked = String::with_capacity(range.len().saturating_add(1));
         if !range.is_empty() {
             self.active_document()
                 .tree()
@@ -85,7 +95,7 @@ impl App {
         let line_no = self.active_document().current_hard_line();
         let total_lines = self.active_document().tree().get_line_feed_count() + 1;
         let line_range = self.current_line_byte_range();
-        let mut yanked = String::new();
+        let mut yanked = String::with_capacity(line_range.len().saturating_add(1));
         if !line_range.is_empty() {
             self.active_document().tree().get_sub_text(
                 &mut yanked,
@@ -233,6 +243,12 @@ impl App {
         Ok(())
     }
 
+    /// Saves the active document to disk.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if there is no active document, if no file path is
+    /// specified, or if atomically writing the file fails.
     pub fn save_file(&mut self) -> io::Result<()> {
         let Some(active) = self.editor().map(EditorWorkspace::active_index) else {
             return Err(io::Error::new(
@@ -400,7 +416,7 @@ impl App {
         if range.is_empty() {
             return None;
         }
-        let mut yanked = String::new();
+        let mut yanked = String::with_capacity(range.len());
         self.active_document()
             .tree()
             .get_sub_text(&mut yanked, range.start, range.len());
@@ -727,7 +743,7 @@ impl App {
                     self.exit_visual_mode();
                 }
                 _ if has_ctrl_or_alt(&key) => {}
-                KeyCode::Char('d') | KeyCode::Char('x') => {
+                KeyCode::Char('d' | 'x') => {
                     if let Some(range) = self.yank_visual_selection() {
                         self.delete(range.start, range.len());
                         self.fix_normal_cursor_after_mutation();
@@ -766,7 +782,7 @@ impl App {
                 self.lsp_did_close_all();
                 self.exit = true;
             }
-            KeyCode::Char('n') | KeyCode::Char('q') if plain => {
+            KeyCode::Char('n' | 'q') if plain => {
                 self.lsp_did_close_all();
                 self.exit = true;
             }
@@ -1033,7 +1049,7 @@ impl App {
             }
         }
 
-        if let Some(close) = Self::matching_closing_pair(value) {
+        if let Some(pair_str) = matching_pair_str(value) {
             let (before, at) = self.char_before_and_at_cursor();
             let in_comment_or_string = if value == '"' && before != Some('\\') {
                 self.is_cursor_in_comment_or_string()
@@ -1043,12 +1059,6 @@ impl App {
             let should_close = at.is_none_or(|c| !c.is_alphanumeric() && c != '_' && c != '"')
                 && (value != '"' || (before != Some('\\') && !in_comment_or_string));
             if should_close {
-                let pair = [
-                    u8::try_from(value).expect("auto-pair open delimiter is ASCII"),
-                    u8::try_from(close).expect("auto-pair close delimiter is ASCII"),
-                ];
-                let pair_str =
-                    std::str::from_utf8(&pair).expect("auto-pair delimiters are valid UTF-8");
                 self.insert_with_cursor_offset(
                     self.active_viewport().cursor_index(),
                     pair_str,
@@ -1173,7 +1183,7 @@ impl App {
         if let Some(range) = self.visual_selection_range()
             && !range.is_empty()
         {
-            let mut selected = String::new();
+            let mut selected = String::with_capacity(range.len());
             self.active_document()
                 .tree()
                 .get_sub_text(&mut selected, range.start, range.len());
@@ -1200,7 +1210,7 @@ mod tests {
         view::CursorMode,
     };
     use gen_lsp_types::{CompletionItem, DefinitionProvider, Documentation, ServerCapabilities};
-    use std::{path::PathBuf, sync::mpsc};
+    use std::{fmt::Write as _, path::PathBuf, sync::mpsc};
 
     fn test_app(content: &str) -> App {
         let (_tx, rx) = mpsc::channel();
@@ -1462,7 +1472,10 @@ mod tests {
 
     #[test]
     fn scrolled_undo_and_redo_normalize_viewport_and_mark_dirty() {
-        let content: String = (0..40).map(|i| format!("line-{i:02}-content\n")).collect();
+        let mut content = String::new();
+        for i in 0..40 {
+            let _ = writeln!(content, "line-{i:02}-content");
+        }
         for wrap in [false, true] {
             let (_tx, rx) = mpsc::channel();
             let mut app = App::with_viewport(&content, 20, 8, wrap, "scrolled.txt".to_string(), rx);
@@ -1535,9 +1548,10 @@ mod tests {
 
     #[test]
     fn delete_before_top_visible_line_and_before_buffer_start_keeps_viewport_consistent() {
-        let content: String = (0..30)
-            .map(|i| format!("line-{i:02}-abcdefghijklmno\n"))
-            .collect();
+        let mut content = String::new();
+        for i in 0..30 {
+            let _ = writeln!(content, "line-{i:02}-abcdefghijklmno");
+        }
         let (_tx, rx) = mpsc::channel();
         let mut app = App::with_viewport(&content, 12, 6, true, "del_scroll.txt".to_string(), rx);
         app.active_document_mut().refresh_window();
@@ -2257,7 +2271,10 @@ mod tests {
 
     #[test]
     fn enter_and_open_line_at_bottom_row_preserve_hard_line_queried_invariant() {
-        let content: String = (0..50).map(|i| format!("line-{i:02}\n")).collect();
+        let mut content = String::new();
+        for i in 0..50 {
+            let _ = writeln!(content, "line-{i:02}");
+        }
         let mut app = test_app(&content);
 
         for _ in 0..23 {
@@ -2314,7 +2331,10 @@ mod tests {
         assert_eq!(app.active_document().current_hard_line(), 2);
         assert_eq!(app.active_viewport().cursor_index(), 13);
 
-        let many: String = (0..12).map(|i| format!("row{i:02}\n")).collect();
+        let mut many = String::new();
+        for i in 0..12 {
+            let _ = writeln!(many, "row{i:02}");
+        }
         let (_tx, rx) = mpsc::channel();
         let mut scroll_app = App::with_viewport(&many, 40, 5, false, "scroll.txt".to_string(), rx);
         scroll_app

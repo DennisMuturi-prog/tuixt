@@ -52,7 +52,7 @@ impl OpenLspDocument {
 
     #[must_use]
     pub(super) fn next_version(&self) -> i32 {
-        self.version + 1
+        self.version.saturating_add(1)
     }
 
     pub(super) fn set_version(&mut self, version: i32) {

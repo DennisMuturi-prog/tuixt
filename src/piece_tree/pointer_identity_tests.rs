@@ -36,7 +36,7 @@ fn next_reports_no_successor_for_structural_twin_right_child() {
     // `right` is the right child of `parent` (which has no right subtree),
     // so it has no in-order successor. `left` is a structural twin of
     // `right`, which must not be mistaken for it.
-    let mut path = NodePath::from_slice(&[parent.deref(), right.deref()]);
+    let mut path = NodePath::from_slice(&[&*parent, &*right]);
 
     assert!(
         !tree.next(&mut path),
@@ -57,11 +57,11 @@ fn next_ascends_to_the_real_ancestor_not_a_structural_twin() {
     // `right` is the right child of `parent`; `parent` is the left child of
     // `grandparent`, so the successor of `right` is `grandparent`. The
     // structurally-equal `left` must not be treated as `right`.
-    let mut path = NodePath::from_slice(&[grandparent.deref(), parent.deref(), right.deref()]);
+    let mut path = NodePath::from_slice(&[&*grandparent, &*parent, &*right]);
 
     assert!(tree.next(&mut path));
     assert!(
-        std::ptr::eq(PieceTree::last(&path), grandparent.deref()),
+        std::ptr::eq(PieceTree::last(&path), &*grandparent),
         "successor must be `grandparent`, not the structurally-equal `parent`"
     );
 }

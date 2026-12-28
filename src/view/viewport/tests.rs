@@ -1,3 +1,5 @@
+use std::fmt::Write;
+
 use textwrap::{Options, WrapAlgorithm, wrap};
 
 use super::*;
@@ -423,7 +425,10 @@ fn move_up_steps_from_trailing_empty_eof_line_is_exact_and_huge_counts_are_bound
     assert_eq!(vp.top_visible_line().hard_line_info.hard_line_no, 3);
     assert_eq!(vp.cursor_index(), 18);
 
-    let big: String = (0..500).map(|i| format!("line-{i:04}-payload\n")).collect();
+    let mut big = String::new();
+    for i in 0..500 {
+        let _ = writeln!(big, "line-{i:04}-payload");
+    }
     let (big_tree, mut big_vp) = viewport_for(&big, 20, 10, true);
     big_vp.move_down_steps(&big_tree, 10_000_000, CursorMode::Normal);
     assert_eq!(big_vp.current_hard_line(), 500);
@@ -506,7 +511,10 @@ fn empty_render_lines_do_not_panic_in_movement_or_positioning_helpers() {
 
 #[test]
 fn reanchor_to_line_loads_past_initial_window_and_stops_at_eof() {
-    let content: String = (0..30).map(|i| format!("line {i}\n")).collect();
+    let mut content = String::new();
+    for i in 0..30 {
+        let _ = writeln!(content, "line {i}");
+    }
     let (tree, mut vp) = viewport_for(&content, 40, 5, false);
     vp.set_cursor_index(content.len());
     vp.reanchor_to_line(&tree, 0);
@@ -541,9 +549,10 @@ fn selection_range_respects_cursor_mode_and_grapheme_boundaries() {
 
 #[test]
 fn sync_after_insertion_and_deletion_and_restore_top_keep_invariants() {
-    let content: String = (0..30)
-        .map(|i| format!("line-{i:02}-abcdefghijklmno\n"))
-        .collect();
+    let mut content = String::new();
+    for i in 0..30 {
+        let _ = writeln!(content, "line-{i:02}-abcdefghijklmno");
+    }
     let (mut tree, mut vp) = viewport_for(&content, 12, 6, true);
     for _ in 0..20 {
         vp.move_down(&tree, CursorMode::Normal);
@@ -581,4 +590,47 @@ fn sync_after_insertion_and_deletion_and_restore_top_keep_invariants() {
     vp.restore_top_and_cursor(&tree, saved_top, saved_cursor);
     assert_eq!(vp.cursor_index(), saved_cursor);
     assert!(vp.row_number() < vp.height());
+}
+
+#[test]
+fn motion_left_with_usize_max_does_not_spin_at_line_start() {
+    let (tree, mut vp) = viewport_for("hello world\nsecond line", 40, 10, false);
+    assert_eq!(vp.line_column(), 0);
+    vp.apply_motion(&tree, Motion::Left, usize::MAX, CursorMode::Normal);
+    assert_eq!(vp.cursor_index(), 0);
+    assert_eq!(vp.line_column(), 0);
+    assert_eq!(vp.col_hint(), 0);
+
+    vp.apply_motion(&tree, Motion::Right, 5, CursorMode::Normal);
+    assert_eq!(vp.line_column(), 5);
+    vp.apply_motion(&tree, Motion::Left, usize::MAX, CursorMode::Normal);
+    assert_eq!(vp.cursor_index(), 0);
+    assert_eq!(vp.line_column(), 0);
+    assert_eq!(vp.col_hint(), 0);
+}
+
+#[test]
+fn grapheme_before_cursor_metrics_at_offset_one_on_crlf() {
+    let (tree, mut vp) = viewport_for("\r\n", 40, 10, false);
+    vp.set_cursor_index(1);
+    assert_eq!(
+        vp.grapheme_before_cursor_metrics(&tree),
+        Some((1, crate::text::fast_str_width("\r")))
+    );
+
+    // Exercise the `rel == 0` fallback branch when cursor == 1.
+    vp.top_visible_line = TopVisibleLine {
+        pos_into_render_lines: 0,
+        hard_line_info: HardLineInfo {
+            start_idx_in_global_buf: 2,
+            hard_line_no: 1,
+            pos_into_render_lines: 0,
+        },
+    };
+    assert_eq!(vp.grapheme_before_cursor_metrics(&tree), Some((1, 0)));
+
+    // At cursor == 2 (after "\r\n"), the fallback branch should report 2 bytes.
+    vp.buffer_start_index = 2;
+    vp.set_cursor_index(2);
+    assert_eq!(vp.grapheme_before_cursor_metrics(&tree), Some((2, 0)));
 }

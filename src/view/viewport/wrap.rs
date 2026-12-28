@@ -193,21 +193,24 @@ impl Viewport {
         width: usize,
         mut slice_len: usize,
         mut truncated: bool,
-    ) -> (Vec<(usize, usize)>, bool) {
+        pieces: &mut Vec<(usize, usize)>,
+    ) -> bool {
         let options = Options::new(width)
             .wrap_algorithm(WrapAlgorithm::FirstFit)
             .preserve_trailing_space(true);
         loop {
-            let mut pieces: Vec<(usize, usize)> = wrap(&slice[..slice_len], &options)
-                .into_iter()
-                .map(|line| (line.len(), fast_str_width(&line)))
-                .collect();
+            pieces.clear();
+            pieces.extend(
+                wrap(&slice[..slice_len], &options)
+                    .into_iter()
+                    .map(|line| (line.len(), fast_str_width(&line))),
+            );
             if !truncated {
-                return (pieces, false);
+                return false;
             }
             if pieces.len() >= 2 {
                 pieces.pop();
-                return (pieces, true);
+                return true;
             }
             let next_budget = slice_len
                 .saturating_mul(2)
@@ -354,6 +357,7 @@ impl Viewport {
 
     pub(super) fn process_wrap_until(&mut self, target_render_lines: usize, text_len: usize) {
         let width = self.width.max(1);
+        let mut pieces: Vec<(usize, usize)> = Vec::new();
         while self.render_lines.len() < target_render_lines {
             let needed = target_render_lines.saturating_sub(self.render_lines.len());
             if let Some(pending) = self.wrap_pending_line {
@@ -390,8 +394,13 @@ impl Viewport {
                     );
                     continue;
                 }
-                let (pieces, still_truncated) =
-                    Self::wrap_non_ascii_bounded(remaining, width, slice_len, truncated);
+                let still_truncated = Self::wrap_non_ascii_bounded(
+                    remaining,
+                    width,
+                    slice_len,
+                    truncated,
+                    &mut pieces,
+                );
                 if pieces.is_empty() {
                     self.wrap_pending_line = None;
                     self.append_ending_to_last_line(pending.ending_len);
@@ -455,7 +464,7 @@ impl Viewport {
             let line_str = &rest[..content_len];
             let obviously_wraps = content_len > width.saturating_mul(4);
             let line_width = if obviously_wraps {
-                width + 1
+                width.saturating_add(1)
             } else {
                 fast_str_width(line_str)
             };
@@ -487,8 +496,8 @@ impl Viewport {
                 );
                 continue;
             }
-            let (pieces, still_truncated) =
-                Self::wrap_non_ascii_bounded(line_str, width, slice_len, truncated);
+            let still_truncated =
+                Self::wrap_non_ascii_bounded(line_str, width, slice_len, truncated, &mut pieces);
             let total = pieces.len();
             if total == 0 {
                 self.render_lines.push(TextEditorLine {

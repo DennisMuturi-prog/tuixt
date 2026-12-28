@@ -46,7 +46,7 @@ impl EditorLayout {
     #[must_use]
     pub(super) fn gutter_width_for_line_count(line_count: usize) -> u16 {
         let digits = crate::render::decimal_digits(line_count.max(1)).clamp(3, 10);
-        (digits + 2) as u16
+        u16::try_from(digits + 2).unwrap_or(12)
     }
 
     #[must_use]
@@ -115,12 +115,12 @@ impl EditorLayout {
 
     #[must_use]
     pub(super) fn content_width(&self) -> usize {
-        self.text.width.max(1) as usize
+        usize::from(self.text.width.max(1))
     }
 
     #[must_use]
     pub(super) fn content_height(&self) -> usize {
-        self.text.height.max(1) as usize
+        usize::from(self.text.height.max(1))
     }
 }
 
