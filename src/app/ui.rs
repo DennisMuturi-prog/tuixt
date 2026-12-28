@@ -428,12 +428,22 @@ impl App {
         EditorLayout::gutter_width_for_line_count(self.active_line_count())
     }
 
-    pub(super) fn draw_synchronized(&mut self, terminal: &mut DefaultTerminal) -> io::Result<()> {
+    pub(super) fn draw_synchronized<W: io::Write>(
+        &mut self,
+        terminal: &mut Terminal<CrosstermBackend<W>>,
+    ) -> io::Result<()> {
         let desired_cursor_style = self.desired_cursor_style();
         let sync_cursor = self.last_cursor_style != Some(desired_cursor_style);
-        execute!(terminal.backend_mut(), BeginSynchronizedUpdate)?;
+        // Queue BeginSynchronizedUpdate and Hide before `terminal.draw` writes
+        // cell diffs so terminals without DEC Mode 2026 support never show the
+        // hardware cursor jumping across intermediate cells during redraws.
+        queue!(
+            terminal.backend_mut(),
+            BeginSynchronizedUpdate,
+            cursor::Hide
+        )?;
         let cursor_res = if sync_cursor {
-            execute!(terminal.backend_mut(), desired_cursor_style)
+            queue!(terminal.backend_mut(), desired_cursor_style)
         } else {
             Ok(())
         };
@@ -2220,5 +2230,63 @@ mod tests {
             );
         let docs_hint = hint_row(&app);
         assert!(docs_hint.contains("(F2/Esc) list"), "got: {docs_hint}");
+    }
+
+    #[test]
+    fn draw_synchronized_hides_cursor_before_writing_cells_and_restores_it() {
+        #[derive(Clone, Default)]
+        struct SharedBuf(Rc<RefCell<Vec<u8>>>);
+
+        impl io::Write for SharedBuf {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.borrow_mut().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let mut app = App::new("alpha\nbeta\ngamma\n", 40, 12, false, "test.rs", rx);
+        app.active_document_mut().refresh_window();
+
+        let shared = SharedBuf::default();
+        let backend = CrosstermBackend::new(shared.clone());
+        let mut terminal = Terminal::with_options(
+            backend,
+            ratatui::TerminalOptions {
+                viewport: ratatui::Viewport::Fixed(Rect::new(0, 0, 40, 12)),
+            },
+        )
+        .unwrap();
+
+        // Frame 1 establishes the visible cursor.
+        app.draw_synchronized(&mut terminal).unwrap();
+        shared.0.borrow_mut().clear();
+
+        // Frame 2 moves down (changing cells) and must still hide the cursor before
+        // emitting cell diffs, then show it again before EndSynchronizedUpdate.
+        app.apply_editor_motion(Motion::Down, 1);
+        app.draw_synchronized(&mut terminal).unwrap();
+
+        let bytes = shared.0.borrow();
+        let out = String::from_utf8_lossy(&bytes);
+        let begin_sync = out
+            .find("\x1b[?2026h")
+            .expect("expected BeginSynchronizedUpdate");
+        let hide = out.find("\x1b[?25l").expect("expected cursor::Hide");
+        let show = out.rfind("\x1b[?25h").expect("expected cursor::Show");
+        let end_sync = out
+            .rfind("\x1b[?2026l")
+            .expect("expected EndSynchronizedUpdate");
+
+        assert!(
+            begin_sync < hide,
+            "BeginSynchronizedUpdate must precede Hide"
+        );
+        assert!(hide < show, "Hide must precede Show");
+        assert!(show < end_sync, "Show must precede EndSynchronizedUpdate");
     }
 }

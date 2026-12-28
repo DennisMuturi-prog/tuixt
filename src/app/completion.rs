@@ -442,6 +442,16 @@ impl CompletionSession {
             CompletionState::Closed => PreviousCompletion::default(),
         };
 
+        if items.iter().any(|item| item.sort_text.is_some()) {
+            // LSP spec: when `sortText` is omitted, fall back to `label`.
+            items.sort_by(|a, b| {
+                a.sort_text
+                    .as_deref()
+                    .unwrap_or(&a.label)
+                    .cmp(b.sort_text.as_deref().unwrap_or(&b.label))
+            });
+        }
+
         let mut resolved_indices = HashSet::new();
         if !prev.resolved.is_empty() {
             for (idx, item) in items.iter_mut().enumerate() {
@@ -2039,6 +2049,79 @@ mod tests {
         let resized =
             session.cached_doc_buffer(&mut doc_lines_cache, &doc_item, DocLoadingState::Idle, 30);
         assert!(!Rc::ptr_eq(&first, &resized));
+    }
+
+    #[test]
+    fn on_items_received_sorts_by_sort_text_when_present() {
+        let mut session = CompletionSession::new();
+        session.begin_fetch(CompletionTriggerSource::Manual);
+        assert_eq!(
+            session.on_items_received(
+                vec![
+                    CompletionItem {
+                        label: "String".to_string(),
+                        kind: Some(CompletionItemKind::EnumMember),
+                        sort_text: Some("7fffffec".to_string()),
+                        detail: Some(
+                            "(use gen_lsp_types::ChangeNotifications::String)".to_string()
+                        ),
+                        ..Default::default()
+                    },
+                    CompletionItem {
+                        label: "String".to_string(),
+                        kind: Some(CompletionItemKind::Struct),
+                        sort_text: Some("7fffffe7".to_string()),
+                        ..Default::default()
+                    },
+                ],
+                false,
+                "Str",
+                Mode::Insert,
+            ),
+            CompletionReceiveOutcome::Opened
+        );
+        let items = session.items().unwrap();
+        assert_eq!(items[0].kind, Some(CompletionItemKind::Struct));
+        assert_eq!(items[1].kind, Some(CompletionItemKind::EnumMember));
+
+        // Verify `String::` places `new` before trait auto-import methods.
+        session.begin_fetch(CompletionTriggerSource::Character);
+        assert_eq!(
+            session.on_items_received(
+                vec![
+                    CompletionItem {
+                        label: "stylize".to_string(),
+                        sort_text: Some("7ffffff8".to_string()),
+                        ..Default::default()
+                    },
+                    CompletionItem {
+                        label: "new".to_string(),
+                        sort_text: Some("7fffffd8".to_string()),
+                        ..Default::default()
+                    },
+                ],
+                false,
+                "",
+                Mode::Insert,
+            ),
+            CompletionReceiveOutcome::Opened
+        );
+        let items = session.items().unwrap();
+        assert_eq!(items[0].label, "new");
+        assert_eq!(items[1].label, "stylize");
+
+        // When no item provides `sort_text`, server order is preserved.
+        let mut unsorted_session = CompletionSession::new();
+        unsorted_session.begin_fetch(CompletionTriggerSource::Manual);
+        unsorted_session.on_items_received(
+            vec![item("zeta"), item("alpha")],
+            false,
+            "",
+            Mode::Insert,
+        );
+        let unsorted_items = unsorted_session.items().unwrap();
+        assert_eq!(unsorted_items[0].label, "zeta");
+        assert_eq!(unsorted_items[1].label, "alpha");
     }
 
     #[test]

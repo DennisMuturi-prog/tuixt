@@ -12,14 +12,15 @@ use std::{
 };
 
 use crossterm::{
-    cursor::SetCursorStyle,
+    cursor::{self, SetCursorStyle},
     event::KeyEvent,
-    execute,
+    execute, queue,
     terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate},
 };
 use gen_lsp_types::MessageType;
 use ratatui::{
-    DefaultTerminal,
+    Terminal,
+    backend::CrosstermBackend,
     crossterm::event::{self, KeyCode, KeyModifiers},
     layout::Rect,
 };
@@ -508,7 +509,10 @@ impl App {
     ///
     /// Returns an error if terminal rendering fails, an [`UIEvent::InputError`]
     /// is received, or the UI event channel disconnects before exit.
-    pub fn run(&mut self, terminal: &mut DefaultTerminal) -> Result<(), Box<dyn Error>> {
+    pub fn run<W: io::Write>(
+        &mut self,
+        terminal: &mut Terminal<CrosstermBackend<W>>,
+    ) -> Result<(), Box<dyn Error>> {
         if let Some(ws) = self.editor_mut() {
             ws.active_mut().refresh_window();
         }

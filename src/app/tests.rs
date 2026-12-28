@@ -7,7 +7,6 @@ use gen_lsp_types::{
     Hover, HoverProvider, Location, MarkupContent, MarkupKind, Position as LspPosition,
     ProgressToken, Range as LspRange, ServerCapabilities, TextEdit, WorkspaceEdit,
 };
-use ratatui::style::Color;
 
 use super::completion::CompletionSession;
 use super::document::file_path_to_uri;
@@ -524,13 +523,13 @@ fn lsp_diagnostics_navigation_and_rendering() {
     // Gutter colors line 1 red and line 2 yellow, and text underlines the diagnostic span
     let buf = app.render_to_buffer();
     let (gutter_rect, text_rect) = app.rendered_editor_rects(buf.area);
-    assert_eq!(buf[(gutter_rect.x, gutter_rect.y + 1)].fg, Color::Red);
-    assert_eq!(buf[(gutter_rect.x, gutter_rect.y + 2)].fg, Color::Yellow);
+    assert_eq!(buf[(gutter_rect.x, gutter_rect.y + 1)].fg, theme::RED);
+    assert_eq!(buf[(gutter_rect.x, gutter_rect.y + 2)].fg, theme::YELLOW);
 
     let has_underlined_red = (text_rect.x..text_rect.right()).any(|x| {
         let cell = &buf[(x, text_rect.y + 1)];
         cell.modifier.contains(ratatui::style::Modifier::UNDERLINED)
-            && cell.underline_color == Color::Red
+            && cell.underline_color == theme::RED
     });
     assert!(has_underlined_red);
 }

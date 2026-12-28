@@ -1,60 +1,61 @@
 //! Cohesive colour palette and styling helpers shared by every screen.
 //!
-//! The palette is a deep midnight blue theme with soft, high-contrast syntax
+//! The palette is an Everforest Dark theme with deep forest-slate surfaces,
+//! warm cream text, and soft moss green, warm sand, eucalyptus aqua, and coral
 //! accents. Keeping it in one place makes the editor, launcher, sidebar and
 //! floating surfaces feel like one polished product.
 
 use ratatui::style::{Color, Modifier, Style};
 
 // Base surfaces
-pub const BG_DEEP: Color = Color::Rgb(11, 13, 21);
-pub const BG: Color = Color::Rgb(15, 17, 26);
-pub const BG_HEADER: Color = Color::Rgb(21, 24, 38);
-pub const BG_BREADCRUMB: Color = Color::Rgb(17, 20, 32);
-pub const BG_GUTTER: Color = Color::Rgb(13, 15, 23);
-pub const BG_ACTIVE_LINE: Color = Color::Rgb(25, 30, 48);
-pub const BG_ACTIVE_GUTTER: Color = Color::Rgb(21, 26, 42);
-pub const SURFACE: Color = Color::Rgb(22, 26, 40);
-pub const SURFACE_HI: Color = Color::Rgb(30, 35, 55);
-pub const OVERLAY: Color = Color::Rgb(23, 27, 43);
-pub const SHADOW: Color = Color::Rgb(7, 9, 15);
+pub const BG_DEEP: Color = Color::Rgb(27, 32, 35);
+pub const BG: Color = Color::Rgb(36, 43, 47);
+pub const BG_HEADER: Color = Color::Rgb(45, 53, 58);
+pub const BG_BREADCRUMB: Color = Color::Rgb(40, 48, 52);
+pub const BG_GUTTER: Color = Color::Rgb(32, 38, 42);
+pub const BG_ACTIVE_LINE: Color = Color::Rgb(48, 58, 60);
+pub const BG_ACTIVE_GUTTER: Color = Color::Rgb(44, 53, 55);
+pub const SURFACE: Color = Color::Rgb(42, 50, 54);
+pub const SURFACE_HI: Color = Color::Rgb(56, 67, 70);
+pub const OVERLAY: Color = Color::Rgb(46, 55, 59);
+pub const SHADOW: Color = Color::Rgb(20, 24, 26);
 
 // Lines and borders
-pub const BORDER: Color = Color::Rgb(43, 50, 74);
-pub const BORDER_SOFT: Color = Color::Rgb(31, 37, 56);
-pub const BORDER_FOCUS: Color = Color::Rgb(98, 134, 214);
+pub const BORDER: Color = Color::Rgb(79, 91, 88);
+pub const BORDER_SOFT: Color = Color::Rgb(60, 71, 71);
+pub const BORDER_FOCUS: Color = Color::Rgb(147, 178, 126);
 
 // Text
-pub const TEXT: Color = Color::Rgb(192, 202, 245);
-pub const TEXT_BRIGHT: Color = Color::Rgb(232, 238, 255);
-pub const TEXT_MUTED: Color = Color::Rgb(132, 142, 176);
-pub const TEXT_DIM: Color = Color::Rgb(83, 92, 126);
+pub const TEXT: Color = Color::Rgb(211, 198, 170);
+pub const TEXT_BRIGHT: Color = Color::Rgb(236, 226, 204);
+pub const TEXT_MUTED: Color = Color::Rgb(157, 169, 160);
+pub const TEXT_DIM: Color = Color::Rgb(122, 132, 120);
 
 // Accents
-pub const ACCENT: Color = Color::Rgb(122, 162, 247);
-pub const ACCENT_BRIGHT: Color = Color::Rgb(168, 194, 255);
-pub const CYAN: Color = Color::Rgb(125, 207, 255);
-pub const TEAL: Color = Color::Rgb(115, 218, 202);
-pub const GREEN: Color = Color::Rgb(158, 206, 106);
-pub const YELLOW: Color = Color::Rgb(224, 175, 104);
-pub const ORANGE: Color = Color::Rgb(255, 158, 100);
-pub const RED: Color = Color::Rgb(247, 118, 142);
-pub const PURPLE: Color = Color::Rgb(187, 154, 247);
-pub const PINK: Color = Color::Rgb(243, 139, 168);
+pub const ACCENT: Color = Color::Rgb(167, 192, 128);
+pub const ACCENT_BRIGHT: Color = Color::Rgb(196, 217, 159);
+pub const CYAN: Color = Color::Rgb(127, 187, 179);
+pub const TEAL: Color = Color::Rgb(118, 184, 168);
+pub const GREEN: Color = Color::Rgb(131, 192, 146);
+pub const YELLOW: Color = Color::Rgb(219, 188, 127);
+pub const ORANGE: Color = Color::Rgb(230, 152, 117);
+pub const RED: Color = Color::Rgb(230, 126, 128);
+pub const PURPLE: Color = Color::Rgb(214, 153, 182);
+pub const PINK: Color = Color::Rgb(227, 148, 167);
 
 // Selection / highlights
-pub const SELECTION_BG: Color = Color::Rgb(42, 61, 102);
-pub const VISUAL_SELECTION_BG: Color = Color::Rgb(46, 76, 132);
-pub const TAB_ACTIVE_BG: Color = Color::Rgb(35, 48, 82);
-pub const BADGE_BG: Color = Color::Rgb(35, 44, 72);
+pub const SELECTION_BG: Color = Color::Rgb(60, 76, 67);
+pub const VISUAL_SELECTION_BG: Color = Color::Rgb(67, 88, 76);
+pub const TAB_ACTIVE_BG: Color = Color::Rgb(58, 71, 66);
+pub const BADGE_BG: Color = Color::Rgb(55, 66, 65);
 
 // Documentation surfaces
-pub const DOC_TEXT: Color = Color::Rgb(208, 216, 244);
-pub const DOC_CODE: Color = Color::Rgb(158, 207, 255);
-pub const DOC_INLINE_CODE_BG: Color = Color::Rgb(34, 43, 68);
+pub const DOC_TEXT: Color = Color::Rgb(216, 205, 180);
+pub const DOC_CODE: Color = Color::Rgb(131, 192, 146);
+pub const DOC_INLINE_CODE_BG: Color = Color::Rgb(54, 65, 64);
 
 /// Default foreground style for uncaptured syntax tokens.
-pub const DEFAULT_SYNTAX_STYLE: Style = Style::new().fg(Color::Rgb(0xCD, 0xD6, 0xF4));
+pub const DEFAULT_SYNTAX_STYLE: Style = Style::new().fg(Color::Rgb(0xDC, 0xD0, 0xB8));
 
 #[must_use]
 pub const fn overlay_style() -> Style {
@@ -66,34 +67,34 @@ pub const fn overlay_style() -> Style {
 pub fn style_for_capture(name: &str) -> Style {
     match name {
         "comment" => Style::new()
-            .fg(Color::Rgb(0x6C, 0x70, 0x86))
+            .fg(Color::Rgb(0x85, 0x92, 0x89))
             .add_modifier(Modifier::ITALIC),
         "comment.documentation" => Style::new()
-            .fg(Color::Rgb(0xA6, 0xAD, 0xC8))
+            .fg(Color::Rgb(0x9D, 0xA9, 0xA0))
             .add_modifier(Modifier::ITALIC),
         "keyword" => Style::new()
-            .fg(Color::Rgb(0xCB, 0xA6, 0xF7))
+            .fg(Color::Rgb(0xE6, 0x7E, 0x80))
             .add_modifier(Modifier::BOLD),
-        "function" | "function.method" => Style::new().fg(Color::Rgb(0x89, 0xB4, 0xFA)),
-        "function.builtin" => Style::new().fg(Color::Rgb(0x74, 0xC7, 0xEC)),
-        "function.macro" | "function.special" => Style::new().fg(Color::Rgb(0x94, 0xE2, 0xD5)),
-        "type" | "type.builtin" => Style::new().fg(Color::Rgb(0xF9, 0xE2, 0xAF)),
-        "constructor" | "variable.builtin" => Style::new().fg(Color::Rgb(0xF3, 0x8B, 0xA8)),
-        "constant" | "constant.builtin" | "number" => Style::new().fg(Color::Rgb(0xFA, 0xB3, 0x87)),
-        "string" => Style::new().fg(Color::Rgb(0xA6, 0xE3, 0xA1)),
+        "function" | "function.method" => Style::new().fg(Color::Rgb(0xA7, 0xC0, 0x80)),
+        "function.builtin" => Style::new().fg(Color::Rgb(0x83, 0xC0, 0x92)),
+        "function.macro" | "function.special" => Style::new().fg(Color::Rgb(0x7F, 0xBB, 0xB3)),
+        "type" | "type.builtin" => Style::new().fg(Color::Rgb(0xDB, 0xBC, 0x7F)),
+        "constructor" | "variable.builtin" => Style::new().fg(Color::Rgb(0xD6, 0x99, 0xB6)),
+        "constant" | "constant.builtin" | "number" => Style::new().fg(Color::Rgb(0xE6, 0x98, 0x75)),
+        "string" => Style::new().fg(Color::Rgb(0x83, 0xC0, 0x92)),
         "escape" | "attribute" | "punctuation.special" => {
-            Style::new().fg(Color::Rgb(0xF5, 0xC2, 0xE7))
+            Style::new().fg(Color::Rgb(0xD6, 0x99, 0xB6))
         }
-        "property" => Style::new().fg(Color::Rgb(0xB4, 0xBE, 0xFE)),
+        "property" => Style::new().fg(Color::Rgb(0x7F, 0xBB, 0xB3)),
         "variable.parameter" => Style::new()
-            .fg(Color::Rgb(0xEB, 0xA0, 0xAC))
+            .fg(Color::Rgb(0xDF, 0xB8, 0x99))
             .add_modifier(Modifier::ITALIC),
         "label" => Style::new()
-            .fg(Color::Rgb(0xF2, 0xCD, 0xCD))
+            .fg(Color::Rgb(0xE6, 0x98, 0x75))
             .add_modifier(Modifier::ITALIC),
-        "operator" => Style::new().fg(Color::Rgb(0x89, 0xDC, 0xEB)),
+        "operator" => Style::new().fg(Color::Rgb(0xE6, 0x98, 0x75)),
         "delimiter" | "punctuation.bracket" | "punctuation.delimiter" => {
-            Style::new().fg(Color::Rgb(0x93, 0x99, 0xB2))
+            Style::new().fg(Color::Rgb(0x9D, 0xA9, 0xA0))
         }
         _ => match name.split('.').next() {
             Some(base) if base != name => style_for_capture(base),

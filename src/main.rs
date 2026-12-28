@@ -1,7 +1,8 @@
 use std::{
     env,
     error::Error,
-    fmt, fs, io,
+    fmt, fs,
+    io::{self, BufWriter},
     process::ExitCode,
     sync::{
         Arc,
@@ -18,6 +19,7 @@ use crossterm::{
     execute,
     terminal::size,
 };
+use ratatui::{Terminal, backend::CrosstermBackend};
 use tuixt::{
     app::{App, MIN_TERMINAL_SIZE, UIEvent},
     lsp::{path_to_uri, start_lsp_for_session},
@@ -221,10 +223,12 @@ fn run() -> Result<(), StartupError> {
             let _ = tx.send(UIEvent::Lsp(Box::new(ev)));
         })
     });
-    ratatui::run(|terminal| -> Result<(), Box<dyn Error>> {
+    ratatui::run(|_default_terminal| -> Result<(), Box<dyn Error>> {
         let _terminal_extras = TerminalExtrasGuard::enter()?;
         let _input_guard = InputThreadGuard::spawn(term_ui_event_tx)?;
-        app.run(terminal)
+        let backend = CrosstermBackend::new(BufWriter::with_capacity(64 * 1024, io::stdout()));
+        let mut terminal = Terminal::new(backend)?;
+        app.run(&mut terminal)
     })
     .map_err(StartupError::Runtime)?;
     Ok(())

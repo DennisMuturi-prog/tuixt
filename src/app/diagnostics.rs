@@ -3,7 +3,7 @@ use std::ops::Range;
 use gen_lsp_types::{Diagnostic, DiagnosticSeverity, Message, Position as LspPosition};
 use ratatui::style::Color;
 
-use crate::piece_tree::PieceTree;
+use crate::{piece_tree::PieceTree, theme};
 
 /// Direction for stepping through diagnostics relative to the cursor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,10 +28,10 @@ pub(super) fn severity_rank(severity: Option<DiagnosticSeverity>) -> u8 {
 #[must_use]
 pub(super) fn severity_color(severity: DiagnosticSeverity) -> Color {
     match severity {
-        DiagnosticSeverity::Error => Color::Red,
-        DiagnosticSeverity::Warning => Color::Yellow,
-        DiagnosticSeverity::Information => Color::Cyan,
-        DiagnosticSeverity::Hint | DiagnosticSeverity::Custom(_) => Color::DarkGray,
+        DiagnosticSeverity::Error => theme::RED,
+        DiagnosticSeverity::Warning => theme::YELLOW,
+        DiagnosticSeverity::Information => theme::CYAN,
+        DiagnosticSeverity::Hint | DiagnosticSeverity::Custom(_) => theme::TEXT_MUTED,
     }
 }
 
