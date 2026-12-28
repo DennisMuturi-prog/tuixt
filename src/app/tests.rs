@@ -1,10 +1,21 @@
 use std::{collections::HashSet, sync::mpsc};
 
-use gen_lsp_types::{CodeActionProvider, CompletionItemKind, DocumentFormattingProvider, TextEdit};
+use gen_lsp_types::{
+    CodeAction, CodeActionProvider, CodeActionResponse, Command, CompletionItem,
+    CompletionItemKind, CompletionItemTextEdit, CompletionTriggerKind, Contents,
+    DefinitionProvider, Diagnostic, DiagnosticSeverity, DocumentFormattingProvider, Documentation,
+    Hover, HoverProvider, Location, MarkupContent, MarkupKind, Position as LspPosition,
+    ProgressToken, Range as LspRange, ServerCapabilities, TextEdit, WorkspaceEdit,
+};
 use ratatui::style::Color;
 
+use super::completion::CompletionSession;
+use super::document::file_path_to_uri;
 use super::*;
-use crate::view::CursorMode;
+use crate::{
+    lsp::{LspProgressKind, ToLspMessage},
+    view::CursorMode,
+};
 
 fn test_app() -> App {
     let (_tx, rx) = mpsc::channel();
@@ -16,7 +27,7 @@ fn lsp_progress_lifecycle_updates_and_clears() {
     let mut app = test_app();
     let token = ProgressToken::String("rustAnalyzer/Indexing".to_string());
 
-    app.handle_lsp_progress(
+    app.lsp.update_progress(
         token.clone(),
         LspProgressKind::Begin {
             title: "Indexing".to_string(),
@@ -24,13 +35,13 @@ fn lsp_progress_lifecycle_updates_and_clears() {
             percentage: Some(0),
         },
     );
-    assert_eq!(app.lsp_progress.len(), 1);
+    assert_eq!(app.lsp.progress_items().len(), 1);
     assert_eq!(
-        App::format_progress_item(&app.lsp_progress[0]),
+        App::format_progress_item(&app.lsp.progress_items()[0]),
         "Indexing 0%: 0/10"
     );
 
-    app.handle_lsp_progress(
+    app.lsp.update_progress(
         token.clone(),
         LspProgressKind::Report {
             message: None,
@@ -38,17 +49,17 @@ fn lsp_progress_lifecycle_updates_and_clears() {
         },
     );
     assert_eq!(
-        App::format_progress_item(&app.lsp_progress[0]),
+        App::format_progress_item(&app.lsp.progress_items()[0]),
         "Indexing 50%: 0/10"
     );
 
-    app.handle_lsp_progress(
+    app.lsp.update_progress(
         token,
         LspProgressKind::End {
             message: Some("Done".to_string()),
         },
     );
-    assert!(app.lsp_progress.is_empty());
+    assert!(app.lsp.is_progress_empty());
 }
 
 #[test]
@@ -99,7 +110,7 @@ fn lsp_document_lifecycle_and_completion_insertion() {
         ui_rx,
     );
     app.active_document_mut().compute_line_starts_with_no_wrap();
-    app.to_lsp_tx = Some(lsp_tx);
+    app.lsp.attach_channel_for_test(lsp_tx);
     app.lsp_did_open();
     assert!(app.active_document().document_opened);
 
@@ -169,7 +180,7 @@ fn completion_state_machine_filters_locally_and_handles_incomplete() {
         ui_rx,
     );
     app.active_document_mut().compute_line_starts_with_no_wrap();
-    app.to_lsp_tx = Some(lsp_tx);
+    app.lsp.attach_channel_for_test(lsp_tx);
     app.lsp_did_open();
     let _ = lsp_rx.try_recv().unwrap(); // didOpen
 
@@ -540,7 +551,7 @@ fn leader_key_triggers_code_actions_and_formatting_and_cancels() {
         ui_rx,
     );
     app.active_document_mut().compute_line_starts_with_no_wrap();
-    app.to_lsp_tx = Some(lsp_tx);
+    app.lsp.attach_channel_for_test(lsp_tx);
     app.lsp_did_open();
     let _ = lsp_rx.try_recv().unwrap(); // didOpen
 
@@ -636,7 +647,7 @@ fn leader_key_triggers_code_actions_and_formatting_and_cancels() {
     }
 
     // Unsupported capabilities prevent sending requests
-    app.server_capabilities = Some(ServerCapabilities {
+    app.lsp.set_capabilities_for_test(ServerCapabilities {
         code_action_provider: Some(CodeActionProvider::Bool(false)),
         document_formatting_provider: Some(DocumentFormattingProvider::Bool(false)),
         ..Default::default()
@@ -669,7 +680,7 @@ fn code_actions_popup_navigation_apply_resolve_and_command() {
         ui_rx,
     );
     app.active_document_mut().compute_line_starts_with_no_wrap();
-    app.to_lsp_tx = Some(lsp_tx);
+    app.lsp.attach_channel_for_test(lsp_tx);
     app.lsp_did_open();
     let _ = lsp_rx.try_recv().unwrap(); // didOpen
     let doc_uri = app.active_document().document_uri.clone().unwrap();
@@ -847,7 +858,7 @@ fn visual_mode_code_actions_sends_selection_range() {
         ui_rx,
     );
     app.active_document_mut().compute_line_starts_with_no_wrap();
-    app.to_lsp_tx = Some(lsp_tx);
+    app.lsp.attach_channel_for_test(lsp_tx);
     app.lsp_did_open();
     let _ = lsp_rx.try_recv().unwrap(); // didOpen
 
@@ -881,7 +892,7 @@ fn formatting_applies_edits_preserves_cursor_undoes_and_discards_stale() {
     let formatted = "fn main() {\n    let x = 1;\n}\n";
     let mut app = App::with_viewport(original, 80, 24, false, "src/main.rs".to_string(), ui_rx);
     app.active_document_mut().compute_line_starts_with_no_wrap();
-    app.to_lsp_tx = Some(lsp_tx);
+    app.lsp.attach_channel_for_test(lsp_tx);
     app.lsp_did_open();
     let _ = lsp_rx.try_recv().unwrap(); // didOpen
 
@@ -986,12 +997,12 @@ fn code_actions_empty_while_indexing_shows_indexing_status() {
     app.active_document_mut().document_opened = true;
     let version = app.active_document().document_version;
     app.active_document_mut().code_actions.begin_fetch(version);
-    app.lsp_progress.push(LspProgressItem {
-        token: ProgressToken::String("idx".to_string()),
-        title: "Indexing".to_string(),
-        message: None,
-        percentage: Some(50),
-    });
+    app.lsp.push_progress_for_test(
+        ProgressToken::String("idx".to_string()),
+        "Indexing".to_string(),
+        None,
+        Some(50),
+    );
 
     app.handle_lsp_code_actions(vec![]);
     assert!(!app.active_document().code_actions.is_active());
@@ -1017,8 +1028,8 @@ fn completion_resolve_merges_docs_and_caches_result() {
         ui_rx,
     );
     app.active_document_mut().document_opened = true;
-    app.to_lsp_tx = Some(lsp_tx);
-    app.server_capabilities = Some(ServerCapabilities {
+    app.lsp.attach_channel_for_test(lsp_tx);
+    app.lsp.set_capabilities_for_test(ServerCapabilities {
         completion_provider: Some(gen_lsp_types::CompletionOptions {
             resolve_provider: Some(true),
             ..Default::default()
@@ -1182,8 +1193,8 @@ fn selecting_cached_completion_clears_stale_pending_resolve() {
         "src/main.rs".to_string(),
         ui_rx,
     );
-    app.to_lsp_tx = Some(lsp_tx);
-    app.server_capabilities = Some(ServerCapabilities {
+    app.lsp.attach_channel_for_test(lsp_tx);
+    app.lsp.set_capabilities_for_test(ServerCapabilities {
         completion_provider: Some(gen_lsp_types::CompletionOptions {
             resolve_provider: Some(true),
             ..Default::default()
@@ -1366,8 +1377,8 @@ fn stale_lsp_completion_and_failure_events_are_ignored() {
     app.active_document_mut()
         .completion
         .begin_fetch(CompletionTriggerSource::Manual);
-    app.pending_lsp_requests
-        .insert(LspRequestKind::Completion, 10);
+    app.lsp
+        .insert_pending_request_for_test(LspRequestKind::Completion, 10);
 
     let stale_items = vec![CompletionItem {
         label: "stale".to_string(),
@@ -1464,8 +1475,8 @@ fn completion_refresh_preserves_selection_and_does_not_mix_resolved_items() {
     app.active_document_mut()
         .completion
         .set_resolved_indices_for_test(HashSet::from([1]));
-    app.pending_lsp_requests
-        .insert(LspRequestKind::Completion, 21);
+    app.lsp
+        .insert_pending_request_for_test(LspRequestKind::Completion, 21);
     app.process_ui_event(UIEvent::Lsp(LspEvent::Completions {
         token: 21,
         items: vec![
@@ -1699,7 +1710,7 @@ fn server_logs_are_capped_close_completion_cancels_and_formatting_detects_indent
         ui_rx,
     );
     app.active_document_mut().compute_line_starts_with_no_wrap();
-    app.to_lsp_tx = Some(lsp_tx);
+    app.lsp.attach_channel_for_test(lsp_tx);
     app.lsp_did_open();
     let _ = lsp_rx.try_recv().unwrap();
 
@@ -1713,10 +1724,11 @@ fn server_logs_are_capped_close_completion_cancels_and_formatting_detects_indent
     ));
 
     for i in 0..150 {
-        app.push_server_log(ServerLog::new(format!("log {i}"), MessageType::Info));
+        app.lsp
+            .push_log(format!("log {i}"), MessageType::Info, None);
     }
-    assert_eq!(app.server_logs.len(), 100);
-    assert_eq!(app.server_logs.back().unwrap().message, "log 149");
+    assert_eq!(app.lsp.server_logs_len(), 100);
+    assert_eq!(app.lsp.latest_log_message(), Some("log 149"));
 
     let options = app.detect_formatting_options();
     assert!(!options.insert_spaces);
@@ -2122,7 +2134,7 @@ fn goto_definition_and_hover_requests_and_handlers() {
     let content = "fn foo() {}\nfn main() {\n    foo();\n}\n";
     let mut app = App::with_viewport(content, 80, 24, false, "src/main.rs".to_string(), ui_rx);
     app.active_document_mut().compute_line_starts_with_no_wrap();
-    app.to_lsp_tx = Some(lsp_tx);
+    app.lsp.attach_channel_for_test(lsp_tx);
     app.lsp_did_open();
     let _ = lsp_rx.try_recv().unwrap(); // didOpen
 
@@ -2243,7 +2255,7 @@ fn goto_definition_and_hover_requests_and_handlers() {
     );
 
     // Unsupported capabilities prevent requests.
-    app.server_capabilities = Some(ServerCapabilities {
+    app.lsp.set_capabilities_for_test(ServerCapabilities {
         definition_provider: Some(DefinitionProvider::Bool(false)),
         hover_provider: Some(HoverProvider::Bool(false)),
         ..Default::default()

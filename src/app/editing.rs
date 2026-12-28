@@ -1,5 +1,7 @@
 use std::{io, ops::Range, path::Path};
 
+use gen_lsp_types::{CompletionItemTextEdit, CompletionTriggerKind};
+
 use super::*;
 use crate::text::SearchDirection;
 
@@ -22,12 +24,6 @@ enum FloatingPaneKind {
 enum OperatorContext {
     Normal,
     Visual,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MessageResponse {
-    Dismiss,
-    Select(usize),
 }
 
 fn has_ctrl_or_alt(key: &event::KeyEvent) -> bool {
@@ -267,15 +263,12 @@ impl App {
     }
     pub(super) fn accept_selected_completion(&mut self) {
         let outcome = self.active_document_mut().completion.accept_selected();
-        self.pending_lsp_requests
-            .remove(&LspRequestKind::Completion);
-        let cancel_resolve = self
-            .pending_lsp_requests
-            .remove(&LspRequestKind::CompletionResolve)
-            .is_some()
-            || outcome.cancel_resolve;
-        if cancel_resolve && let Some(ref tx) = self.to_lsp_tx {
-            let _ = tx.send(ToLspMessage::Cancel(LspRequestKind::CompletionResolve));
+        self.lsp.forget_pending(LspRequestKind::Completion);
+        if outcome.cancel_resolve {
+            self.lsp
+                .cancel_unconditionally(LspRequestKind::CompletionResolve);
+        } else {
+            self.lsp.cancel(LspRequestKind::CompletionResolve);
         }
         let Some(item) = outcome.item else {
             return;
@@ -467,9 +460,7 @@ impl App {
             FocusTarget::Explorer => self.handle_explorer_key(key),
             FocusTarget::InitInput | FocusTarget::InitMenu => self.handle_init_screen_key(key),
             FocusTarget::ShowMessageRequest => {
-                if let Some(request) = self.show_message_request.take() {
-                    self.handle_show_message_request_key(request, key);
-                }
+                self.lsp.handle_show_message_request_key(key);
             }
             FocusTarget::HelpPopup => self.handle_floating_pane_key(&key, FloatingPaneKind::Help),
             FocusTarget::ModeExiting => self.handle_exiting_mode_key(key),
@@ -502,66 +493,6 @@ impl App {
                 Mode::Exiting => self.handle_exiting_mode_key(key),
                 Mode::Insert => self.handle_insert_mode_key(key),
             },
-        }
-    }
-
-    fn handle_show_message_request_key(
-        &mut self,
-        mut request: ShowMessageRequestState,
-        key: event::KeyEvent,
-    ) {
-        let plain = !has_ctrl_or_alt(&key);
-        let mut respond: Option<MessageResponse> = None;
-        match key.code {
-            KeyCode::Esc => respond = Some(MessageResponse::Dismiss),
-            KeyCode::Char('q') if plain => respond = Some(MessageResponse::Dismiss),
-            KeyCode::Up | KeyCode::Char('k')
-                if !request.actions.is_empty() && (matches!(key.code, KeyCode::Up) || plain) =>
-            {
-                request.selected = if request.selected == 0 {
-                    request.actions.len() - 1
-                } else {
-                    request.selected - 1
-                };
-            }
-            KeyCode::Down | KeyCode::Char('j')
-                if !request.actions.is_empty() && (matches!(key.code, KeyCode::Down) || plain) =>
-            {
-                request.selected = (request.selected + 1) % request.actions.len();
-            }
-            KeyCode::Enter => {
-                respond = if request.selected < request.actions.len() {
-                    Some(MessageResponse::Select(request.selected))
-                } else {
-                    Some(MessageResponse::Dismiss)
-                };
-            }
-            KeyCode::Char(ch) if plain && ch.is_ascii_digit() => {
-                if let Some(idx) = ch.to_digit(10).and_then(|d| usize::try_from(d).ok())
-                    && idx > 0
-                    && idx <= request.actions.len()
-                {
-                    respond = Some(MessageResponse::Select(idx - 1));
-                }
-            }
-            _ => {}
-        }
-        match respond {
-            Some(response) => {
-                if let Some(ref tx) = self.to_lsp_tx {
-                    let value = match response {
-                        MessageResponse::Dismiss => serde_json::Value::Null,
-                        MessageResponse::Select(idx) => {
-                            let item = request.actions.swap_remove(idx);
-                            serde_json::to_value(&item).unwrap_or(serde_json::Value::Null)
-                        }
-                    };
-                    let _ = tx.send(ToLspMessage::Response(Response::new_ok(request.id, value)));
-                }
-            }
-            None => {
-                self.show_message_request = Some(request);
-            }
         }
     }
 
@@ -1314,8 +1245,13 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{syntax::SyntaxWindow, view::CursorMode};
-    use std::sync::mpsc;
+    use crate::{
+        lsp::{ToLspMessage, path_to_uri},
+        syntax::SyntaxWindow,
+        view::CursorMode,
+    };
+    use gen_lsp_types::{CompletionItem, DefinitionProvider, Documentation, ServerCapabilities};
+    use std::{path::PathBuf, sync::mpsc};
 
     fn test_app(content: &str) -> App {
         let (_tx, rx) = mpsc::channel();
@@ -1411,7 +1347,7 @@ mod tests {
     fn esc_on_open_completion_with_pending_resolve_cancels_once() {
         let mut app = test_app("fn main() {}");
         let (lsp_tx, lsp_rx) = mpsc::channel();
-        app.to_lsp_tx = Some(lsp_tx);
+        app.lsp.attach_channel_for_test(lsp_tx);
         app.active_document_mut().mode = Mode::Insert;
         app.active_document_mut()
             .completion
@@ -1419,7 +1355,9 @@ mod tests {
                 label: "alpha".to_string(),
                 ..Default::default()
             }]);
-        let token = app.track_lsp_request(LspRequestKind::CompletionResolve);
+        let token = app
+            .lsp
+            .track_request_for_test(LspRequestKind::CompletionResolve);
         assert!(token > 0);
         app.active_document_mut()
             .completion
@@ -1429,8 +1367,8 @@ mod tests {
 
         assert!(!app.active_document().completion.is_active());
         assert!(
-            !app.pending_lsp_requests
-                .contains_key(&LspRequestKind::CompletionResolve)
+            !app.lsp
+                .has_pending_request(LspRequestKind::CompletionResolve)
         );
         assert!(matches!(
             lsp_rx.try_recv().unwrap(),
@@ -1466,7 +1404,7 @@ mod tests {
             file_path.to_string_lossy().to_string(),
             ui_rx,
         );
-        app.to_lsp_tx = Some(lsp_tx);
+        app.lsp.attach_channel_for_test(lsp_tx);
         app.active_document_mut().document_opened = true;
         app.active_document_mut().document_uri = Some(path_to_uri(&file_path).unwrap());
         app.active_document_mut().compute_line_starts_with_no_wrap();
@@ -2268,11 +2206,11 @@ mod tests {
 
         // `gd` invokes definition request (and reports unsupported capability when disabled).
         let (lsp_tx, _lsp_rx) = mpsc::channel();
-        app.to_lsp_tx = Some(lsp_tx);
+        app.lsp.attach_channel_for_test(lsp_tx);
         app.active_document_mut().document_opened = true;
         app.active_document_mut().document_uri =
             Some(path_to_uri(&std::env::temp_dir().join("test.txt")).unwrap());
-        app.server_capabilities = Some(ServerCapabilities {
+        app.lsp.set_capabilities_for_test(ServerCapabilities {
             definition_provider: Some(DefinitionProvider::Bool(false)),
             ..Default::default()
         });

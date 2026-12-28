@@ -1,5 +1,6 @@
 use std::cmp::{max, min};
 
+use gen_lsp_types::{Diagnostic, DiagnosticSeverity, Documentation, MarkupKind};
 use ratatui::{
     Frame,
     layout::{Alignment, Position},
@@ -14,7 +15,10 @@ use crate::{
     text::{fast_str_width, fast_unicode_truncate, fast_unicode_truncate_start},
 };
 
-use super::*;
+use super::{
+    lsp_coordinator::{LspProgressItem, ShowMessageRequestState},
+    *,
+};
 
 /// Maximum inner content width (excluding border padding) for the hover popup.
 pub(super) const HOVER_MAX_INNER_WIDTH: usize = 76;
@@ -628,11 +632,16 @@ impl App {
         if matches!(self.active_document().mode, Mode::Normal | Mode::Visual)
             && self.active_document().code_actions.is_active()
         {
-            let progress_summary = self
-                .active_document()
-                .code_actions
-                .pending_kind()
-                .and_then(|_| self.lsp_progress.first().map(Self::format_progress_item));
+            let progress_summary =
+                self.active_document()
+                    .code_actions
+                    .pending_kind()
+                    .and_then(|_| {
+                        self.lsp
+                            .progress_items()
+                            .first()
+                            .map(Self::format_progress_item)
+                    });
             self.active_document()
                 .code_actions
                 .draw(frame, area, progress_summary.as_deref());
@@ -688,7 +697,7 @@ impl App {
             };
             self.draw_help_popup(frame, area, cursor);
         }
-        if let Some(ref request) = self.show_message_request {
+        if let Some(request) = self.lsp.show_message_request() {
             self.draw_show_message_popup(frame, area, request);
         }
         if self.close_tab_confirm {
@@ -1083,7 +1092,7 @@ impl App {
         }
         let crumb_left: usize = crumbs.iter().map(|s| fast_str_width(&s.content)).sum();
         let mut right = Vec::new();
-        if let Some(ref info) = self.server_info {
+        if let Some(info) = self.lsp.server_info() {
             let server_name = Self::sanitize_single_line(&info.name);
             if !server_name.is_empty() {
                 right.push(Span::styled(
@@ -1662,17 +1671,17 @@ impl App {
             return;
         }
         const MAX_VISIBLE: usize = 8;
-        let msg = Self::sanitize_single_line(&request.message);
+        let msg = Self::sanitize_single_line(request.message());
         let hint = "Enter: choose / Esc: dismiss / j,k or 1-9: navigate";
         let sanitized_actions: Vec<String> = request
-            .actions
+            .actions()
             .iter()
             .map(|action| Self::sanitize_single_line(&action.title))
             .collect();
         let selected = if sanitized_actions.is_empty() {
             0
         } else {
-            request.selected.min(sanitized_actions.len() - 1)
+            request.selected().min(sanitized_actions.len() - 1)
         };
         let initial_visible = sanitized_actions.len().min(MAX_VISIBLE);
         let initial_start = selected
@@ -1819,17 +1828,17 @@ impl App {
             return false;
         }
         self.active_document().lsp_status_message.is_none()
-            && self.lsp_progress.is_empty()
+            && self.lsp.is_progress_empty()
             && self.diagnostic_at_cursor_or_line().is_none()
     }
     pub(super) fn format_progress_item(item: &LspProgressItem) -> String {
         use std::fmt::Write as _;
 
-        let mut out = Self::sanitize_single_line(&item.title);
-        if let Some(pct) = item.percentage {
+        let mut out = Self::sanitize_single_line(item.title());
+        if let Some(pct) = item.percentage() {
             let _ = write!(out, " {pct}%");
         }
-        if let Some(ref msg) = item.message {
+        if let Some(msg) = item.message() {
             let clean_msg = Self::sanitize_single_line(msg);
             if !clean_msg.is_empty() {
                 out.push_str(": ");
@@ -1876,7 +1885,7 @@ impl App {
             return Line::from(spans);
         }
 
-        if self.lsp_progress.is_empty()
+        if self.lsp.is_progress_empty()
             && let Some(diag) = self.diagnostic_at_cursor_or_line()
         {
             if !spans.is_empty() {
@@ -1894,12 +1903,13 @@ impl App {
             return Line::from(spans);
         }
 
-        if !self.lsp_progress.is_empty() {
+        if !self.lsp.is_progress_empty() {
             if !spans.is_empty() {
                 spans.push(Span::raw(" | "));
             }
             let progress_text = self
-                .lsp_progress
+                .lsp
+                .progress_items()
                 .iter()
                 .map(Self::format_progress_item)
                 .collect::<Vec<_>>()
@@ -1911,7 +1921,7 @@ impl App {
             return Line::from(spans);
         }
 
-        if let Some(ref server_info) = self.server_info {
+        if let Some(server_info) = self.lsp.server_info() {
             let server_name = Self::sanitize_single_line(&server_info.name);
             if !server_name.is_empty() {
                 if !spans.is_empty() {
@@ -1925,13 +1935,13 @@ impl App {
             if !spans.is_empty() {
                 spans.push(Span::raw(" | "));
             }
-            let color = match log.severity {
+            let color = match log.severity() {
                 MessageType::Error => theme::RED,
                 MessageType::Warning => theme::YELLOW,
                 MessageType::Info | MessageType::Log | MessageType::Custom(_) => theme::GREEN,
                 MessageType::Debug => theme::ACCENT,
             };
-            let single_line_log = Self::sanitize_single_line(&log.message);
+            let single_line_log = Self::sanitize_single_line(log.message());
             spans.push(Span::styled(single_line_log, Style::default().fg(color)));
         } else if spans.is_empty()
             && Language::from_path(&self.active_document().file_path).is_some()
@@ -1985,9 +1995,11 @@ mod tests {
     use std::sync::mpsc;
 
     use gen_lsp_types::{
-        CodeActionDisabled, CompletionItemLabelDetails, MarkupContent, MarkupKind,
-        MessageActionItem,
+        CodeAction, CodeActionDisabled, CodeActionResponse, CompletionItem,
+        CompletionItemLabelDetails, MarkupContent, MarkupKind, MessageActionItem,
+        Position as LspPosition, Range as LspRange, ServerInfo,
     };
+    use lsp_server::RequestId;
     use ratatui::{Terminal, backend::TestBackend, buffer::Buffer};
 
     use super::*;
@@ -2071,25 +2083,26 @@ mod tests {
     fn draw_show_message_popup_long_wrapped_message_preserves_actions_and_hint() {
         let mut app = ui_test_app("fn main() {}\n", 80, 24);
         let long_msg = "rust-analyzer encountered a workspace configuration mismatch across multiple crates and requires you to select how to reload the project metadata now.";
-        app.show_message_request = Some(ShowMessageRequestState {
-            id: RequestId::from(1),
-            message: long_msg.to_string(),
-            actions: vec![
-                MessageActionItem {
-                    title: "Reload workspace".to_string(),
-                    properties: Default::default(),
-                },
-                MessageActionItem {
-                    title: "Ignore for now".to_string(),
-                    properties: Default::default(),
-                },
-                MessageActionItem {
-                    title: "Open settings".to_string(),
-                    properties: Default::default(),
-                },
-            ],
-            selected: 1,
-        });
+        app.lsp
+            .set_show_message_request_for_test(ShowMessageRequestState::new_for_test(
+                RequestId::from(1),
+                long_msg,
+                vec![
+                    MessageActionItem {
+                        title: "Reload workspace".to_string(),
+                        properties: Default::default(),
+                    },
+                    MessageActionItem {
+                        title: "Ignore for now".to_string(),
+                        properties: Default::default(),
+                    },
+                    MessageActionItem {
+                        title: "Open settings".to_string(),
+                        properties: Default::default(),
+                    },
+                ],
+                1,
+            ));
 
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
         terminal.draw(|frame| app.draw(frame)).unwrap();
@@ -2111,7 +2124,7 @@ mod tests {
     #[test]
     fn lsp_strings_are_sanitized_in_widgets() {
         let mut app = ui_test_app("fn main() {\n    foo\n}\n", 80, 24);
-        app.server_info = Some(ServerInfo {
+        app.lsp.set_server_info_for_test(ServerInfo {
             name: "rust-\x1b[31manalyzer\x1b[0m\nsecond".to_string(),
             version: None,
         });
@@ -2170,15 +2183,16 @@ mod tests {
 
         // 3. Show message request action titles
         app.active_document_mut().code_actions.close();
-        app.show_message_request = Some(ShowMessageRequestState {
-            id: RequestId::from(2),
-            message: "Choose\x1b[31m action\x1b[0m".to_string(),
-            actions: vec![MessageActionItem {
-                title: "Apply\t\x1b[32mnow\x1b[0m\nignored".to_string(),
-                properties: Default::default(),
-            }],
-            selected: 0,
-        });
+        app.lsp
+            .set_show_message_request_for_test(ShowMessageRequestState::new_for_test(
+                RequestId::from(2),
+                "Choose\x1b[31m action\x1b[0m",
+                vec![MessageActionItem {
+                    title: "Apply\t\x1b[32mnow\x1b[0m\nignored".to_string(),
+                    properties: Default::default(),
+                }],
+                0,
+            ));
         terminal.draw(|frame| app.draw(frame)).unwrap();
         let msg_text = buffer_all_text(terminal.backend().buffer());
         assert!(msg_text.contains("Choose action"), "got:\n{msg_text}");
@@ -2278,12 +2292,13 @@ mod tests {
 
         // When show_message_request is active, hardware cursor must NOT be shown/moved
         let mut msg_term = Terminal::new(TestBackend::new(80, 24)).unwrap();
-        app.show_message_request = Some(ShowMessageRequestState {
-            id: RequestId::from(9),
-            message: "Alert".to_string(),
-            actions: vec![],
-            selected: 0,
-        });
+        app.lsp
+            .set_show_message_request_for_test(ShowMessageRequestState::new_for_test(
+                RequestId::from(9),
+                "Alert",
+                vec![],
+                0,
+            ));
         let frame_cursor = {
             let mut cursor_was_set = false;
             msg_term
@@ -2304,7 +2319,7 @@ mod tests {
         );
 
         // When search_input is active, hardware cursor must NOT be shown/moved
-        app.show_message_request = None;
+        app.lsp.clear_show_message_request_for_test();
         app.active_document_mut().search_input = Some(SearchInput {
             query: "hello".to_string(),
             forward: true,
@@ -2422,12 +2437,8 @@ mod tests {
         let hint_rows = wrapped_line_count(hint, 1);
         let word_count = (u16::MAX as usize + 1).saturating_sub(hint_rows + 3);
         let message = "a ".repeat(word_count);
-        let request = ShowMessageRequestState {
-            id: RequestId::from(42),
-            message,
-            actions: Vec::new(),
-            selected: 0,
-        };
+        let request =
+            ShowMessageRequestState::new_for_test(RequestId::from(42), message, Vec::new(), 0);
 
         let mut terminal = Terminal::new(TestBackend::new(3, 50)).unwrap();
         terminal
@@ -2590,12 +2601,13 @@ mod tests {
         assert!(help_hint.contains("(q/Esc/F1) close"), "got: {help_hint}");
         assert!(!help_hint.contains("hidden"), "got: {help_hint}");
 
-        app.show_message_request = Some(ShowMessageRequestState {
-            id: 1.into(),
-            message: "Alert".to_string(),
-            actions: vec![],
-            selected: 0,
-        });
+        app.lsp
+            .set_show_message_request_for_test(ShowMessageRequestState::new_for_test(
+                1.into(),
+                "Alert",
+                vec![],
+                0,
+            ));
         let msg_hint = hint_row(&app);
         assert!(msg_hint.contains("(j/k/1-9) select"), "got: {msg_hint}");
         assert!(!msg_hint.contains("hidden"), "got: {msg_hint}");
@@ -2613,7 +2625,7 @@ mod tests {
         // CompletionDocs hint
         app.close_tab_confirm = false;
         app.explorer.open = false;
-        app.show_message_request = None;
+        app.lsp.clear_show_message_request_for_test();
         app.active_document_mut().help_popup = None;
         app.active_document_mut().hover_popup = None;
         app.active_document_mut().code_actions.close();

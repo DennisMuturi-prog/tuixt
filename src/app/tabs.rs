@@ -66,47 +66,24 @@ impl App {
             let root_path = language.find_project_root(&start);
             (language, root_path)
         };
-        if self.lsp_session.as_ref().is_some_and(|session| {
-            session.language.server_command() == language.server_command()
-                && session.root_path == root_path
-        }) {
-            return;
+        match self.lsp.ensure_session(language, root_path) {
+            SessionTransition::Reused
+            | SessionTransition::Started
+            | SessionTransition::NoStarter => {}
+            SessionTransition::Replaced | SessionTransition::Stopped => {
+                self.reset_active_transient_state();
+                self.clear_documents_lsp_state();
+            }
         }
-        if self.lsp_session.is_some() {
-            self.stop_lsp();
-        }
-        let Some(ref mut starter) = self.lsp_starter else {
-            return;
-        };
-        let session_id = self.next_lsp_session_id.wrapping_add(1).max(1);
-        self.next_lsp_session_id = session_id;
-        let handle = starter(language, root_path.as_deref(), session_id);
-        self.lsp_session = Some(ActiveLspSession {
-            id: session_id,
-            language,
-            root_path,
-            handle,
-        });
     }
 
     pub(super) fn stop_lsp(&mut self) {
         self.reset_active_transient_state();
-        self.stopping_lsp_threads.retain(|h| !h.is_finished());
-        if let Some(session) = self.lsp_session.take() {
-            let mut handle = session.handle;
-            if let Ok(join_handle) = std::thread::Builder::new()
-                .name("tuixt-lsp-shutdown".to_string())
-                .spawn(move || handle.shutdown())
-            {
-                self.stopping_lsp_threads.push(join_handle);
-            }
-        }
-        self.to_lsp_tx = None;
-        self.server_capabilities = None;
-        self.server_info = None;
-        self.pending_lsp_requests.clear();
-        self.lsp_progress.clear();
-        self.show_message_request = None;
+        self.lsp.stop();
+        self.clear_documents_lsp_state();
+    }
+
+    pub(super) fn clear_documents_lsp_state(&mut self) {
         for doc in &mut self.documents {
             doc.document_opened = false;
             doc.diagnostics.clear();
@@ -125,13 +102,7 @@ impl App {
             doc.keymap.clear();
             doc.search_input = None;
         }
-        for kind in LspRequestKind::AUTO_CANCEL_KINDS {
-            if self.pending_lsp_requests.remove(&kind).is_some()
-                && let Some(ref tx) = self.to_lsp_tx
-            {
-                let _ = tx.send(ToLspMessage::Cancel(kind));
-            }
-        }
+        self.lsp.cancel_auto_cancel_kinds();
     }
 
     pub(super) fn handle_resize(&mut self, width: u16, height: u16) {
@@ -336,12 +307,7 @@ mod tests {
             LspHandle::noop(session_id)
         });
         assert_eq!(*started.lock().unwrap(), vec![(Language::C, 1)]);
-        assert_eq!(
-            app.lsp_session
-                .as_ref()
-                .map(|s| s.language.server_command()),
-            Some("clangd")
-        );
+        assert_eq!(app.lsp.session_server_command(), Some("clangd"));
     }
 
     #[test]
@@ -394,16 +360,11 @@ mod tests {
 
         app.close_current_tab();
         assert_eq!(started.lock().unwrap().len(), 4);
-        assert_eq!(
-            app.lsp_session
-                .as_ref()
-                .map(|s| s.language.server_command()),
-            Some("clangd")
-        );
+        assert_eq!(app.lsp.session_server_command(), Some("clangd"));
 
         app.close_current_tab();
         app.close_current_tab();
-        assert!(app.lsp_session.is_none());
+        assert!(!app.lsp.has_session());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -467,7 +428,7 @@ mod tests {
             rx,
         );
         app.set_lsp_starter(|_language, _root_path, session_id| LspHandle::noop(session_id));
-        let active_id = app.lsp_session.as_ref().unwrap().id;
+        let active_id = app.lsp.session_id().unwrap();
         let (lsp_tx, _lsp_rx) = mpsc::channel();
 
         app.process_ui_event(UIEvent::Lsp(LspEvent::Initialized {
@@ -477,7 +438,7 @@ mod tests {
             server_info: None,
         }))
         .unwrap();
-        assert!(app.to_lsp_tx.is_none());
+        assert!(!app.lsp.is_ready());
 
         app.process_ui_event(UIEvent::Lsp(LspEvent::Initialized {
             session_id: active_id,
@@ -486,30 +447,32 @@ mod tests {
             server_info: None,
         }))
         .unwrap();
-        assert!(app.to_lsp_tx.is_some());
-        app.show_message_request = Some(ShowMessageRequestState {
-            id: 1.into(),
-            message: "prompt".to_string(),
-            actions: vec![],
-            selected: 0,
-        });
+        assert!(app.lsp.is_ready());
+        app.lsp.set_show_message_request_for_test(
+            super::lsp_coordinator::ShowMessageRequestState::new_for_test(
+                1.into(),
+                "prompt",
+                vec![],
+                0,
+            ),
+        );
 
         app.process_ui_event(UIEvent::Lsp(LspEvent::SetupFailed {
             session_id: active_id + 100,
             message: "stale failure".to_string(),
         }))
         .unwrap();
-        assert!(app.lsp_session.is_some());
-        assert!(app.to_lsp_tx.is_some());
+        assert!(app.lsp.has_session());
+        assert!(app.lsp.is_ready());
 
         app.process_ui_event(UIEvent::Lsp(LspEvent::SetupFailed {
             session_id: active_id,
             message: "clangd missing".to_string(),
         }))
         .unwrap();
-        assert!(app.lsp_session.is_none());
-        assert!(app.to_lsp_tx.is_none());
-        assert!(app.show_message_request.is_none());
+        assert!(!app.lsp.has_session());
+        assert!(!app.lsp.is_ready());
+        assert!(!app.lsp.has_show_message_request());
         assert!(!app.active_document().document_opened);
     }
 

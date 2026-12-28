@@ -1,4 +1,4 @@
-use std::{collections::VecDeque, ops::Range, rc::Rc};
+use std::{collections::VecDeque, ops::Range, path::Path, rc::Rc};
 
 use gen_lsp_types::{MessageType, Position as LspPosition, Uri};
 use tree_sitter::Point;
@@ -6,6 +6,7 @@ use unicode_truncate::UnicodeTruncateStr;
 
 use crate::{
     buffer::{Buffer, BufferId},
+    lsp::path_to_uri,
     piece_tree::{MAX_UNDO_HISTORY, PieceTree},
     render::IndexedStyleLayer,
     surface::FloatingPane,
@@ -15,8 +16,15 @@ use crate::{
 
 use super::{
     DocLinesCache, EditorKeyParser, Mode, PendingOperator, code_actions::CodeActionMenu,
-    completion::CompletionSession, diagnostics::DiagnosticsStore, file_path_to_uri,
+    completion::CompletionSession, diagnostics::DiagnosticsStore,
 };
+
+pub(super) fn file_path_to_uri(file_path: &str) -> Option<Uri> {
+    if file_path.is_empty() {
+        return None;
+    }
+    path_to_uri(Path::new(file_path))
+}
 
 struct UndoRedoState {
     top_visible_line: TopVisibleLine,

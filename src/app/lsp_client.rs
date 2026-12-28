@@ -1,14 +1,23 @@
 use std::time::Instant;
 
 use gen_lsp_types::{
-    CodeActionProvider, CompletionContext, CompletionItem, CompletionParams, CompletionTriggerKind,
-    Diagnostic, DocumentFormattingProvider, FormattingOptions, MessageType, Save, TextEdit, Uri,
+    CodeAction, CodeActionContext, CodeActionParams, CodeActionResponse, CodeActionTriggerKind,
+    Command, CompletionContext, CompletionItem, CompletionParams, CompletionTriggerKind, Contents,
+    DefinitionParams, Diagnostic, DidChangeTextDocumentParams, DidCloseTextDocumentParams,
+    DidOpenTextDocumentParams, DidSaveTextDocumentParams, DocumentChange, DocumentFormattingParams,
+    Documentation, Edit, ExecuteCommandParams, FormattingOptions, Hover, HoverParams, Location,
+    MarkupContent, MarkupKind, MessageType, PartialResultParams, Position as LspPosition,
+    Range as LspRange, TextDocumentContentChangeEvent, TextDocumentContentChangePartial,
+    TextDocumentContentChangeWholeDocument, TextDocumentIdentifier, TextDocumentItem,
+    TextDocumentPositionParams, TextDocumentSyncKind, TextEdit, Uri,
+    VersionedTextDocumentIdentifier, WorkDoneProgressParams, WorkspaceEdit,
 };
-use lsp_server::Notification;
+use url::Url;
 
-use crate::scheduler::SERVER_LOG_TTL;
-
-use super::*;
+use super::{
+    lsp_coordinator::{LspCapability, SaveNotificationMode, ServerLog},
+    *,
+};
 
 /// Maximum number of lines scanned when inferring indentation settings for formatting.
 const INDENT_SCAN_MAX_LINES: usize = 200;
@@ -40,30 +49,13 @@ impl App {
         )
     }
     pub(super) fn document_sync_kind(&self) -> TextDocumentSyncKind {
-        match self
-            .server_capabilities
-            .as_ref()
-            .and_then(|caps| caps.text_document_sync.as_ref())
-        {
-            Some(TextDocumentSync::Kind(kind)) => *kind,
-            Some(TextDocumentSync::Options(opts)) => {
-                opts.change.unwrap_or(TextDocumentSyncKind::None)
-            }
-            None => TextDocumentSyncKind::Incremental,
-        }
+        self.lsp.document_sync_kind()
     }
     pub(super) fn supports_document_sync(&self) -> bool {
-        self.document_sync_kind() != TextDocumentSyncKind::None
+        self.lsp.supports_document_sync()
     }
     pub(super) fn send_lsp_notification(&self, method: &str, params: serde_json::Value) -> bool {
-        let Some(ref tx) = self.to_lsp_tx else {
-            return false;
-        };
-        tx.send(ToLspMessage::Notification(Notification {
-            method: method.to_string(),
-            params,
-        }))
-        .is_ok()
+        self.lsp.send_notification(method, params)
     }
     fn send_lsp_request(
         &mut self,
@@ -71,22 +63,7 @@ impl App {
         params: serde_json::Value,
         kind: LspRequestKind,
     ) -> bool {
-        if self.to_lsp_tx.is_none() {
-            self.set_lsp_status("LSP not ready", MessageType::Warning);
-            return false;
-        }
-        let token = self.track_lsp_request(kind);
-        let sent = self.to_lsp_tx.as_ref().is_some_and(|tx| {
-            tx.send(ToLspMessage::Request {
-                method: method.to_string(),
-                params,
-                kind,
-                token,
-            })
-            .is_ok()
-        });
-        if !sent {
-            self.pending_lsp_requests.remove(&kind);
+        if !self.lsp.send_request(method, params, kind) {
             self.set_lsp_status("LSP not ready", MessageType::Warning);
             return false;
         }
@@ -99,9 +76,7 @@ impl App {
         let Some(language) = Language::from_path(&self.active_document().file_path) else {
             return;
         };
-        if let Some(ref session) = self.lsp_session
-            && session.language.server_command() != language.server_command()
-        {
+        if !self.lsp.matches_server_command(language) {
             return;
         }
         if self.active_document().document_opened {
@@ -110,7 +85,7 @@ impl App {
         let Some(ref uri) = self.active_document().document_uri else {
             return;
         };
-        if self.to_lsp_tx.is_none() {
+        if !self.lsp.is_ready() {
             return;
         }
         let mut text = String::with_capacity(self.active_document().tree().get_tree_len());
@@ -208,24 +183,10 @@ impl App {
         if !document_opened {
             return;
         }
-        let include_text = match self
-            .server_capabilities
-            .as_ref()
-            .and_then(|caps| caps.text_document_sync.as_ref())
-        {
-            Some(TextDocumentSync::Kind(TextDocumentSyncKind::None)) => return,
-            Some(TextDocumentSync::Options(opts)) => match opts.save.as_ref() {
-                Some(Save::Bool(false)) => return,
-                Some(Save::Bool(true)) => false,
-                Some(Save::SaveOptions(save_opts)) => save_opts.include_text == Some(true),
-                None => {
-                    if opts.change == Some(TextDocumentSyncKind::None) {
-                        return;
-                    }
-                    false
-                }
-            },
-            Some(TextDocumentSync::Kind(_)) | None => false,
+        let include_text = match self.lsp.save_notification_mode() {
+            SaveNotificationMode::Skip => return,
+            SaveNotificationMode::WithoutText => false,
+            SaveNotificationMode::IncludeText => true,
         };
         let Some(uri) = uri else {
             return;
@@ -282,7 +243,7 @@ impl App {
         if !self.active_document().document_opened {
             return;
         }
-        if self.to_lsp_tx.is_none() {
+        if !self.lsp.is_ready() {
             return;
         }
         let Some(uri) = self.active_document().document_uri.clone() else {
@@ -320,12 +281,7 @@ impl App {
         self.active_document_mut().completion.begin_fetch(source);
     }
     pub(super) fn is_completion_trigger_char(&self, ch: char) -> bool {
-        let server_triggers = self
-            .server_capabilities
-            .as_ref()
-            .and_then(|caps| caps.completion_provider.as_ref())
-            .and_then(|provider| provider.trigger_characters.as_deref());
-        CompletionSession::is_trigger_char(ch, server_triggers)
+        self.lsp.is_completion_trigger_char(ch)
     }
     pub(super) fn update_completion_after_char(&mut self, value: char, encoded: &str) {
         if self.is_completion_trigger_char(value) {
@@ -341,7 +297,7 @@ impl App {
             return;
         }
         if !self.active_document().completion.is_active() {
-            if self.to_lsp_tx.is_some()
+            if self.lsp.is_ready()
                 && self.active_document().document_opened
                 && !self.is_cursor_in_comment_or_string()
             {
@@ -372,14 +328,10 @@ impl App {
         }
     }
     pub(super) fn completion_resolve_supported(&self) -> bool {
-        self.server_capabilities
-            .as_ref()
-            .and_then(|caps| caps.completion_provider.as_ref())
-            .and_then(|provider| provider.resolve_provider)
-            .unwrap_or(false)
+        self.lsp.completion_resolve_supported()
     }
     pub(super) fn request_resolve_selected_completion(&mut self) {
-        if !self.completion_resolve_supported() || self.to_lsp_tx.is_none() {
+        if !self.completion_resolve_supported() || !self.lsp.is_ready() {
             return;
         }
         match self
@@ -394,11 +346,8 @@ impl App {
                     .finish_resolve_without_request();
             }
             CompletionResolvePlan::CancelPending => {
-                self.pending_lsp_requests
-                    .remove(&LspRequestKind::CompletionResolve);
-                if let Some(ref tx) = self.to_lsp_tx {
-                    let _ = tx.send(ToLspMessage::Cancel(LspRequestKind::CompletionResolve));
-                }
+                self.lsp
+                    .cancel_unconditionally(LspRequestKind::CompletionResolve);
                 self.active_document_mut()
                     .completion
                     .finish_resolve_without_request();
@@ -444,95 +393,47 @@ impl App {
         tree.get_sub_text(&mut before, line_start, cursor.saturating_sub(line_start));
         completion::trailing_identifier(&before).to_string()
     }
-    pub(super) fn push_server_log(&mut self, mut log: ServerLog) {
-        const MAX_SERVER_LOGS: usize = 100;
-        log.received_at = Instant::now();
-        log.document_id = if self.documents.is_empty() || self.screen != Screen::Editor {
-            None
-        } else {
-            Some(self.active_document().id())
-        };
-        if self.server_logs.len() >= MAX_SERVER_LOGS {
-            self.server_logs.pop_front();
-        }
-        self.server_logs.push_back(log);
-    }
     pub(super) fn latest_visible_server_log(&self) -> Option<&ServerLog> {
         if self.documents.is_empty() {
             return None;
         }
-        let active_id = self.active_document().id();
-        let now = Instant::now();
-        self.server_logs.iter().rev().find(|log| {
-            (log.document_id.is_none() || log.document_id == Some(active_id))
-                && now.saturating_duration_since(log.received_at) < SERVER_LOG_TTL
-        })
+        self.lsp
+            .latest_visible_log(self.active_document().id(), Instant::now())
     }
     pub(super) fn pending_server_log_expiry(&self) -> Option<Instant> {
         if !self.logs_footer_shows_server_logs() {
             return None;
         }
-        let log = self.latest_visible_server_log()?;
-        let deadline = log.received_at + SERVER_LOG_TTL;
-        (Instant::now() < deadline).then_some(deadline)
+        self.lsp
+            .pending_log_expiry(self.active_document().id(), Instant::now())
     }
     pub(super) fn set_lsp_status(&mut self, message: impl Into<String>, severity: MessageType) {
         self.active_document_mut().lsp_status_message = Some((message.into(), severity));
     }
     pub(super) fn clear_completion_state(&mut self) {
-        self.pending_lsp_requests
-            .remove(&LspRequestKind::Completion);
-        self.pending_lsp_requests
-            .remove(&LspRequestKind::CompletionResolve);
+        self.lsp.forget_pending(LspRequestKind::Completion);
+        self.lsp.forget_pending(LspRequestKind::CompletionResolve);
         self.active_document_mut().completion.clear();
     }
     pub(super) fn reconcile_completion_cancels(&mut self, cancels: CompletionCancels) {
-        let cancel_completion = self
-            .pending_lsp_requests
-            .remove(&LspRequestKind::Completion)
-            .is_some()
-            || cancels.completion();
-        let cancel_resolve = self
-            .pending_lsp_requests
-            .remove(&LspRequestKind::CompletionResolve)
-            .is_some()
-            || cancels.resolve();
-        if let Some(ref tx) = self.to_lsp_tx {
-            if cancel_completion {
-                let _ = tx.send(ToLspMessage::Cancel(LspRequestKind::Completion));
-            }
-            if cancel_resolve {
-                let _ = tx.send(ToLspMessage::Cancel(LspRequestKind::CompletionResolve));
-            }
+        if cancels.completion() {
+            self.lsp.cancel_unconditionally(LspRequestKind::Completion);
+        } else {
+            self.lsp.cancel(LspRequestKind::Completion);
+        }
+        if cancels.resolve() {
+            self.lsp
+                .cancel_unconditionally(LspRequestKind::CompletionResolve);
+        } else {
+            self.lsp.cancel(LspRequestKind::CompletionResolve);
         }
     }
     pub(super) fn close_completion(&mut self) {
         let cancels = self.active_document_mut().completion.close();
         self.reconcile_completion_cancels(cancels);
     }
-    pub(super) fn allocate_lsp_request_token(&mut self) -> u64 {
-        self.next_lsp_request_token = self.next_lsp_request_token.wrapping_add(1).max(1);
-        self.next_lsp_request_token
-    }
-    pub(super) fn track_lsp_request(&mut self, kind: LspRequestKind) -> u64 {
-        let token = self.allocate_lsp_request_token();
-        self.pending_lsp_requests.insert(kind, token);
-        token
-    }
-    pub(super) fn accept_lsp_response(&mut self, kind: LspRequestKind, token: u64) -> bool {
-        if self.pending_lsp_requests.get(&kind) == Some(&token) {
-            self.pending_lsp_requests.remove(&kind);
-            true
-        } else {
-            false
-        }
-    }
-    fn prepare_lsp_request(
-        &mut self,
-        supported: impl FnOnce(&ServerCapabilities) -> bool,
-        unsupported_msg: &str,
-    ) -> Option<Uri> {
-        if !self.active_document().document_opened || self.to_lsp_tx.is_none() {
+    fn prepare_lsp_request(&mut self, capability: LspCapability) -> Option<Uri> {
+        if !self.active_document().document_opened || !self.lsp.is_ready() {
             self.set_lsp_status("LSP not ready", MessageType::Warning);
             return None;
         }
@@ -540,9 +441,7 @@ impl App {
             self.set_lsp_status("No document URI", MessageType::Warning);
             return None;
         };
-        if let Some(ref caps) = self.server_capabilities
-            && !supported(caps)
-        {
+        if let Err(unsupported_msg) = self.lsp.check_capability(capability) {
             self.set_lsp_status(unsupported_msg, MessageType::Warning);
             return None;
         }
@@ -550,15 +449,7 @@ impl App {
     }
 
     pub(super) fn request_code_actions(&mut self) {
-        let Some(uri) = self.prepare_lsp_request(
-            |caps| {
-                !matches!(
-                    caps.code_action_provider,
-                    None | Some(CodeActionProvider::Bool(false))
-                )
-            },
-            "Code actions not supported by server",
-        ) else {
+        let Some(uri) = self.prepare_lsp_request(LspCapability::CodeAction) else {
             return;
         };
 
@@ -609,15 +500,7 @@ impl App {
         self.set_lsp_status("Requesting code actions...", MessageType::Info);
     }
     pub(super) fn request_definition(&mut self) {
-        let Some(uri) = self.prepare_lsp_request(
-            |caps| {
-                !matches!(
-                    caps.definition_provider,
-                    None | Some(DefinitionProvider::Bool(false))
-                )
-            },
-            "Definition not supported by server",
-        ) else {
+        let Some(uri) = self.prepare_lsp_request(LspCapability::Definition) else {
             return;
         };
         let position = self.byte_offset_to_lsp_position(self.active_viewport().cursor_index());
@@ -642,10 +525,7 @@ impl App {
         self.set_lsp_status("Finding definition...", MessageType::Info);
     }
     pub(super) fn request_hover(&mut self) {
-        let Some(uri) = self.prepare_lsp_request(
-            |caps| !matches!(caps.hover_provider, None | Some(HoverProvider::Bool(false))),
-            "Documentation not supported by server",
-        ) else {
+        let Some(uri) = self.prepare_lsp_request(LspCapability::Hover) else {
             return;
         };
         let position = self.byte_offset_to_lsp_position(self.active_viewport().cursor_index());
@@ -701,15 +581,7 @@ impl App {
         }
     }
     pub(super) fn request_formatting(&mut self) {
-        let Some(uri) = self.prepare_lsp_request(
-            |caps| {
-                !matches!(
-                    caps.document_formatting_provider,
-                    None | Some(DocumentFormattingProvider::Bool(false))
-                )
-            },
-            "Formatting not supported by server",
-        ) else {
+        let Some(uri) = self.prepare_lsp_request(LspCapability::Formatting) else {
             return;
         };
 
@@ -735,7 +607,7 @@ impl App {
     }
     pub(super) fn handle_lsp_code_actions(&mut self, actions: Vec<CodeActionResponse>) {
         let current_version = self.active_document().document_version;
-        let lsp_activity = if self.lsp_progress.is_empty() {
+        let lsp_activity = if self.lsp.is_progress_empty() {
             LspActivity::Idle
         } else {
             LspActivity::Indexing
@@ -835,7 +707,7 @@ impl App {
                 self.execute_code_action(*ca);
             }
             CodeActionSelection::Resolve(ca) => {
-                if self.to_lsp_tx.is_none() {
+                if !self.lsp.is_ready() {
                     self.set_lsp_status("LSP not ready", MessageType::Warning);
                     return;
                 }
@@ -868,7 +740,7 @@ impl App {
         }
     }
     pub(super) fn execute_lsp_command(&mut self, command: &Command) {
-        if self.to_lsp_tx.is_none() {
+        if !self.lsp.is_ready() {
             self.set_lsp_status("LSP not ready", MessageType::Warning);
             return;
         }
@@ -1036,66 +908,8 @@ impl App {
         outcome
     }
     pub(super) fn cancel_code_action_request(&mut self, cancel_kind: LspRequestKind) {
-        self.pending_lsp_requests.remove(&cancel_kind);
-        if let Some(ref tx) = self.to_lsp_tx {
-            let _ = tx.send(ToLspMessage::Cancel(cancel_kind));
-        }
+        self.lsp.cancel_unconditionally(cancel_kind);
         self.active_document_mut().lsp_status_message = None;
-    }
-    pub(super) fn handle_lsp_progress(
-        &mut self,
-        token: ProgressToken,
-        kind: LspProgressKind,
-    ) -> bool {
-        match kind {
-            LspProgressKind::Begin {
-                title,
-                message,
-                percentage,
-            } => {
-                if let Some(existing) = self.lsp_progress.iter_mut().find(|p| p.token == token) {
-                    let changed = existing.title != title
-                        || existing.message != message
-                        || existing.percentage != percentage;
-                    existing.title = title;
-                    existing.message = message;
-                    existing.percentage = percentage;
-                    changed
-                } else {
-                    self.lsp_progress.push(LspProgressItem {
-                        token,
-                        title,
-                        message,
-                        percentage,
-                    });
-                    true
-                }
-            }
-            LspProgressKind::Report {
-                message,
-                percentage,
-            } => {
-                if let Some(existing) = self.lsp_progress.iter_mut().find(|p| p.token == token) {
-                    let mut changed = false;
-                    if message.is_some() && existing.message != message {
-                        existing.message = message;
-                        changed = true;
-                    }
-                    if percentage.is_some() && existing.percentage != percentage {
-                        existing.percentage = percentage;
-                        changed = true;
-                    }
-                    changed
-                } else {
-                    false
-                }
-            }
-            LspProgressKind::End { message: _ } => {
-                let before = self.lsp_progress.len();
-                self.lsp_progress.retain(|p| p.token != token);
-                self.lsp_progress.len() != before
-            }
-        }
     }
     pub(super) fn handle_lsp_diagnostics(
         &mut self,
@@ -1229,8 +1043,16 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    use super::completion::CompletionSession;
+    use super::document::file_path_to_uri;
     use super::*;
-    use crate::scheduler::DOC_LOADING_DELAY;
+    use crate::{
+        lsp::ToLspMessage,
+        scheduler::{DOC_LOADING_DELAY, SERVER_LOG_TTL},
+    };
+    use gen_lsp_types::{
+        CodeActionProvider, DocumentFormattingProvider, Save, ServerCapabilities, TextDocumentSync,
+    };
     use std::collections::HashSet;
     use std::sync::mpsc;
     use std::time::Duration;
@@ -1249,7 +1071,7 @@ mod tests {
         let mut app = App::with_viewport("one\ntwo\n", 80, 24, false, "test.txt".to_string(), rx);
         app.active_document_mut().compute_line_starts_with_no_wrap();
         app.set_lsp_status("Saved", MessageType::Info);
-        assert!(app.server_logs.is_empty());
+        assert_eq!(app.lsp.server_logs_len(), 0);
         assert!(footer_text(&app).contains("Saved"));
 
         app.handle_key_event(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
@@ -1290,7 +1112,8 @@ mod tests {
         );
         app.active_document_mut().compute_line_starts_with_no_wrap();
         let first_id = app.active_document().id();
-        app.push_server_log(ServerLog::new("first-file log", MessageType::Info));
+        app.lsp
+            .push_log("first-file log", MessageType::Info, Some(first_id));
         assert!(footer_text(&app).contains("first-file log"));
         let deadline = app
             .pending_server_log_expiry()
@@ -1303,7 +1126,9 @@ mod tests {
         assert!(app.latest_visible_server_log().is_none());
         assert!(app.pending_server_log_expiry().is_none());
 
-        app.push_server_log(ServerLog::new("second-file log", MessageType::Info));
+        let second_id = app.active_document().id();
+        app.lsp
+            .push_log("second-file log", MessageType::Info, Some(second_id));
         assert!(footer_text(&app).contains("second-file log"));
 
         app.switch_tab(0);
@@ -1311,14 +1136,8 @@ mod tests {
         assert!(first_footer.contains("first-file log"));
         assert!(!first_footer.contains("second-file log"));
 
-        let now = Instant::now();
-        for log in &mut app.server_logs {
-            if log.document_id == Some(first_id) {
-                log.received_at = now
-                    .checked_sub(SERVER_LOG_TTL + Duration::from_millis(1))
-                    .expect("clock uptime >= SERVER_LOG_TTL");
-            }
-        }
+        app.lsp
+            .expire_logs_for_document_for_test(first_id, SERVER_LOG_TTL + Duration::from_millis(1));
         assert!(app.latest_visible_server_log().is_none());
         assert!(!footer_text(&app).contains("first-file log"));
         assert!(app.pending_server_log_expiry().is_none());
@@ -1339,13 +1158,9 @@ mod tests {
         );
         let handle = LspHandle::noop(1);
         let (lsp_tx, lsp_rx) = mpsc::channel();
-        app.to_lsp_tx = Some(lsp_tx);
-        app.lsp_session = Some(ActiveLspSession {
-            id: 1,
-            language: Language::Rust,
-            root_path: None,
-            handle,
-        });
+        app.lsp.attach_channel_for_test(lsp_tx);
+        app.lsp
+            .set_session_for_test(1, Language::Rust, None, handle);
 
         app.lsp_did_open();
         assert!(!app.active_document().document_opened);
@@ -1613,8 +1428,8 @@ mod tests {
             "resolve.rs".to_string(),
             ui_rx,
         );
-        app.to_lsp_tx = Some(lsp_tx);
-        app.server_capabilities = Some(ServerCapabilities {
+        app.lsp.attach_channel_for_test(lsp_tx);
+        app.lsp.set_capabilities_for_test(ServerCapabilities {
             completion_provider: Some(gen_lsp_types::CompletionOptions {
                 resolve_provider: Some(true),
                 ..Default::default()
@@ -1676,8 +1491,8 @@ mod tests {
         );
         assert!(!app.active_document().completion.has_resolve_started_at());
         assert!(
-            !app.pending_lsp_requests
-                .contains_key(&LspRequestKind::CompletionResolve)
+            !app.lsp
+                .has_pending_request(LspRequestKind::CompletionResolve)
         );
         assert!(matches!(
             lsp_rx.try_recv().unwrap(),
@@ -1743,12 +1558,12 @@ mod tests {
         let (_ui_tx, ui_rx) = mpsc::channel();
         let (lsp_tx, lsp_rx) = mpsc::channel();
         let mut app = App::with_viewport("hello\n", 80, 24, false, "sync.rs".to_string(), ui_rx);
-        app.to_lsp_tx = Some(lsp_tx);
+        app.lsp.attach_channel_for_test(lsp_tx);
         app.active_document_mut().document_opened = true;
         app.active_document_mut().document_uri = Some(file_path_to_uri("/tmp/sync.rs").unwrap());
 
         // TextDocumentSyncKind::None suppresses didChange and didSave.
-        app.server_capabilities = Some(ServerCapabilities {
+        app.lsp.set_capabilities_for_test(ServerCapabilities {
             text_document_sync: Some(TextDocumentSync::Kind(TextDocumentSyncKind::None)),
             ..Default::default()
         });
@@ -1762,7 +1577,7 @@ mod tests {
         assert!(lsp_rx.try_recv().is_err());
 
         // Save::Bool(false) suppresses didSave.
-        app.server_capabilities = Some(ServerCapabilities {
+        app.lsp.set_capabilities_for_test(ServerCapabilities {
             text_document_sync: Some(TextDocumentSync::Options(TextDocumentSyncOptions {
                 change: Some(TextDocumentSyncKind::Incremental),
                 save: Some(Save::Bool(false)),
@@ -1774,7 +1589,7 @@ mod tests {
         assert!(lsp_rx.try_recv().is_err());
 
         // Save::Bool(true) sends didSave with text: None.
-        app.server_capabilities = Some(ServerCapabilities {
+        app.lsp.set_capabilities_for_test(ServerCapabilities {
             text_document_sync: Some(TextDocumentSync::Options(TextDocumentSyncOptions {
                 change: Some(TextDocumentSyncKind::Incremental),
                 save: Some(Save::Bool(true)),
@@ -1792,7 +1607,7 @@ mod tests {
         }
 
         // SaveOptions { include_text: Some(true) } attaches text.
-        app.server_capabilities = Some(ServerCapabilities {
+        app.lsp.set_capabilities_for_test(ServerCapabilities {
             text_document_sync: Some(TextDocumentSync::Options(TextDocumentSyncOptions {
                 change: Some(TextDocumentSyncKind::Incremental),
                 save: Some(Save::SaveOptions(SaveOptions::new(Some(true)))),
@@ -1817,17 +1632,14 @@ mod tests {
         drop(lsp_rx);
         let mut app =
             App::with_viewport("fn main() {}\n", 80, 24, false, "cmd.rs".to_string(), ui_rx);
-        app.to_lsp_tx = Some(lsp_tx);
+        app.lsp.attach_channel_for_test(lsp_tx);
         app.execute_lsp_command(&Command::new(
             "Run".to_string(),
             None,
             "test.cmd".to_string(),
             None,
         ));
-        assert!(
-            !app.pending_lsp_requests
-                .contains_key(&LspRequestKind::ExecuteCommand)
-        );
+        assert!(!app.lsp.has_pending_request(LspRequestKind::ExecuteCommand));
     }
 
     #[test]
@@ -1843,10 +1655,10 @@ mod tests {
             "closed.rs".to_string(),
             ui_rx,
         );
-        app.to_lsp_tx = Some(lsp_tx);
+        app.lsp.attach_channel_for_test(lsp_tx);
         app.active_document_mut().document_uri = Some(file_path_to_uri("/tmp/closed.rs").unwrap());
         app.active_document_mut().document_opened = true;
-        app.server_capabilities = Some(ServerCapabilities {
+        app.lsp.set_capabilities_for_test(ServerCapabilities {
             completion_provider: Some(gen_lsp_types::CompletionOptions {
                 resolve_provider: Some(true),
                 ..Default::default()
@@ -1859,10 +1671,7 @@ mod tests {
         // Completion request on closed channel must not stick in Pending.
         app.request_completions(CompletionTriggerKind::Invoked, None);
         assert!(!app.active_document().completion.is_active());
-        assert!(
-            !app.pending_lsp_requests
-                .contains_key(&LspRequestKind::Completion)
-        );
+        assert!(!app.lsp.has_pending_request(LspRequestKind::Completion));
         assert_eq!(
             app.active_document()
                 .lsp_status_message
@@ -1888,18 +1697,15 @@ mod tests {
         );
         assert!(!app.active_document().completion.has_resolve_started_at());
         assert!(
-            !app.pending_lsp_requests
-                .contains_key(&LspRequestKind::CompletionResolve)
+            !app.lsp
+                .has_pending_request(LspRequestKind::CompletionResolve)
         );
 
         // Code action request on closed channel must not stick in Pending.
         app.active_document_mut().lsp_status_message = None;
         app.request_code_actions();
         assert!(!app.active_document().code_actions.is_active());
-        assert!(
-            !app.pending_lsp_requests
-                .contains_key(&LspRequestKind::CodeAction)
-        );
+        assert!(!app.lsp.has_pending_request(LspRequestKind::CodeAction));
         assert_eq!(
             app.active_document()
                 .lsp_status_message
@@ -1925,18 +1731,15 @@ mod tests {
         app.apply_selected_code_action();
         assert!(!app.active_document().code_actions.is_active());
         assert!(
-            !app.pending_lsp_requests
-                .contains_key(&LspRequestKind::CodeActionResolve)
+            !app.lsp
+                .has_pending_request(LspRequestKind::CodeActionResolve)
         );
 
         // Formatting request on closed channel must not set formatting_pending_version.
         app.active_document_mut().lsp_status_message = None;
         app.request_formatting();
         assert!(app.active_document().formatting_pending_version.is_none());
-        assert!(
-            !app.pending_lsp_requests
-                .contains_key(&LspRequestKind::Formatting)
-        );
+        assert!(!app.lsp.has_pending_request(LspRequestKind::Formatting));
         assert_eq!(
             app.active_document()
                 .lsp_status_message
@@ -1997,11 +1800,11 @@ mod tests {
         let (_ui_tx, ui_rx) = mpsc::channel();
         let (lsp_tx, lsp_rx) = mpsc::channel();
         let mut app = App::with_viewport("hello\n", 80, 24, false, "save.rs".to_string(), ui_rx);
-        app.to_lsp_tx = Some(lsp_tx);
+        app.lsp.attach_channel_for_test(lsp_tx);
         let uri = file_path_to_uri("/tmp/other_save.rs").unwrap();
 
         // Save::Bool(false) suppresses didSave.
-        app.server_capabilities = Some(ServerCapabilities {
+        app.lsp.set_capabilities_for_test(ServerCapabilities {
             text_document_sync: Some(TextDocumentSync::Options(TextDocumentSyncOptions {
                 change: Some(TextDocumentSyncKind::Incremental),
                 save: Some(Save::Bool(false)),
@@ -2013,7 +1816,7 @@ mod tests {
         assert!(lsp_rx.try_recv().is_err());
 
         // SaveOptions { include_text: Some(false) } omits text field.
-        app.server_capabilities = Some(ServerCapabilities {
+        app.lsp.set_capabilities_for_test(ServerCapabilities {
             text_document_sync: Some(TextDocumentSync::Options(TextDocumentSyncOptions {
                 change: Some(TextDocumentSyncKind::Incremental),
                 save: Some(Save::SaveOptions(SaveOptions::new(Some(false)))),
@@ -2057,7 +1860,7 @@ mod tests {
             dir.join("first.rs").to_string_lossy().to_string(),
             ui_rx,
         );
-        app.to_lsp_tx = Some(lsp_tx);
+        app.lsp.attach_channel_for_test(lsp_tx);
         app.open_file_in_tab(&second.to_string_lossy(), OpenMode::ExistingOnly)
             .unwrap();
         app.open_file_in_tab(&third.to_string_lossy(), OpenMode::ExistingOnly)
