@@ -1087,29 +1087,15 @@ mod tests {
 
     #[test]
     fn server_logs_expire_and_do_not_leak_across_documents() {
-        let dir = std::env::temp_dir().join(format!(
-            "tuixt-server-log-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let first = dir.join("first.txt");
-        let second = dir.join("second.txt");
-        std::fs::write(&first, "first\n").unwrap();
-        std::fs::write(&second, "second\n").unwrap();
+        let mem = crate::fs::MemoryFs::with_cwd("/ws");
+        let first = "/ws/first.txt";
+        let second = "/ws/second.txt";
+        mem.add_file(first, "first\n");
+        mem.add_file(second, "second\n");
 
         let (_tx, rx) = mpsc::channel();
-        let mut app = App::with_viewport(
-            "first\n",
-            80,
-            24,
-            false,
-            first.to_string_lossy().to_string(),
-            rx,
-        );
+        let mut app = App::with_viewport("first\n", 80, 24, false, first.to_string(), rx);
+        app.set_fs(mem);
         app.active_document_mut().compute_line_starts_with_no_wrap();
         let first_id = app.active_document().id();
         app.lsp
@@ -1120,7 +1106,7 @@ mod tests {
             .expect("fresh log should schedule an expiry redraw");
         assert!(deadline > Instant::now());
 
-        app.open_file_in_tab(&second.to_string_lossy(), OpenMode::ExistingOnly)
+        app.open_file_in_tab(second, OpenMode::ExistingOnly)
             .unwrap();
         assert!(!footer_text(&app).contains("first-file log"));
         assert!(app.latest_visible_server_log().is_none());
@@ -1141,8 +1127,6 @@ mod tests {
         assert!(app.latest_visible_server_log().is_none());
         assert!(!footer_text(&app).contains("first-file log"));
         assert!(app.pending_server_log_expiry().is_none());
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1836,39 +1820,25 @@ mod tests {
 
     #[test]
     fn lsp_did_close_all_closes_all_opened_tabs_and_clears_flags() {
-        let dir = std::env::temp_dir().join(format!(
-            "tuixt-did-close-all-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let second = dir.join("second.rs");
-        let third = dir.join("third.rs");
-        std::fs::write(&second, "fn two() {}\n").unwrap();
-        std::fs::write(&third, "fn three() {}\n").unwrap();
+        let mem = crate::fs::MemoryFs::with_cwd("/ws");
+        let first = "/ws/first.rs";
+        let second = "/ws/second.rs";
+        let third = "/ws/third.rs";
+        mem.add_file(second, "fn two() {}\n");
+        mem.add_file(third, "fn three() {}\n");
 
         let (_ui_tx, ui_rx) = mpsc::channel();
         let (lsp_tx, lsp_rx) = mpsc::channel();
-        let mut app = App::with_viewport(
-            "fn one() {}\n",
-            80,
-            24,
-            false,
-            dir.join("first.rs").to_string_lossy().to_string(),
-            ui_rx,
-        );
+        let mut app = App::with_viewport("fn one() {}\n", 80, 24, false, first.to_string(), ui_rx);
+        app.set_fs(mem);
         app.lsp.attach_channel_for_test(lsp_tx);
-        app.open_file_in_tab(&second.to_string_lossy(), OpenMode::ExistingOnly)
+        app.open_file_in_tab(second, OpenMode::ExistingOnly)
             .unwrap();
-        app.open_file_in_tab(&third.to_string_lossy(), OpenMode::ExistingOnly)
-            .unwrap();
+        app.open_file_in_tab(third, OpenMode::ExistingOnly).unwrap();
 
-        let uri1 = file_path_to_uri(dir.join("first.rs").to_str().unwrap()).unwrap();
-        let uri2 = file_path_to_uri(second.to_str().unwrap()).unwrap();
-        let uri3 = file_path_to_uri(third.to_str().unwrap()).unwrap();
+        let uri1 = file_path_to_uri(first).unwrap();
+        let uri2 = file_path_to_uri(second).unwrap();
+        let uri3 = file_path_to_uri(third).unwrap();
         app.documents[0].document_uri = Some(uri1.clone());
         app.documents[0].document_opened = true;
         app.documents[1].document_uri = Some(uri2);
@@ -1904,8 +1874,6 @@ mod tests {
                 AsRef::<str>::as_ref(&uri3).to_string()
             ]
         );
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -1868,24 +1868,10 @@ fn highlight_markdown_and_completion_filter_caches_reuse_and_invalidate() {
 
 #[test]
 fn save_file_reports_write_failure_and_keeps_dirty_flag() {
-    let dir = std::env::temp_dir().join(format!(
-        "tuixt_missing_parent_{}_{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    let path = dir.join("nested").join("file.rs");
+    let mem = crate::fs::MemoryFs::with_cwd("/ws");
     let (_tx, rx) = mpsc::channel();
-    let mut app = App::with_viewport(
-        "hello",
-        40,
-        10,
-        false,
-        path.to_string_lossy().to_string(),
-        rx,
-    );
+    let mut app = App::with_viewport("hello", 40, 10, false, "/ws/nested/file.rs".to_string(), rx);
+    app.set_fs(mem);
     app.active_document_mut().mark_dirty();
     assert!(app.save_file().is_err());
     assert!(app.active_document().is_dirty());
@@ -1912,41 +1898,37 @@ fn insert_right_across_wrapped_lines_reaches_logical_end() {
 
 #[test]
 fn init_screen_creates_and_opens_files() {
-    let dir = std::env::temp_dir().join(format!(
-        "tuixt-init-test-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    let new_path = dir.join("new_file.txt");
-    let existing_path = dir.join("existing.txt");
-    std::fs::write(&existing_path, "existing content\n").unwrap();
+    let mem = crate::fs::MemoryFs::with_cwd("/ws");
+    let new_path = "/ws/new_file.txt";
+    let existing_path = "/ws/existing.txt";
+    mem.add_file(existing_path, "existing content\n");
 
     let (_tx, rx) = mpsc::channel();
     let mut app = App::new_init(80, 24, rx);
+    app.set_fs(mem);
     assert_eq!(app.screen, Screen::Init);
     assert!(app.documents.is_empty());
 
     press_key(&mut app, KeyCode::Char('n'));
-    for ch in new_path.to_string_lossy().chars() {
+    for ch in new_path.chars() {
         press_key(&mut app, KeyCode::Char(ch));
     }
     press_key(&mut app, KeyCode::Enter);
     assert_eq!(app.screen, Screen::Editor);
     assert_eq!(app.documents.len(), 1);
-    assert_eq!(app.active_document().file_path, new_path.to_string_lossy());
+    assert_eq!(app.active_document().file_path, new_path);
     let mut text = String::new();
     app.active_document().tree().get_text(&mut text);
     assert_eq!(text, "");
 
     // Returning to the init screen and opening an existing file works too.
+    let mem2 = crate::fs::MemoryFs::with_cwd("/ws");
+    mem2.add_file(existing_path, "existing content\n");
     let (_tx2, rx2) = mpsc::channel();
     let mut app2 = App::new_init(80, 24, rx2);
+    app2.set_fs(mem2);
     press_key(&mut app2, KeyCode::Char('o'));
-    for ch in existing_path.to_string_lossy().chars() {
+    for ch in existing_path.chars() {
         press_key(&mut app2, KeyCode::Char(ch));
     }
     press_key(&mut app2, KeyCode::Enter);
@@ -1955,37 +1937,21 @@ fn init_screen_creates_and_opens_files() {
     let mut text2 = String::new();
     app2.active_document().tree().get_text(&mut text2);
     assert_eq!(text2, "existing content\n");
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn explorer_opens_files_in_tabs_and_tabs_can_switch_and_close() {
-    let dir = std::env::temp_dir().join(format!(
-        "tuixt-explorer-test-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    let first = dir.join("a.txt");
-    let second = dir.join("b.txt");
-    std::fs::write(&first, "aaa\n").unwrap();
-    std::fs::write(&second, "bbb\n").unwrap();
+    let mem = crate::fs::MemoryFs::with_cwd("/ws");
+    let first = "/ws/a.txt";
+    let second = "/ws/b.txt";
+    mem.add_file(first, "aaa\n");
+    mem.add_file(second, "bbb\n");
 
     let (_tx, rx) = mpsc::channel();
-    let mut app = App::with_viewport(
-        "aaa\n",
-        80,
-        24,
-        false,
-        first.to_string_lossy().to_string(),
-        rx,
-    );
+    let mut app = App::with_viewport("aaa\n", 80, 24, false, first.to_string(), rx);
+    app.set_fs(mem);
     app.active_document_mut().compute_line_starts_with_no_wrap();
-    app.explorer.root = dir.clone();
+    app.explorer.root = std::path::PathBuf::from("/ws");
     app.open_file_explorer();
     assert!(app.explorer.open);
     assert!(app.explorer.rows.iter().any(|r| r.name == "a.txt"));
@@ -2004,13 +1970,13 @@ fn explorer_opens_files_in_tabs_and_tabs_can_switch_and_close() {
     assert!(!app.explorer.open);
     assert_eq!(app.documents.len(), 2);
     assert_eq!(app.active_document, 1);
-    assert_eq!(app.active_document().file_path, second.to_string_lossy());
+    assert_eq!(app.active_document().file_path, second);
 
     // g t switches to the next tab, wrapping to the first.
     press_key(&mut app, KeyCode::Char('g'));
     press_key(&mut app, KeyCode::Char('t'));
     assert_eq!(app.active_document, 0);
-    assert_eq!(app.active_document().file_path, first.to_string_lossy());
+    assert_eq!(app.active_document().file_path, first);
 
     // Space e opens the explorer, and Space e again closes it.
     press_key(&mut app, KeyCode::Char(' '));
@@ -2024,38 +1990,22 @@ fn explorer_opens_files_in_tabs_and_tabs_can_switch_and_close() {
     press_key(&mut app, KeyCode::Char(' '));
     press_key(&mut app, KeyCode::Char('c'));
     assert_eq!(app.documents.len(), 1);
-    assert_eq!(app.active_document().file_path, second.to_string_lossy());
-
-    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(app.active_document().file_path, second);
 }
 
 #[test]
 fn closing_dirty_tab_prompts_and_can_be_cancelled_or_discarded() {
-    let dir = std::env::temp_dir().join(format!(
-        "tuixt-dirty-tab-test-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    let first = dir.join("a.txt");
-    let second = dir.join("b.txt");
-    std::fs::write(&first, "aaa\n").unwrap();
-    std::fs::write(&second, "bbb\n").unwrap();
+    let mem = crate::fs::MemoryFs::with_cwd("/ws");
+    let first = "/ws/a.txt";
+    let second = "/ws/b.txt";
+    mem.add_file(first, "aaa\n");
+    mem.add_file(second, "bbb\n");
 
     let (_tx, rx) = mpsc::channel();
-    let mut app = App::with_viewport(
-        "aaa\n",
-        80,
-        24,
-        false,
-        first.to_string_lossy().to_string(),
-        rx,
-    );
+    let mut app = App::with_viewport("aaa\n", 80, 24, false, first.to_string(), rx);
+    app.set_fs(mem);
     app.active_document_mut().compute_line_starts_with_no_wrap();
-    app.open_file_in_tab(&second.to_string_lossy(), OpenMode::ExistingOnly)
+    app.open_file_in_tab(second, OpenMode::ExistingOnly)
         .unwrap();
     assert_eq!(app.documents.len(), 2);
     app.active_document_mut().mark_dirty();
@@ -2072,28 +2022,18 @@ fn closing_dirty_tab_prompts_and_can_be_cancelled_or_discarded() {
     press_key(&mut app, KeyCode::Char('n'));
     assert!(!app.close_tab_confirm);
     assert_eq!(app.documents.len(), 1);
-    assert_eq!(app.active_document().file_path, first.to_string_lossy());
-
-    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(app.active_document().file_path, first);
 }
 
 #[test]
 fn init_screen_space_e_opens_explorer_sidebar_and_can_open_file() {
-    let dir = std::env::temp_dir().join(format!(
-        "tuixt-init-explorer-test-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    let file = dir.join("from_explorer.txt");
-    std::fs::write(&file, "explorer content\n").unwrap();
+    let mem = crate::fs::MemoryFs::with_cwd("/ws");
+    mem.add_file("/ws/from_explorer.txt", "explorer content\n");
 
     let (_tx, rx) = mpsc::channel();
     let mut app = App::new_init(80, 24, rx);
-    app.explorer.root = dir.clone();
+    app.set_fs(mem);
+    app.explorer.root = std::path::PathBuf::from("/ws");
     press_key(&mut app, KeyCode::Char(' '));
     press_key(&mut app, KeyCode::Char('e'));
     assert!(app.explorer.open);
@@ -2123,8 +2063,6 @@ fn init_screen_space_e_opens_explorer_sidebar_and_can_open_file() {
     let mut text = String::new();
     app.active_document().tree().get_text(&mut text);
     assert_eq!(text, "explorer content\n");
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -2283,19 +2221,11 @@ fn goto_definition_and_hover_requests_and_handlers() {
 
 #[test]
 fn goto_definition_opens_other_file_in_tab_and_jumps() {
-    let dir = std::env::temp_dir().join(format!(
-        "tuixt-definition-test-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    let first = dir.join("a.rs");
-    let second = dir.join("b.rs");
-    std::fs::write(&first, "fn main() {\n    target();\n}\n").unwrap();
-    std::fs::write(&second, "fn other() {}\nfn target() {\n    let x = 1;\n}\n").unwrap();
+    let mem = crate::fs::MemoryFs::with_cwd("/ws");
+    let first = "/ws/a.rs";
+    let second = "/ws/b.rs";
+    mem.add_file(first, "fn main() {\n    target();\n}\n");
+    mem.add_file(second, "fn other() {}\nfn target() {\n    let x = 1;\n}\n");
 
     let (_ui_tx, ui_rx) = mpsc::channel();
     let mut app = App::with_viewport(
@@ -2303,11 +2233,12 @@ fn goto_definition_opens_other_file_in_tab_and_jumps() {
         80,
         24,
         false,
-        first.to_string_lossy().to_string(),
+        first.to_string(),
         ui_rx,
     );
+    app.set_fs(mem);
     app.active_document_mut().compute_line_starts_with_no_wrap();
-    let second_uri = file_path_to_uri(&second.to_string_lossy()).unwrap();
+    let second_uri = file_path_to_uri(second).unwrap();
     app.handle_lsp_definition(vec![Location::new(
         second_uri,
         LspRange::new(LspPosition::new(1, 3), LspPosition::new(1, 9)),
@@ -2315,7 +2246,7 @@ fn goto_definition_opens_other_file_in_tab_and_jumps() {
 
     assert_eq!(app.documents.len(), 2);
     assert_eq!(app.active_document, 1);
-    assert_eq!(app.active_document().file_path, second.to_string_lossy());
+    assert_eq!(app.active_document().file_path, second);
     let mut text = String::new();
     app.active_document().tree().get_text(&mut text);
     assert_eq!(text, "fn other() {}\nfn target() {\n    let x = 1;\n}\n");
@@ -2324,8 +2255,6 @@ fn goto_definition_opens_other_file_in_tab_and_jumps() {
         app.active_viewport().cursor_index(),
         text.find("target").unwrap()
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -2442,16 +2371,8 @@ fn gutter_expands_for_large_line_numbers_without_truncating() {
 
 #[test]
 fn opening_large_file_keeps_layout_highlighting_and_line_jumps_consistent() {
-    let dir = std::env::temp_dir().join(format!(
-        "tuixt-open-large-test-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("big.rs");
+    let mem = crate::fs::MemoryFs::with_cwd("/ws");
+    let path = "/ws/big.rs";
     let mut content = String::new();
     for line in 1..=1200 {
         use std::fmt::Write as _;
@@ -2468,12 +2389,12 @@ fn opening_large_file_keeps_layout_highlighting_and_line_jumps_consistent() {
             let _ = writeln!(content, "// comment line {line}");
         }
     }
-    std::fs::write(&path, &content).unwrap();
+    mem.add_file(path, content);
 
     let (_tx, rx) = mpsc::channel();
     let mut app = App::new_init(100, 24, rx);
-    app.open_file_in_tab(&path.to_string_lossy(), OpenMode::ExistingOnly)
-        .unwrap();
+    app.set_fs(mem);
+    app.open_file_in_tab(path, OpenMode::ExistingOnly).unwrap();
 
     // Recomputing line starts must be idempotent; the gutter resize performed
     // while opening must not leave a duplicated wrapped layout behind.
@@ -2519,15 +2440,15 @@ fn opening_large_file_keeps_layout_highlighting_and_line_jumps_consistent() {
             .hard_line_no,
         0
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn init_screen_space_e_accepts_shifted_or_repeated_key_events() {
+    let mem = crate::fs::MemoryFs::with_cwd("/ws");
     let (_tx, rx) = mpsc::channel();
     let mut app = App::new_init(80, 24, rx);
-    app.explorer.root = std::env::temp_dir();
+    app.set_fs(mem);
+    app.explorer.root = std::path::PathBuf::from("/ws");
 
     app.handle_key_event(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::SHIFT));
     app.handle_key_event(KeyEvent::new(KeyCode::Char('E'), KeyModifiers::SHIFT));

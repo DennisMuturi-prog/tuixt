@@ -1047,22 +1047,15 @@ mod event_routing_tests {
 
     #[test]
     fn lsp_definition_ignored_during_close_tab_confirm_and_exiting_mode() {
-        let dir = std::env::temp_dir().join(format!(
-            "tuixt_def_guard_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let file_a = dir.join("a.rs");
-        let file_b = dir.join("b.rs");
-        std::fs::write(&file_a, "fn a() {}\n").unwrap();
-        std::fs::write(&file_b, "fn b() {}\n").unwrap();
+        let mem = crate::fs::MemoryFs::with_cwd("/ws");
+        let file_a = Path::new("/ws/a.rs");
+        let file_b = Path::new("/ws/b.rs");
+        mem.add_file(file_a, "fn a() {}\n");
+        mem.add_file(file_b, "fn b() {}\n");
 
         let mut app = test_editor_app("fn a() {}\n", file_a.to_str().unwrap());
-        let target_uri = path_to_uri(&file_b).unwrap();
+        app.set_fs(mem);
+        let target_uri = path_to_uri(file_b).unwrap();
         let loc = Location::new(
             target_uri,
             LspRange::new(LspPosition::new(0, 0), LspPosition::new(0, 2)),
@@ -1089,8 +1082,6 @@ mod event_routing_tests {
         .unwrap();
         assert_eq!(app.documents.len(), 1);
         assert_eq!(app.active_document, 0);
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

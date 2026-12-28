@@ -38,6 +38,10 @@ pub trait WorkspaceFs {
     fn canonicalize(&self, path: &Path) -> io::Result<PathBuf>;
     /// Returns `true` if `path` (following symlinks) exists and is a directory.
     fn is_dir(&self, path: &Path) -> bool;
+    /// Returns `true` if `path` (following symlinks) exists and is a regular file.
+    fn is_file(&self, path: &Path) -> bool;
+    /// Returns `true` if `path` (following symlinks) exists as a directory or regular file.
+    fn exists(&self, path: &Path) -> bool;
     /// Returns `true` if a filesystem entry (including a dangling symlink) exists at `path`.
     fn symlink_exists(&self, path: &Path) -> bool;
     /// Lists the immediate entries of directory `dir`.
@@ -101,6 +105,14 @@ impl WorkspaceFs for RealFs {
 
     fn is_dir(&self, path: &Path) -> bool {
         path.is_dir()
+    }
+
+    fn is_file(&self, path: &Path) -> bool {
+        path.is_file()
+    }
+
+    fn exists(&self, path: &Path) -> bool {
+        path.exists()
     }
 
     fn symlink_exists(&self, path: &Path) -> bool {
@@ -407,6 +419,16 @@ impl WorkspaceFs for MemoryFs {
         resolve_memory_path(&state, path, true).is_ok_and(|resolved| state.dirs.contains(&resolved))
     }
 
+    fn is_file(&self, path: &Path) -> bool {
+        let state = self.state.borrow();
+        resolve_memory_path(&state, path, true)
+            .is_ok_and(|resolved| state.files.contains_key(&resolved))
+    }
+
+    fn exists(&self, path: &Path) -> bool {
+        Self::exists(self, path)
+    }
+
     fn symlink_exists(&self, path: &Path) -> bool {
         let state = self.state.borrow();
         resolve_memory_path(&state, path, false).is_ok_and(|resolved| {
@@ -644,6 +666,59 @@ mod tests {
         // Symlink cycles terminate with an error instead of recursing forever.
         assert!(fs.canonicalize(Path::new("/ws/loop_a")).is_err());
         assert!(fs.write_atomic(Path::new("/ws/loop_a"), "x").is_err());
+    }
+
+    #[test]
+    fn memory_fs_is_file_and_exists_cover_all_entry_kinds() {
+        let mem = MemoryFs::with_cwd("/ws");
+        mem.add_dir("/ws/dir");
+        mem.add_file("/ws/file.txt", "hello");
+        mem.add_symlink("/ws/link_file", "file.txt");
+        mem.add_symlink("/ws/link_dir", "dir");
+        mem.add_symlink("/ws/dangling", "nope.txt");
+        mem.add_symlink("/ws/loop_a", "loop_b");
+        mem.add_symlink("/ws/loop_b", "loop_a");
+
+        let fs: &dyn WorkspaceFs = &mem;
+
+        // Regular file
+        assert!(fs.is_file(Path::new("/ws/file.txt")));
+        assert!(fs.is_file(Path::new("file.txt")));
+        assert!(fs.exists(Path::new("/ws/file.txt")));
+        assert!(!fs.is_dir(Path::new("/ws/file.txt")));
+
+        // Directory
+        assert!(!fs.is_file(Path::new("/ws/dir")));
+        assert!(fs.exists(Path::new("/ws/dir")));
+        assert!(fs.is_dir(Path::new("/ws/dir")));
+
+        // Symlink to regular file
+        assert!(fs.is_file(Path::new("/ws/link_file")));
+        assert!(fs.exists(Path::new("/ws/link_file")));
+        assert!(!fs.is_dir(Path::new("/ws/link_file")));
+
+        // Symlink to directory
+        assert!(!fs.is_file(Path::new("/ws/link_dir")));
+        assert!(fs.exists(Path::new("/ws/link_dir")));
+        assert!(fs.is_dir(Path::new("/ws/link_dir")));
+
+        // Dangling symlink
+        assert!(!fs.is_file(Path::new("/ws/dangling")));
+        assert!(!fs.exists(Path::new("/ws/dangling")));
+        assert!(!fs.is_dir(Path::new("/ws/dangling")));
+        assert!(fs.symlink_exists(Path::new("/ws/dangling")));
+
+        // Missing path
+        assert!(!fs.is_file(Path::new("/ws/missing.txt")));
+        assert!(!fs.exists(Path::new("/ws/missing.txt")));
+        assert!(!fs.is_dir(Path::new("/ws/missing.txt")));
+        assert!(!fs.symlink_exists(Path::new("/ws/missing.txt")));
+
+        // Symlink cycle
+        assert!(!fs.is_file(Path::new("/ws/loop_a")));
+        assert!(!fs.exists(Path::new("/ws/loop_a")));
+        assert!(!fs.is_dir(Path::new("/ws/loop_a")));
+        assert!(fs.symlink_exists(Path::new("/ws/loop_a")));
     }
 
     #[cfg(unix)]

@@ -73,7 +73,7 @@ impl App {
             } else {
                 PathBuf::from(file_path)
             };
-            let root_path = language.find_project_root(&start);
+            let root_path = language.find_project_root(&start, self.fs.as_ref());
             (language, root_path)
         };
         match self.lsp.ensure_session(language, root_path) {
@@ -326,24 +326,17 @@ mod tests {
 
     #[test]
     fn switching_between_c_and_cpp_reuses_clangd_and_closing_rs_switches_to_c() {
-        let dir = std::env::temp_dir().join(format!(
-            "tuixt-lsp-switch-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let rs_path = dir.join("main.rs");
-        let c_path = dir.join("main.c");
-        let cpp_path = dir.join("main.cpp");
-        std::fs::write(&rs_path, "fn main() {}\n").unwrap();
-        std::fs::write(&c_path, "int main(void) { return 0; }\n").unwrap();
-        std::fs::write(&cpp_path, "int main() { return 0; }\n").unwrap();
+        let mem = crate::fs::MemoryFs::with_cwd("/ws");
+        let rs_str = "/ws/main.rs";
+        let c_str = "/ws/main.c";
+        let cpp_str = "/ws/main.cpp";
+        mem.add_file(rs_str, "fn main() {}\n");
+        mem.add_file(c_str, "int main(void) { return 0; }\n");
+        mem.add_file(cpp_str, "int main() { return 0; }\n");
 
         let (_tx, rx) = mpsc::channel();
         let mut app = App::new_init(80, 24, rx);
+        app.set_fs(mem);
         let started = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(Language, u64)>::new()));
         let started_for_starter = std::sync::Arc::clone(&started);
         app.set_lsp_starter(move |language, _root_path, session_id| {
@@ -354,15 +347,10 @@ mod tests {
             LspHandle::noop(session_id)
         });
 
-        let rs_str = rs_path.to_string_lossy().to_string();
-        let c_str = c_path.to_string_lossy().to_string();
-        let cpp_str = cpp_path.to_string_lossy().to_string();
-
-        app.open_file_in_tab(&rs_str, OpenMode::ExistingOnly)
+        app.open_file_in_tab(rs_str, OpenMode::ExistingOnly)
             .unwrap();
-        app.open_file_in_tab(&c_str, OpenMode::ExistingOnly)
-            .unwrap();
-        app.open_file_in_tab(&cpp_str, OpenMode::ExistingOnly)
+        app.open_file_in_tab(c_str, OpenMode::ExistingOnly).unwrap();
+        app.open_file_in_tab(cpp_str, OpenMode::ExistingOnly)
             .unwrap();
         assert_eq!(started.lock().unwrap().len(), 2);
         assert_eq!(started.lock().unwrap()[0], (Language::Rust, 1));
@@ -379,33 +367,21 @@ mod tests {
         app.close_current_tab();
         app.close_current_tab();
         assert!(!app.lsp.has_session());
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn switching_between_two_rust_workspaces_restarts_lsp_session() {
-        let dir = std::env::temp_dir().join(format!(
-            "tuixt-lsp-root-switch-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let ws_a = dir.join("ws_a");
-        let ws_b = dir.join("ws_b");
-        std::fs::create_dir_all(&ws_a).unwrap();
-        std::fs::create_dir_all(&ws_b).unwrap();
-        std::fs::write(ws_a.join("Cargo.toml"), "[package]\nname = \"a\"\n").unwrap();
-        std::fs::write(ws_b.join("Cargo.toml"), "[package]\nname = \"b\"\n").unwrap();
-        let file_a = ws_a.join("lib.rs");
-        let file_b = ws_b.join("lib.rs");
-        std::fs::write(&file_a, "pub fn a() {}\n").unwrap();
-        std::fs::write(&file_b, "pub fn b() {}\n").unwrap();
+        let mem = crate::fs::MemoryFs::with_cwd("/ws");
+        mem.add_file("/ws/ws_a/Cargo.toml", "[package]\nname = \"a\"\n");
+        mem.add_file("/ws/ws_b/Cargo.toml", "[package]\nname = \"b\"\n");
+        let file_a = "/ws/ws_a/lib.rs";
+        let file_b = "/ws/ws_b/lib.rs";
+        mem.add_file(file_a, "pub fn a() {}\n");
+        mem.add_file(file_b, "pub fn b() {}\n");
 
         let (_tx, rx) = mpsc::channel();
         let mut app = App::new_init(80, 24, rx);
+        app.set_fs(mem);
         let started =
             std::sync::Arc::new(std::sync::Mutex::new(Vec::<(Option<PathBuf>, u64)>::new()));
         let started_for_starter = std::sync::Arc::clone(&started);
@@ -417,17 +393,14 @@ mod tests {
             LspHandle::noop(session_id)
         });
 
-        app.open_file_in_tab(file_a.to_str().unwrap(), OpenMode::ExistingOnly)
+        app.open_file_in_tab(file_a, OpenMode::ExistingOnly)
             .unwrap();
-        app.open_file_in_tab(file_b.to_str().unwrap(), OpenMode::ExistingOnly)
+        app.open_file_in_tab(file_b, OpenMode::ExistingOnly)
             .unwrap();
         let recorded = started.lock().unwrap();
         assert_eq!(recorded.len(), 2);
-        assert_eq!(recorded[0].0, Some(std::fs::canonicalize(&ws_a).unwrap()));
-        assert_eq!(recorded[1].0, Some(std::fs::canonicalize(&ws_b).unwrap()));
-        drop(recorded);
-
-        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(recorded[0].0, Some(PathBuf::from("/ws/ws_a")));
+        assert_eq!(recorded[1].0, Some(PathBuf::from("/ws/ws_b")));
     }
 
     #[test]
@@ -492,63 +465,39 @@ mod tests {
 
     #[test]
     fn tabs_store_and_remove_buffers_by_id() {
-        let dir = std::env::temp_dir().join(format!(
-            "tuixt-buffer-store-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let first = dir.join("a.txt");
-        let second = dir.join("b.txt");
-        std::fs::write(&first, "aaa\n").unwrap();
-        std::fs::write(&second, "bbb\n").unwrap();
+        let mem = crate::fs::MemoryFs::with_cwd("/ws");
+        let first = "/ws/a.txt";
+        let second = "/ws/b.txt";
+        mem.add_file(first, "aaa\n");
+        mem.add_file(second, "bbb\n");
 
         let (_tx, rx) = mpsc::channel();
-        let mut app = App::with_viewport(
-            "aaa\n",
-            80,
-            24,
-            false,
-            first.to_string_lossy().to_string(),
-            rx,
-        );
+        let mut app = App::with_viewport("aaa\n", 80, 24, false, first.to_string(), rx);
+        app.set_fs(mem);
         app.active_document_mut().compute_line_starts_with_no_wrap();
         assert_eq!(app.documents.len(), 1);
         let first_id = app.documents[0].id();
-        assert_eq!(app.active_document().title(), first.to_string_lossy());
+        assert_eq!(app.active_document().title(), first);
 
-        app.open_file_in_tab(&second.to_string_lossy(), OpenMode::ExistingOnly)
+        app.open_file_in_tab(second, OpenMode::ExistingOnly)
             .unwrap();
         assert_eq!(app.documents.len(), 2);
         let second_id = app.documents[1].id();
         assert_ne!(first_id, second_id);
-        assert_eq!(app.active_document().title(), second.to_string_lossy());
+        assert_eq!(app.active_document().title(), second);
         assert_eq!(app.active_document().text().to_text(), "bbb\n");
 
         app.close_current_tab();
         assert_eq!(app.documents.len(), 1);
         assert_eq!(app.documents[0].id(), first_id);
         assert_eq!(app.active_document().text().to_text(), "aaa\n");
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn opening_c_and_header_files_enables_syntax_highlighting() {
-        let dir = std::env::temp_dir().join(format!(
-            "tuixt-c-syntax-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let c_path = dir.join("main.c");
-        let h_path = dir.join("types.h");
+        let mem = crate::fs::MemoryFs::with_cwd("/ws");
+        let c_path = "/ws/main.c";
+        let h_path = "/ws/types.h";
         let c_source = concat!(
             "#include <stdio.h>\n",
             "#define MAX_LEN 42\n",
@@ -560,12 +509,13 @@ mod tests {
             "    return count + SQR(2);\n",
             "}\n",
         );
-        std::fs::write(&c_path, c_source).unwrap();
-        std::fs::write(&h_path, "typedef struct { int value; } Box;\n").unwrap();
+        mem.add_file(c_path, c_source);
+        mem.add_file(h_path, "typedef struct { int value; } Box;\n");
 
         let (_tx, rx) = mpsc::channel();
         let mut app = App::new_init(100, 24, rx);
-        app.open_file_in_tab(&c_path.to_string_lossy(), OpenMode::ExistingOnly)
+        app.set_fs(mem);
+        app.open_file_in_tab(c_path, OpenMode::ExistingOnly)
             .unwrap();
 
         assert!(app.active_document().syntax().is_some());
@@ -616,7 +566,7 @@ mod tests {
         assert_token_style(7, "return", theme::style_for_capture("keyword"));
         assert_token_style(7, "+", theme::style_for_capture("operator"));
 
-        app.open_file_in_tab(&h_path.to_string_lossy(), OpenMode::ExistingOnly)
+        app.open_file_in_tab(h_path, OpenMode::ExistingOnly)
             .unwrap();
         assert!(app.active_document().syntax().is_some());
         let header_buf = app.render_to_buffer();
@@ -634,24 +584,14 @@ mod tests {
             assert_eq!(cell.fg, expected_kw.fg.unwrap_or(theme::TEXT));
             assert_eq!(cell.modifier, expected_kw.add_modifier);
         }
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn open_file_in_tab_with_nowrap_and_changing_gutter_width_does_not_panic() {
-        let dir = std::env::temp_dir().join(format!(
-            "tuixt-nowrap-gutter-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let small1 = dir.join("small1.txt");
-        let large = dir.join("large.txt");
-        let small2 = dir.join("small2.txt");
+        let mem = crate::fs::MemoryFs::with_cwd("/ws");
+        let small1 = "/ws/small1.txt";
+        let large = "/ws/large.txt";
+        let small2 = "/ws/small2.txt";
 
         let small_content = "line 1\nline 2\nline 3\n";
         let mut large_content = String::new();
@@ -659,26 +599,19 @@ mod tests {
             use std::fmt::Write as _;
             let _ = writeln!(large_content, "line {i}");
         }
-        std::fs::write(&small1, small_content).unwrap();
-        std::fs::write(&large, &large_content).unwrap();
-        std::fs::write(&small2, "short a\nshort b\n").unwrap();
+        mem.add_file(small1, small_content);
+        mem.add_file(large, large_content);
+        mem.add_file(small2, "short a\nshort b\n");
 
         let (_tx, rx) = mpsc::channel();
-        let mut app = App::with_viewport(
-            small_content,
-            80,
-            24,
-            false,
-            small1.to_string_lossy().to_string(),
-            rx,
-        );
+        let mut app = App::with_viewport(small_content, 80, 24, false, small1.to_string(), rx);
+        app.set_fs(mem);
         app.active_document_mut().compute_line_starts_with_no_wrap();
         assert!(!app.active_viewport().wrap());
         assert_eq!(app.editor_gutter_width(), 5);
 
         // <1000 lines -> >=1000 lines with wrap == false (gutter grows 5 -> 6).
-        app.open_file_in_tab(&large.to_string_lossy(), OpenMode::ExistingOnly)
-            .unwrap();
+        app.open_file_in_tab(large, OpenMode::ExistingOnly).unwrap();
         assert!(!app.active_viewport().wrap());
         assert_eq!(app.editor_gutter_width(), 6);
         assert_eq!(
@@ -690,7 +623,7 @@ mod tests {
         assert!(large_buf.area.width > 0 && large_buf.area.height > 0);
 
         // >=1000 lines -> <1000 lines with wrap == false (gutter shrinks 6 -> 5).
-        app.open_file_in_tab(&small2.to_string_lossy(), OpenMode::ExistingOnly)
+        app.open_file_in_tab(small2, OpenMode::ExistingOnly)
             .unwrap();
         assert!(!app.active_viewport().wrap());
         assert_eq!(app.editor_gutter_width(), 5);
@@ -701,8 +634,6 @@ mod tests {
         assert!(!app.active_viewport().render_lines().is_empty());
         let small_buf = app.render_to_buffer();
         assert!(small_buf.area.width > 0 && small_buf.area.height > 0);
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -781,24 +712,16 @@ mod tests {
 
     #[test]
     fn open_file_in_tab_keeps_wrap_lazy_for_large_single_line_file() {
-        let dir = std::env::temp_dir().join(format!(
-            "tuixt-lazy-wrap-open-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("minified.txt");
+        let mem = crate::fs::MemoryFs::with_cwd("/ws");
+        let path = "/ws/minified.txt";
         // Single 200 KB line (~2,600+ wrapped visual rows at width 75).
         let single_line = "word ".repeat(40_000);
-        std::fs::write(&path, &single_line).unwrap();
+        mem.add_file(path, single_line);
 
         let (_tx, rx) = mpsc::channel();
         let mut app = App::new_init(80, 24, rx);
-        app.open_file_in_tab(&path.to_string_lossy(), OpenMode::ExistingOnly)
-            .unwrap();
+        app.set_fs(mem);
+        app.open_file_in_tab(path, OpenMode::ExistingOnly).unwrap();
 
         assert!(app.active_viewport().wrap());
         let height = app.active_viewport().height();
@@ -810,8 +733,6 @@ mod tests {
             height + 1
         );
         assert!(app.active_viewport().has_pending_wrap_content());
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

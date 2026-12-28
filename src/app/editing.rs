@@ -1382,17 +1382,9 @@ mod tests {
 
     #[test]
     fn moving_to_normal_mode_autosaves_dirty_file_only_when_appropriate() {
-        let dir = std::env::temp_dir().join(format!(
-            "tuixt-autosave-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let file_path = dir.join("note.txt");
-        std::fs::write(&file_path, "hello\n").unwrap();
+        let mem = crate::fs::MemoryFs::with_cwd("/ws");
+        let file_path = Path::new("/ws/note.txt");
+        mem.add_file(file_path, "hello\n");
 
         let (lsp_tx, lsp_rx) = mpsc::channel();
         let (_ui_tx, ui_rx) = mpsc::channel();
@@ -1404,9 +1396,10 @@ mod tests {
             file_path.to_string_lossy().to_string(),
             ui_rx,
         );
+        app.set_fs(mem);
         app.lsp.attach_channel_for_test(lsp_tx);
         app.active_document_mut().document_opened = true;
-        app.active_document_mut().document_uri = Some(path_to_uri(&file_path).unwrap());
+        app.active_document_mut().document_uri = Some(path_to_uri(file_path).unwrap());
         app.active_document_mut().compute_line_starts_with_no_wrap();
 
         // Clean buffer exiting insert mode does not set Saved status or send didSave.
@@ -1424,7 +1417,7 @@ mod tests {
         press(&mut app, KeyCode::Esc);
         assert!(matches!(app.active_document().mode, Mode::Normal));
         assert!(!app.active_document().is_dirty());
-        assert_eq!(std::fs::read_to_string(&file_path).unwrap(), "!hello\n");
+        assert_eq!(app.fs.read_to_string(file_path).unwrap(), "!hello\n");
         assert_eq!(
             app.active_document()
                 .lsp_status_message
@@ -1451,14 +1444,14 @@ mod tests {
         press(&mut app, KeyCode::Esc);
         assert!(matches!(app.active_document().mode, Mode::Normal));
         assert!(app.active_document().is_dirty());
-        assert_eq!(std::fs::read_to_string(&file_path).unwrap(), "!hello\n");
+        assert_eq!(app.fs.read_to_string(file_path).unwrap(), "!hello\n");
 
         // Exiting visual mode after deleting selection autosaves.
         press(&mut app, KeyCode::Char('v'));
         press(&mut app, KeyCode::Char('d'));
         assert!(matches!(app.active_document().mode, Mode::Normal));
         assert!(!app.active_document().is_dirty());
-        assert_eq!(std::fs::read_to_string(&file_path).unwrap(), "?hello\n");
+        assert_eq!(app.fs.read_to_string(file_path).unwrap(), "?hello\n");
 
         // Existing status message is preserved on autosave.
         app.active_document_mut().mode = Mode::Visual;
@@ -1475,8 +1468,7 @@ mod tests {
         );
 
         // Save failure keeps dirty flag and surfaces error message.
-        let bad_path = dir.join("missing-dir").join("file.txt");
-        app.active_document_mut().file_path = bad_path.to_string_lossy().to_string();
+        app.active_document_mut().file_path = "/ws/missing-dir/file.txt".to_string();
         app.active_document_mut().lsp_status_message = None;
         app.active_document_mut().mark_dirty();
         app.enter_normal_mode();
@@ -1493,8 +1485,6 @@ mod tests {
         press(&mut app, KeyCode::Esc);
         assert!(matches!(app.active_document().mode, Mode::Normal));
         assert!(app.active_document().lsp_status_message.is_none());
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn press_mod(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
@@ -1652,24 +1642,17 @@ mod tests {
 
     #[test]
     fn multi_tab_dirty_quit_save_all_discard_and_cancel() {
-        let dir = temp_test_dir("multi-tab-quit");
-        let file0 = dir.join("tab0.txt");
-        let file1 = dir.join("tab1.txt");
-        std::fs::write(&file0, "tab0 original\n").unwrap();
-        std::fs::write(&file1, "tab1 original\n").unwrap();
+        let mem = crate::fs::MemoryFs::with_cwd("/ws");
+        let file0 = "/ws/tab0.txt";
+        let file1 = "/ws/tab1.txt";
+        mem.add_file(file0, "tab0 original\n");
+        mem.add_file(file1, "tab1 original\n");
 
         let (_tx, rx) = mpsc::channel();
-        let mut app = App::with_viewport(
-            "tab0 original\n",
-            80,
-            24,
-            false,
-            file0.to_string_lossy().to_string(),
-            rx,
-        );
+        let mut app = App::with_viewport("tab0 original\n", 80, 24, false, file0.to_string(), rx);
+        app.set_fs(mem);
         app.active_document_mut().compute_line_starts_with_no_wrap();
-        app.open_file_in_tab(&file1.to_string_lossy(), OpenMode::ExistingOnly)
-            .unwrap();
+        app.open_file_in_tab(file1, OpenMode::ExistingOnly).unwrap();
         assert_eq!(app.active_document, 1);
 
         // Make Tab 0 dirty while Tab 1 (active) stays clean.
@@ -1690,7 +1673,10 @@ mod tests {
         assert!(!app.exit);
         assert!(matches!(app.active_document().mode, Mode::Normal));
         assert_eq!(app.dirty_tab_count(), 1);
-        assert_eq!(std::fs::read_to_string(&file0).unwrap(), "tab0 original\n");
+        assert_eq!(
+            app.fs.read_to_string(Path::new(file0)).unwrap(),
+            "tab0 original\n"
+        );
 
         // Pressing `q` then `y` saves all dirty tabs, preserves active tab, and exits.
         press(&mut app, KeyCode::Char('q'));
@@ -1700,7 +1686,7 @@ mod tests {
         assert_eq!(app.active_document, 1);
         assert_eq!(app.dirty_tab_count(), 0);
         assert_eq!(
-            std::fs::read_to_string(&file0).unwrap(),
+            app.fs.read_to_string(Path::new(file0)).unwrap(),
             "DIRTY tab0 original\n"
         );
 
@@ -1716,7 +1702,7 @@ mod tests {
         press(&mut app, KeyCode::Char('n'));
         assert!(app.exit);
         assert_eq!(
-            std::fs::read_to_string(&file0).unwrap(),
+            app.fs.read_to_string(Path::new(file0)).unwrap(),
             "DIRTY tab0 original\n"
         );
 
@@ -1736,8 +1722,6 @@ mod tests {
             app.active_document().lsp_status_message,
             Some((ref msg, MessageType::Error)) if msg.starts_with("Save failed:")
         ));
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]

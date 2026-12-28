@@ -3,6 +3,8 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::fs::WorkspaceFs;
+
 const C_PROJECT_MARKERS: &[&str] = &[
     "compile_commands.json",
     "compile_flags.txt",
@@ -146,10 +148,10 @@ impl Language {
 
     /// Finds the workspace/project root directory containing `start_path`.
     #[must_use]
-    pub fn find_project_root(self, start_path: &Path) -> Option<PathBuf> {
+    pub fn find_project_root(self, start_path: &Path, fs: &dyn WorkspaceFs) -> Option<PathBuf> {
         match self {
-            Self::Rust => find_rust_project_root(start_path),
-            Self::C | Self::Cpp => find_c_project_root(start_path),
+            Self::Rust => find_rust_project_root(start_path, fs),
+            Self::C | Self::Cpp => find_c_project_root(start_path, fs),
         }
     }
 
@@ -192,17 +194,17 @@ fn is_workspace_table_header(line: &str) -> bool {
         .is_some_and(|table| table.trim() == "workspace")
 }
 
-fn project_search_start(start_path: &Path) -> Option<PathBuf> {
+fn project_search_start(start_path: &Path, fs: &dyn WorkspaceFs) -> Option<PathBuf> {
     let absolute_start = if start_path.is_absolute() {
         start_path.to_path_buf()
     } else {
-        std::env::current_dir()
+        fs.current_dir()
             .ok()
             .map(|cwd| cwd.join(start_path))
             .unwrap_or_else(|| start_path.to_path_buf())
     };
-    let resolved = std::fs::canonicalize(&absolute_start).unwrap_or(absolute_start);
-    if resolved.is_file() || (!resolved.exists() && resolved.extension().is_some()) {
+    let resolved = fs.canonicalize(&absolute_start).unwrap_or(absolute_start);
+    if fs.is_file(&resolved) || (!fs.exists(&resolved) && resolved.extension().is_some()) {
         let parent = resolved.parent()?;
         if parent.as_os_str().is_empty() {
             Some(PathBuf::from("."))
@@ -227,18 +229,18 @@ fn parent_dir(current: &Path) -> Option<PathBuf> {
 
 /// Finds the enclosing Cargo workspace root or nearest `Cargo.toml` directory.
 #[must_use]
-pub fn find_rust_project_root(start_path: &Path) -> Option<PathBuf> {
-    let mut current = project_search_start(start_path)?;
+pub fn find_rust_project_root(start_path: &Path, fs: &dyn WorkspaceFs) -> Option<PathBuf> {
+    let mut current = project_search_start(start_path, fs)?;
     let mut found_manifest_dir: Option<PathBuf> = None;
 
     loop {
         let manifest_path = current.join("Cargo.toml");
-        if manifest_path.is_file() {
+        if fs.is_file(&manifest_path) {
             if found_manifest_dir.is_none() {
                 found_manifest_dir = Some(current.clone());
             }
 
-            if let Ok(contents) = std::fs::read_to_string(&manifest_path)
+            if let Ok(contents) = fs.read_to_string(&manifest_path)
                 && contents.lines().any(is_workspace_table_header)
             {
                 return Some(current);
@@ -256,15 +258,15 @@ pub fn find_rust_project_root(start_path: &Path) -> Option<PathBuf> {
 
 /// Finds the enclosing C/C++ project root directory using common build markers.
 #[must_use]
-pub fn find_c_project_root(start_path: &Path) -> Option<PathBuf> {
-    let mut current = project_search_start(start_path)?;
+pub fn find_c_project_root(start_path: &Path, fs: &dyn WorkspaceFs) -> Option<PathBuf> {
+    let mut current = project_search_start(start_path, fs)?;
     loop {
         if C_PROJECT_MARKERS.iter().any(|marker| {
             let candidate = current.join(marker);
             if *marker == ".git" {
-                candidate.exists()
+                fs.exists(&candidate)
             } else {
-                candidate.is_file()
+                fs.is_file(&candidate)
             }
         }) {
             return Some(current);
@@ -280,7 +282,7 @@ pub fn find_c_project_root(start_path: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fs::TempDir;
+    use crate::fs::MemoryFs;
 
     #[test]
     fn language_from_path_and_display_label() {
@@ -338,66 +340,54 @@ mod tests {
 
     #[test]
     fn find_rust_project_root_prefers_workspace_over_member_crate() {
-        let dir = TempDir::new("rust_ws");
-        let member_src = dir.path().join("crates").join("app").join("src");
-        std::fs::create_dir_all(&member_src).unwrap();
-        std::fs::write(
-            dir.path().join("Cargo.toml"),
+        let fs = MemoryFs::with_cwd("/ws");
+        fs.add_file(
+            "/ws/Cargo.toml",
             "[workspace]\nmembers = [\"crates/app\"]\n",
-        )
-        .unwrap();
-        std::fs::write(
-            dir.path().join("crates").join("app").join("Cargo.toml"),
-            "[package]\nname = \"app\"\n",
-        )
-        .unwrap();
-        let file = member_src.join("main.rs");
-        std::fs::write(&file, "fn main() {}\n").unwrap();
+        );
+        fs.add_file("/ws/crates/app/Cargo.toml", "[package]\nname = \"app\"\n");
+        fs.add_file("/ws/crates/app/src/main.rs", "fn main() {}\n");
 
-        let root = Language::Rust.find_project_root(&file).unwrap();
-        assert_eq!(root, std::fs::canonicalize(dir.path()).unwrap());
+        let root = Language::Rust
+            .find_project_root(Path::new("/ws/crates/app/src/main.rs"), &fs)
+            .unwrap();
+        assert_eq!(root, PathBuf::from("/ws"));
     }
 
     #[test]
     fn find_rust_project_root_handles_single_crate_nested_file() {
-        let dir = TempDir::new("rust_single");
-        let src = dir.path().join("src");
-        std::fs::create_dir_all(&src).unwrap();
-        std::fs::write(
-            dir.path().join("Cargo.toml"),
-            "[package]\nname = \"demo\"\n",
-        )
-        .unwrap();
-        let file = src.join("lib.rs");
-        std::fs::write(&file, "").unwrap();
+        let fs = MemoryFs::with_cwd("/demo");
+        fs.add_file("/demo/Cargo.toml", "[package]\nname = \"demo\"\n");
+        fs.add_file("/demo/src/lib.rs", "");
 
-        let root = Language::Rust.find_project_root(&file).unwrap();
-        assert_eq!(root, std::fs::canonicalize(dir.path()).unwrap());
+        let root = Language::Rust
+            .find_project_root(Path::new("src/lib.rs"), &fs)
+            .unwrap();
+        assert_eq!(root, PathBuf::from("/demo"));
     }
 
     #[test]
     fn find_c_project_root_finds_build_markers_and_ignores_unrelated_files() {
-        let dir = TempDir::new("c_root");
-        let src = dir.path().join("src").join("nested");
-        std::fs::create_dir_all(&src).unwrap();
-        std::fs::write(dir.path().join("CMakeLists.txt"), "project(demo C)\n").unwrap();
-        let file = src.join("main.c");
-        std::fs::write(&file, "").unwrap();
+        let fs = MemoryFs::with_cwd("/c_proj");
+        fs.add_file("/c_proj/CMakeLists.txt", "project(demo C)\n");
+        fs.add_file("/c_proj/src/nested/main.c", "");
 
-        let root = Language::C.find_project_root(&file).unwrap();
-        assert_eq!(root, std::fs::canonicalize(dir.path()).unwrap());
+        let root = Language::C
+            .find_project_root(Path::new("/c_proj/src/nested/main.c"), &fs)
+            .unwrap();
+        assert_eq!(root, PathBuf::from("/c_proj"));
     }
 
     #[test]
     fn find_c_project_root_ignores_makefile_directory_and_accepts_git_dir() {
-        let dir = TempDir::new("c_root_git");
-        let sub = dir.path().join("sub");
-        std::fs::create_dir_all(dir.path().join(".git")).unwrap();
-        std::fs::create_dir_all(sub.join("Makefile")).unwrap();
-        let file = sub.join("main.c");
-        std::fs::write(&file, "").unwrap();
+        let fs = MemoryFs::with_cwd("/c_git");
+        fs.add_dir("/c_git/.git");
+        fs.add_dir("/c_git/sub/Makefile");
+        fs.add_file("/c_git/sub/main.c", "");
 
-        let root = Language::C.find_project_root(&file).unwrap();
-        assert_eq!(root, std::fs::canonicalize(dir.path()).unwrap());
+        let root = Language::C
+            .find_project_root(Path::new("/c_git/sub/main.c"), &fs)
+            .unwrap();
+        assert_eq!(root, PathBuf::from("/c_git"));
     }
 }
