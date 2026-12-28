@@ -44,7 +44,6 @@ pub const PINK: Color = Color::Rgb(243, 139, 168);
 
 // Selection / highlights
 pub const SELECTION_BG: Color = Color::Rgb(42, 61, 102);
-pub const SELECTION_BG_SOFT: Color = Color::Rgb(32, 45, 78);
 pub const VISUAL_SELECTION_BG: Color = Color::Rgb(46, 76, 132);
 pub const TAB_ACTIVE_BG: Color = Color::Rgb(35, 48, 82);
 pub const BADGE_BG: Color = Color::Rgb(35, 44, 72);

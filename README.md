@@ -9,7 +9,7 @@ A terminal-first text editor written from scratch in Rust, built on low-level te
 - **Custom piece-tree engine.** Text is stored as a piece table backed by a red-black tree, giving `O(log n)` edits and navigation-friendly line/offset queries. Undo/redo snapshots, incremental edits, and batching are handled by the same engine.
 - **Unicode and UTF-8 correct by construction.** Cursor movement respects grapheme display widths, and all offset calculations are UTF-8 aware, including conversions to/from UTF-16 LSP positions.
 - **Lazy windowed rendering.** Only the visible viewport window is laid out and decorated. Syntax highlights, diagnostics, and visual selections are layered through `DecorationLayers` and rendered via a shared viewport pipeline. Line starts are indexed so jumps over large files stay fast.
-- **One view architecture for everything.** Editable files, hover docs, help (`F1`), and completion documentation panes all share the same `Buffer`/`BufferView`/keymap/motion/renderer stack. Read-only panes (`[RO]`) are ordinary buffers with mutations disabled, so they still support full Vim-style navigation, search, visual selection, and yanking.
+- **Shared text and navigation stack.** Editable files use the lazy windowed `Viewport`, while hover docs, help (`F1`), and completion documentation panes use `BufferView` inside floating read-only panes (`[RO]`). Both share the same `Buffer`/`TextSource`/keymap/motion/decoration stack, so read-only panes still support full Vim-style navigation, search, visual selection, and yanking.
 - **Non-blocking, event-driven UI.** Terminal input, LSP transport, and stderr logging run on background threads and communicate with the UI through channels. The UI never blocks waiting on a language server, and stale LSP requests are cancelled.
 - **Self-contained language-server client.** The LSP lifecycle is implemented directly on top of `lsp-server` and `gen-lsp-types`: initialization handshake, capabilities negotiation, incremental/full document sync, cancellation, progress reporting, diagnostics, completion resolve, code actions, formatting, definition, and hover.
 - **Dependency-light.** The editor relies on a small foundation: `crossterm` for terminal input, `ratatui` for drawing, `tree-sitter` for syntax parsing, and `lsp-server`/`gen-lsp-types` for protocol types.
@@ -152,10 +152,13 @@ cargo test
 | Area | Location | Responsibility |
 | --- | --- | --- |
 | Text storage | `src/piece_tree.rs`, `src/text/` | Piece tree with red-black indexing, undo/redo, line/offset queries, and a `TextSource` abstraction shared by editable and read-only text. |
-| Buffers | `src/buffer/` | `Buffer`, `BufferId`, capabilities (editable vs read-only), mutation guards, and the `BufferStore` registry. |
-| Views | `src/view/` | Cursor, wrap/no-wrap layout, viewport windowing, shared motions, normal-mode key parser, search input. |
-| Rendering | `src/render/` | Styled read-only text, Markdown docs, layered decorations (syntax, diagnostics, selection), and viewport drawing. |
+| Buffers | `src/buffer/` | `Buffer`, `BufferId`, capabilities (editable vs read-only), and mutation guards. |
+| Views | `src/view/` | `BufferView`, lazy windowed `Viewport`, wrap/no-wrap layout, shared motions, normal-mode key parser, and search input. |
+| Rendering | `src/render/` | Styled read-only text, Markdown docs, layered decorations (syntax, diagnostics, selection), direct editor viewport renderer, and shared text-view drawing. |
 | Surfaces | `src/surface/` | Floating read-only panes with navigation, search, visual selection, and yanking. |
-| Editor application | `src/app/` | Tabs, editing modes, explorer, completion/code-action UI, LSP integration, and drawing. |
-| LSP transport | `src/lsp_feat.rs`, `src/rust_ide_features_setup.rs` | Server process management, JSON-RPC handshake loops, request cancellation, capability-aware sync, and language-specific setup. |
-| Docs | `docs/buffer-refactor-plan.md` | Design notes for the buffer/view/surface architecture. |
+| Syntax | `src/syntax.rs` | `SyntaxHighlighter` encapsulating tree-sitter parsing, windowed reparsing, and highlight caching. |
+| Filesystem | `src/fs.rs` | `WorkspaceFs` seam with `RealFs` (atomic writes and symlink preservation) and `MemoryFs` test stand-in. |
+| Scheduler | `src/scheduler.rs` | Pure `EventScheduler` for redraw throttling and timed deadlines. |
+| Languages | `src/language.rs` | Language registry, server command mapping, and `WorkspaceFs`-backed project-root discovery. |
+| LSP transport | `src/lsp/` | Server process management, JSON-RPC handshake loops, request cancellation, and typed message/event transport seam. |
+| Editor application | `src/app.rs`, `src/app/` | `EditorDocument`, `CompletionSession`, `CodeActionMenu`, `DiagnosticsStore`, `LspCoordinator`, `EditorInputParser`, `EditorLayout`, `FileExplorer`, `InitScreenState`, tabs, editing, and UI composition. |

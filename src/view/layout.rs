@@ -33,11 +33,6 @@ impl RenderLine {
     }
 
     #[must_use]
-    pub fn row_end(&self) -> usize {
-        self.start + self.content_len + self.ending_len
-    }
-
-    #[must_use]
     pub fn is_empty(&self) -> bool {
         self.content_len == 0
     }

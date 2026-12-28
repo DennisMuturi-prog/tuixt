@@ -107,10 +107,6 @@ impl Buffer {
         &self.title
     }
 
-    pub fn set_title(&mut self, title: impl Into<String>) {
-        self.title = title.into();
-    }
-
     #[must_use]
     pub fn capabilities(&self) -> BufferCapabilities {
         self.capabilities
@@ -169,14 +165,6 @@ impl Buffer {
         match &self.text {
             BufferText::ReadOnly(text) => text.styles(),
             BufferText::Editable(_) => &[],
-        }
-    }
-
-    #[must_use]
-    pub fn read_only_text(&self) -> Option<&ReadOnlyText> {
-        match &self.text {
-            BufferText::ReadOnly(text) => Some(text),
-            BufferText::Editable(_) => None,
         }
     }
 

@@ -106,10 +106,7 @@ impl DiagnosticsStore {
         self.entries.is_empty()
     }
 
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "part of DiagnosticsStore query interface")
-    )]
+    #[cfg(test)]
     #[must_use]
     pub(super) fn len(&self) -> usize {
         self.entries.len()
