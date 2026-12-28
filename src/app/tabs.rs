@@ -25,28 +25,38 @@ fn file_identity(fs: &dyn WorkspaceFs, path: &str) -> PathBuf {
 }
 
 impl App {
-    pub(super) fn editor_explorer_width(&self) -> u16 {
-        if !self.explorer.open {
-            return 0;
+    pub(super) fn explorer_visibility(&self) -> ExplorerVisibility {
+        if self.explorer.open {
+            ExplorerVisibility::Open
+        } else {
+            ExplorerVisibility::Closed
         }
-        explorer_width_for(self.terminal_width, 12)
     }
 
-    pub(super) fn editor_area_width(&self) -> u16 {
-        self.terminal_width
-            .saturating_sub(self.editor_explorer_width())
+    pub(super) fn active_line_count(&self) -> usize {
+        if self.documents.is_empty() {
+            1
+        } else {
+            self.active_document().tree().get_line_feed_count() + 1
+        }
     }
 
-    fn content_window_width_for_gutter(&self, gutter_width: u16) -> usize {
-        self.editor_area_width().saturating_sub(gutter_width).max(1) as usize
+    pub(super) fn current_editor_layout(&self) -> EditorLayout {
+        EditorLayout::compute(
+            Rect::new(0, 0, self.terminal_width, self.terminal_height),
+            self.explorer_visibility(),
+            self.active_line_count(),
+        )
     }
 
+    #[cfg(test)]
+    pub(super) fn editor_explorer_width(&self) -> u16 {
+        self.current_editor_layout().explorer_width()
+    }
+
+    #[cfg(test)]
     pub(super) fn content_window_width(&self) -> usize {
-        self.content_window_width_for_gutter(self.editor_gutter_width())
-    }
-
-    pub(super) fn content_window_height(&self) -> usize {
-        (self.terminal_height.saturating_sub(EDITOR_CHROME_ROWS) as usize).max(1)
+        self.current_editor_layout().content_width()
     }
 
     pub(super) fn maybe_start_lsp(&mut self) {
@@ -109,10 +119,13 @@ impl App {
         if height < MIN_TERMINAL_SIZE || width < MIN_TERMINAL_SIZE {
             return;
         }
-        let gutter_width = self.editor_gutter_width();
-        let height = (height - EDITOR_CHROME_ROWS) as usize;
-        let width = width.saturating_sub(gutter_width).max(1) as usize;
-        self.active_document_mut().resize_viewport(width, height);
+        let layout = EditorLayout::compute(
+            Rect::new(0, 0, width, height),
+            ExplorerVisibility::Closed,
+            self.active_line_count(),
+        );
+        self.active_document_mut()
+            .resize_viewport(layout.content_width(), layout.content_height());
     }
 
     pub(super) fn sync_active_document_size(&mut self) {
@@ -122,14 +135,11 @@ impl App {
         {
             return;
         }
-        let expected_w = self.content_window_width();
-        let expected_h = self.content_window_height();
-        if self.active_viewport().width() != expected_w
-            || self.active_viewport().height() != expected_h
+        let layout = self.current_editor_layout();
+        if self.active_viewport().width() != layout.content_width()
+            || self.active_viewport().height() != layout.content_height()
         {
-            let w = self.editor_area_width();
-            let h = self.terminal_height;
-            self.handle_resize(w, h);
+            self.handle_resize(layout.editor_area_width(), self.terminal_height);
         }
     }
 
@@ -203,12 +213,16 @@ impl App {
             .unwrap_or(true);
         let buffer = Buffer::editable(path.to_string(), &content);
         let line_count = buffer.tree().get_line_feed_count() + 1;
-        let gutter_width = Self::gutter_width_for_line_count(line_count);
+        let layout = EditorLayout::compute(
+            Rect::new(0, 0, self.terminal_width, self.terminal_height),
+            self.explorer_visibility(),
+            line_count,
+        );
         let doc = EditorDocument::new(
             buffer,
             &content,
-            self.content_window_width_for_gutter(gutter_width),
-            self.content_window_height(),
+            layout.content_width(),
+            layout.content_height(),
             wrap,
             path.to_string(),
         );
@@ -741,8 +755,15 @@ mod tests {
         // Narrow terminal where terminal_width <= gutter_width clamps expected width to 1
         // (matching handle_resize's .max(1)) and converges cleanly without repeated resizes.
         app.terminal_width = 11;
-        assert_eq!(app.content_window_width_for_gutter(11), 1);
-        assert_eq!(app.content_window_width_for_gutter(12), 1);
+        assert_eq!(
+            EditorLayout::compute(
+                Rect::new(0, 0, 11, 24),
+                ExplorerVisibility::Closed,
+                1_000_000_000
+            )
+            .content_width(),
+            1
+        );
         app.sync_active_document_size();
         assert_eq!(app.active_viewport().width(), 11 - 5);
         assert_eq!(app.active_viewport().width(), app.content_window_width());

@@ -19,6 +19,7 @@ use gen_lsp_types::MessageType;
 use ratatui::{
     DefaultTerminal,
     crossterm::event::{self, KeyCode, KeyModifiers},
+    layout::Rect,
 };
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_truncate::UnicodeTruncateStr;
@@ -36,6 +37,8 @@ use diagnostics::DiagnosticDirection;
 use document::{ApplyEditsOutcome, ByteEdit, CursorPlacement, DocumentEditDelta, EditorDocument};
 use explorer::FileExplorer;
 use init_screen::InitScreenState;
+pub use layout::{EDITOR_CHROME_ROWS, MIN_TERMINAL_SIZE};
+use layout::{EditorLayout, ExplorerVisibility, INIT_MIN_CONTENT_WIDTH, explorer_width_for};
 use lsp_coordinator::{LspCoordinator, LspEventOutcome, SessionTransition};
 use tabs::OpenMode;
 
@@ -47,15 +50,8 @@ use crate::{
     scheduler::{EventRedrawKind, EventScheduler},
     surface::{FloatingPane, PaneKeyOutcome},
     theme,
-    view::{
-        LineType, Motion, NormalAction, NormalKeyParser, SearchInput, SearchInputOutcome, Viewport,
-    },
+    view::{Motion, NormalAction, NormalKeyParser, SearchInput, SearchInputOutcome, Viewport},
 };
-
-/// Minimum terminal width and height required to render the editor UI.
-pub const MIN_TERMINAL_SIZE: u16 = 11;
-/// Terminal rows reserved for editor chrome.
-pub const EDITOR_CHROME_ROWS: u16 = 5;
 
 const SPACES_POOL: &str = "                                                                                                                                                                                                                                                                ";
 
@@ -65,17 +61,6 @@ fn spaces(count: usize) -> Cow<'static, str> {
         Cow::Borrowed(&SPACES_POOL[..count])
     } else {
         Cow::Owned(" ".repeat(count))
-    }
-}
-
-pub(super) fn explorer_width_for(total_width: u16, min_content_width: u16) -> u16 {
-    let explorer_width = (total_width / 3)
-        .clamp(20, 38)
-        .min(total_width.saturating_sub(min_content_width));
-    if explorer_width >= 14 {
-        explorer_width
-    } else {
-        0
     }
 }
 
@@ -325,14 +310,16 @@ impl App {
     ) -> Self {
         let buffer = Buffer::editable(file_path.clone(), initial_content);
         let line_count = buffer.tree().get_line_feed_count() + 1;
-        let gutter_width = Self::gutter_width_for_line_count(line_count);
-        let content_width = usize::from(terminal_width.saturating_sub(gutter_width)).max(1);
-        let content_height = usize::from(terminal_height.saturating_sub(EDITOR_CHROME_ROWS)).max(1);
+        let layout = EditorLayout::compute(
+            Rect::new(0, 0, terminal_width, terminal_height),
+            ExplorerVisibility::Closed,
+            line_count,
+        );
         let document = EditorDocument::new(
             buffer,
             initial_content,
-            content_width,
-            content_height,
+            layout.content_width(),
+            layout.content_height(),
             wrap,
             file_path,
         );
@@ -355,7 +342,7 @@ impl App {
         ui_event_rx: Receiver<UIEvent>,
     ) -> Self {
         let line_count = initial_content.bytes().filter(|&b| b == b'\n').count() + 1;
-        let gutter_width = Self::gutter_width_for_line_count(line_count);
+        let gutter_width = EditorLayout::gutter_width_for_line_count(line_count);
         let terminal_width =
             u16::try_from(viewport_width.saturating_add(usize::from(gutter_width)))
                 .unwrap_or(u16::MAX);
@@ -787,6 +774,7 @@ mod document;
 mod editing;
 mod explorer;
 mod init_screen;
+mod layout;
 mod lsp_client;
 mod lsp_coordinator;
 mod tabs;

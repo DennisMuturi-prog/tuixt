@@ -14,7 +14,7 @@ use super::document::file_path_to_uri;
 use super::*;
 use crate::{
     lsp::{LspProgressKind, ToLspMessage},
-    view::CursorMode,
+    view::{CursorMode, LineType},
 };
 
 fn test_app() -> App {

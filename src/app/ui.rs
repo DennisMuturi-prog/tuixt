@@ -11,8 +11,11 @@ use ratatui::{
 };
 
 use crate::{
-    render::decorations::{SweepScratch, sweep_local_spans},
-    text::{fast_str_width, fast_unicode_truncate, fast_unicode_truncate_start},
+    render::{
+        ActiveLineHighlight, EditorViewportOptions, draw_editor_viewport,
+        viewport::{fill_row_rest, render_spans_row, write_str_to_row},
+    },
+    text::{fast_str_width, fast_unicode_truncate},
 };
 
 use super::{
@@ -61,144 +64,6 @@ fn pending_operator_hint(op: PendingOperator) -> (&'static str, Color) {
         PendingOperator::NextBracket => ("] ... (d) next diagnostic", theme::YELLOW),
         PendingOperator::PrevBracket => ("[ ... (d) previous diagnostic", theme::YELLOW),
     }
-}
-
-/// Writes a slice of text directly to a single row of `ratatui::buffer::Buffer`,
-/// using a zero-overhead ASCII slice fast path and falling back to
-/// `Buffer::set_stringn` for non-ASCII / wide Unicode text. Returns the new `x`.
-#[inline]
-fn write_str_to_row(
-    buf: &mut ratatui::buffer::Buffer,
-    x: u16,
-    y: u16,
-    max_x: u16,
-    text: &str,
-    style: Style,
-) -> u16 {
-    if text.is_empty() || y < buf.area.y || y >= buf.area.bottom() {
-        return x;
-    }
-    let clamped_max_x = max_x.min(buf.area.right());
-    if x >= clamped_max_x {
-        return x;
-    }
-    let bytes = text.as_bytes();
-    if bytes.iter().all(|&b| (0x20..=0x7e).contains(&b)) {
-        let start_x = x.max(buf.area.x);
-        let skip = (start_x - x) as usize;
-        if skip >= bytes.len() {
-            return x
-                .saturating_add(u16::try_from(bytes.len()).unwrap_or(u16::MAX))
-                .min(clamped_max_x);
-        }
-        let count = (bytes.len() - skip).min((clamped_max_x - start_x) as usize);
-        let row_start =
-            (y - buf.area.y) as usize * buf.area.width as usize + (start_x - buf.area.x) as usize;
-        let cells = &mut buf.content[row_start..row_start + count];
-        for (cell, &b) in cells.iter_mut().zip(&bytes[skip..skip + count]) {
-            if b != b' ' || cell.symbol() != " " {
-                cell.set_char(b as char);
-            }
-            cell.set_style(style);
-        }
-        start_x.saturating_add(u16::try_from(count).unwrap_or(u16::MAX))
-    } else if x < buf.area.x {
-        // Clip leading columns before calling set_stringn because ratatui
-        // panics if (x, y) is outside buf.area.
-        let clip_cols = (buf.area.x - x) as usize;
-        let total_w = fast_str_width(text);
-        if total_w <= clip_cols {
-            return x
-                .saturating_add(u16::try_from(total_w).unwrap_or(u16::MAX))
-                .min(clamped_max_x);
-        }
-        let suffix_width = total_w - clip_cols;
-        let (suffix, suffix_w) = fast_unicode_truncate_start(text, suffix_width);
-        let pad = suffix_width
-            .saturating_sub(suffix_w)
-            .min((clamped_max_x - buf.area.x) as usize);
-        let draw_x = buf
-            .area
-            .x
-            .saturating_add(u16::try_from(pad).unwrap_or(u16::MAX));
-        if pad > 0 {
-            fill_row_rest(buf, buf.area.x, y, draw_x, style);
-        }
-        if draw_x >= clamped_max_x || suffix.is_empty() {
-            return draw_x;
-        }
-        let rem = (clamped_max_x - draw_x) as usize;
-        let (next_x, _) = buf.set_stringn(draw_x, y, suffix, rem, style);
-        next_x
-    } else {
-        let remaining = (clamped_max_x - x) as usize;
-        let (next_x, _) = buf.set_stringn(x, y, text, remaining, style);
-        next_x
-    }
-}
-
-/// Fills `x..max_x` on row `y` with spaces using `style`, using direct slice
-/// iteration and avoiding `CompactString` writes on cells already holding `" "`.
-#[inline]
-fn fill_row_rest(buf: &mut ratatui::buffer::Buffer, x: u16, y: u16, max_x: u16, style: Style) {
-    if y < buf.area.y || y >= buf.area.bottom() {
-        return;
-    }
-    let start_x = x.max(buf.area.x);
-    let end_x = max_x.min(buf.area.right());
-    if start_x >= end_x {
-        return;
-    }
-    let count = (end_x - start_x) as usize;
-    let row_start =
-        (y - buf.area.y) as usize * buf.area.width as usize + (start_x - buf.area.x) as usize;
-    let cells = &mut buf.content[row_start..row_start + count];
-    for cell in cells {
-        if cell.symbol() != " " {
-            cell.set_char(' ');
-        }
-        cell.set_style(style);
-    }
-}
-
-/// Renders a single-line slice of `Span`s directly to `buf` and fills the rest
-/// of the row with `bg`.
-fn render_spans_row(buf: &mut ratatui::buffer::Buffer, area: Rect, spans: &[Span<'_>], bg: Color) {
-    if area.width == 0 || area.height == 0 {
-        return;
-    }
-    let y = area.y;
-    let max_x = area.x + area.width;
-    let base = Style::default().bg(bg);
-    let mut x = area.x;
-    for span in spans {
-        if x >= max_x {
-            break;
-        }
-        let style = base.patch(span.style);
-        x = write_str_to_row(buf, x, y, max_x, span.content.as_ref(), style);
-    }
-    fill_row_rest(buf, x, y, max_x, base);
-}
-
-/// Formats `n` right-aligned into `width` ASCII bytes in `out` without heap allocation.
-#[inline]
-fn format_right_aligned_usize(mut n: usize, width: usize, out: &mut [u8; 20]) -> usize {
-    let w = width.min(out.len());
-    out[..w].fill(b' ');
-    let mut idx = w;
-    loop {
-        if idx == 0 {
-            break;
-        }
-        idx -= 1;
-        out[idx] = b'0' + (n % 10) as u8;
-        n /= 10;
-        if n == 0 {
-            break;
-        }
-    }
-    w
 }
 
 /// Computes the number of visual rows `text` occupies when word-wrapped to
@@ -261,14 +126,6 @@ fn wrapped_line_count(text: &str, max_width: usize) -> usize {
     rows
 }
 
-struct EditorLayout {
-    top: Rect,
-    explorer: Option<Rect>,
-    gutter: Rect,
-    text: Rect,
-    footer: Rect,
-}
-
 /// Pre-computed per-frame state produced by [`App::prepare_frame`] so
 /// [`App::render`] can remain strictly immutable (`&self`).
 pub(super) struct PreparedFrame {
@@ -320,33 +177,16 @@ pub(super) fn formatted_doc_text_cached_in(
     text
 }
 
-#[inline]
-fn decimal_digits(mut n: usize) -> usize {
-    let mut digits = 1usize;
-    while n >= 10 {
-        n /= 10;
-        digits += 1;
-    }
-    digits
-}
-
 impl App {
     /// Gutter width for a document with `line_count` lines.
-    ///
-    /// The number column grows with the widest line number, with one leading
-    /// padding column followed by the separator column. Small files keep the
-    /// classic five-column gutter so the layout stays stable across most docs.
+    #[cfg(test)]
     pub(super) fn gutter_width_for_line_count(line_count: usize) -> u16 {
-        let digits = decimal_digits(line_count.max(1)).clamp(3, 10);
-        (digits + 2) as u16
+        EditorLayout::gutter_width_for_line_count(line_count)
     }
 
+    #[cfg(test)]
     pub(super) fn editor_gutter_width(&self) -> u16 {
-        if self.documents.is_empty() {
-            return Self::gutter_width_for_line_count(1);
-        }
-        let line_count = self.active_document().tree().get_line_feed_count() + 1;
-        Self::gutter_width_for_line_count(line_count)
+        EditorLayout::gutter_width_for_line_count(self.active_line_count())
     }
 
     pub(super) fn draw_synchronized(&mut self, terminal: &mut DefaultTerminal) -> io::Result<()> {
@@ -395,48 +235,7 @@ impl App {
     }
 
     fn editor_layout(&self, area: Rect) -> EditorLayout {
-        let top = Rect::new(area.x, area.y, area.width, 2);
-        let middle_h = area.height.saturating_sub(EDITOR_CHROME_ROWS);
-        let middle = Rect::new(area.x, area.y + 2, area.width, middle_h);
-        let footer = Rect::new(area.x, area.y + 2 + middle_h, area.width, 3);
-        let (explorer, editor_area) = if self.explorer.open {
-            let explorer_width = explorer_width_for(middle.width, 12);
-            if explorer_width > 0 {
-                (
-                    Some(Rect::new(middle.x, middle.y, explorer_width, middle.height)),
-                    Rect::new(
-                        middle.x + explorer_width,
-                        middle.y,
-                        middle.width.saturating_sub(explorer_width),
-                        middle.height,
-                    ),
-                )
-            } else {
-                (None, middle)
-            }
-        } else {
-            (None, middle)
-        };
-        let gutter_width = self.editor_gutter_width().min(editor_area.width);
-        let gutter = Rect::new(
-            editor_area.x,
-            editor_area.y,
-            gutter_width,
-            editor_area.height,
-        );
-        let text = Rect::new(
-            editor_area.x + gutter_width,
-            editor_area.y,
-            editor_area.width.saturating_sub(gutter_width),
-            editor_area.height,
-        );
-        EditorLayout {
-            top,
-            explorer,
-            gutter,
-            text,
-            footer,
-        }
+        EditorLayout::compute(area, self.explorer_visibility(), self.active_line_count())
     }
 
     fn floating_pane_rect(
@@ -554,7 +353,7 @@ impl App {
         }
         if self.screen == Screen::Init || self.documents.is_empty() {
             if self.explorer.open {
-                let explorer_width = explorer_width_for(area.width, 24);
+                let explorer_width = explorer_width_for(area.width, INIT_MIN_CONTENT_WIDTH);
                 if explorer_width > 0 {
                     let exp_rect = Rect::new(area.x, area.y, explorer_width, area.height);
                     let init_rect = Rect::new(
@@ -584,7 +383,29 @@ impl App {
             .editor_decorations
             .as_ref()
             .unwrap_or(&empty_layers);
-        self.render_editor_gutter_and_text(frame, layout.gutter, layout.text, layers);
+        let doc = self.active_document();
+        let gutter_line_color_fn = |line_idx: usize| {
+            let line_u32 = u32::try_from(line_idx).unwrap_or(u32::MAX);
+            doc.diagnostics
+                .line_severity(line_u32)
+                .map(diagnostics::severity_color)
+        };
+        let opts = EditorViewportOptions {
+            active_line: if self.explorer.open {
+                ActiveLineHighlight::Disabled
+            } else {
+                ActiveLineHighlight::Enabled
+            },
+            gutter_line_color: (!doc.diagnostics.is_empty()).then_some(&gutter_line_color_fn),
+        };
+        draw_editor_viewport(
+            frame,
+            layout.gutter,
+            layout.text,
+            self.active_viewport(),
+            layers,
+            opts,
+        );
 
         if matches!(focus, FocusTarget::Editor | FocusTarget::CompletionList)
             && layout.text.width > 0
@@ -714,241 +535,6 @@ impl App {
                     accent: theme::ORANGE,
                 },
             );
-        }
-    }
-
-    /// Direct zero-allocation renderer for the editor gutter and text viewport.
-    /// Writes directly into `frame.buffer_mut()`, avoiding per-token `String`,
-    /// `Span`, `Line`, and `Paragraph` allocations and redundant background fills.
-    fn render_editor_gutter_and_text(
-        &self,
-        frame: &mut Frame,
-        gutter_rect: Rect,
-        text_rect: Rect,
-        layers: &crate::render::DecorationLayers,
-    ) {
-        let viewport = self.active_viewport();
-        let window_text = viewport.window_text();
-        let active_row = viewport.row_number();
-        let show_active = !self.explorer.open;
-        let number_width = (gutter_rect.width as usize).saturating_sub(1);
-        let mut line_number_display = viewport.top_visible_line().hard_line_info.hard_line_no + 1;
-        let has_diagnostics = !self.active_document().diagnostics.is_empty();
-
-        let base_text_style = Style::default().fg(theme::TEXT).bg(theme::BG);
-        let gutter_bg_style = Style::default().bg(theme::BG_GUTTER);
-        let text_bg_style = Style::default().bg(theme::BG);
-        let active_bg_style = Style::default().bg(theme::BG_ACTIVE_LINE);
-        let text_max_x = text_rect.x.saturating_add(text_rect.width);
-        let gutter_max_x = gutter_rect.x.saturating_add(gutter_rect.width);
-
-        let mut local_spans: Vec<(usize, usize, Style)> = Vec::with_capacity(32);
-        let mut boundaries: Vec<usize> = Vec::with_capacity(64);
-        let mut sweep_scratch = SweepScratch::default();
-        let mut num_buf = [b' '; 20];
-
-        let top_idx = viewport.top_visible_line().pos_into_render_lines;
-        let max_rows = (text_rect.height as usize).min(viewport.height());
-        let render_lines = viewport.render_lines();
-        let render_slice = if top_idx < render_lines.len() {
-            let end = (top_idx + max_rows).min(render_lines.len());
-            &render_lines[top_idx..end]
-        } else {
-            &[]
-        };
-
-        let buf = frame.buffer_mut();
-
-        for (visible_idx, line) in render_slice.iter().enumerate() {
-            let y = text_rect
-                .y
-                .saturating_add(u16::try_from(visible_idx).unwrap_or(u16::MAX));
-            let row_in_bounds = y >= buf.area.y && y < buf.area.bottom();
-            let is_current = show_active && visible_idx == active_row;
-
-            // ── Gutter cell write ──────────────────────────────────────
-            if gutter_rect.width > 0 {
-                let row_bg = if is_current {
-                    theme::BG_ACTIVE_GUTTER
-                } else {
-                    theme::BG_GUTTER
-                };
-                let diag_style = if has_diagnostics {
-                    let line_u32 = u32::try_from(line_number_display - 1).unwrap_or(u32::MAX);
-                    self.active_document()
-                        .diagnostics
-                        .line_severity(line_u32)
-                        .map(|sev| {
-                            Style::default()
-                                .fg(diagnostics::severity_color(sev))
-                                .bg(row_bg)
-                                .add_modifier(Modifier::BOLD)
-                        })
-                } else {
-                    None
-                };
-                let number_style = diag_style.unwrap_or_else(|| {
-                    if is_current {
-                        Style::default()
-                            .fg(theme::ACCENT_BRIGHT)
-                            .bg(row_bg)
-                            .add_modifier(Modifier::BOLD)
-                    } else {
-                        Style::default().fg(theme::TEXT_DIM).bg(row_bg)
-                    }
-                });
-                let (show_num, next_line) = match line.line_type {
-                    LineType::Independent | LineType::Empty => {
-                        (true, Some(line_number_display + 1))
-                    }
-                    LineType::Start => (true, None),
-                    LineType::Between => (false, None),
-                    LineType::End => (false, Some(line_number_display + 1)),
-                };
-                let mut gx = gutter_rect.x;
-                if show_num && number_width > 0 {
-                    let w =
-                        format_right_aligned_usize(line_number_display, number_width, &mut num_buf);
-                    let count = w.min(number_width);
-                    let count_u16 = u16::try_from(count).unwrap_or(u16::MAX);
-                    if row_in_bounds {
-                        let draw_start = gx.max(buf.area.x);
-                        let draw_end = gx
-                            .saturating_add(count_u16)
-                            .min(buf.area.right())
-                            .min(gutter_max_x);
-                        if draw_start < draw_end {
-                            let skip = (draw_start - gx) as usize;
-                            let len = (draw_end - draw_start) as usize;
-                            let g_start = (y - buf.area.y) as usize * buf.area.width as usize
-                                + (draw_start - buf.area.x) as usize;
-                            for (cell, &b) in buf.content[g_start..g_start + len]
-                                .iter_mut()
-                                .zip(&num_buf[skip..skip + len])
-                            {
-                                if b != b' ' || cell.symbol() != " " {
-                                    cell.set_char(b as char);
-                                }
-                                cell.set_style(number_style);
-                            }
-                        }
-                    }
-                    gx = gx.saturating_add(count_u16);
-                } else {
-                    let blank_style = Style::default().bg(row_bg).fg(theme::TEXT_DIM);
-                    let end_gx = gutter_rect
-                        .x
-                        .saturating_add(u16::try_from(number_width).unwrap_or(u16::MAX))
-                        .min(gutter_max_x);
-                    fill_row_rest(buf, gx, y, end_gx, blank_style);
-                    gx = end_gx;
-                }
-                if gx < gutter_max_x {
-                    if row_in_bounds && gx >= buf.area.x && gx < buf.area.right() {
-                        let sep = if is_current { '▌' } else { '│' };
-                        let sep_style = if is_current {
-                            Style::default()
-                                .fg(theme::ACCENT)
-                                .bg(row_bg)
-                                .add_modifier(Modifier::BOLD)
-                        } else {
-                            Style::default().fg(theme::BORDER).bg(row_bg)
-                        };
-                        let cell = &mut buf[(gx, y)];
-                        cell.set_char(sep);
-                        cell.set_style(sep_style);
-                    }
-                    gx = gx.saturating_add(1);
-                }
-                if gx < gutter_max_x {
-                    fill_row_rest(buf, gx, y, gutter_max_x, Style::default().bg(row_bg));
-                }
-                if let Some(next) = next_line {
-                    line_number_display = next;
-                }
-            }
-
-            // ── Text cells write ───────────────────────────────────────
-            let tail_style = if is_current {
-                active_bg_style
-            } else {
-                text_bg_style
-            };
-            let Some((content, rel_start, pad_cols)) = crate::render::slice_viewport_row(
-                window_text,
-                *line,
-                viewport.wrap(),
-                viewport.start_of_line(),
-                viewport.width(),
-            ) else {
-                fill_row_rest(buf, text_rect.x, y, text_max_x, tail_style);
-                continue;
-            };
-
-            let mut x = text_rect.x;
-            if pad_cols > 0 && x < text_max_x {
-                let pad_end = x
-                    .saturating_add(u16::try_from(pad_cols).unwrap_or(u16::MAX))
-                    .min(text_max_x);
-                fill_row_rest(buf, x, y, pad_end, tail_style);
-                x = pad_end;
-            }
-            if !content.is_empty() && x < text_max_x {
-                if layers.is_empty() {
-                    x = write_str_to_row(buf, x, y, text_max_x, content, base_text_style);
-                } else {
-                    let global_start = viewport.buffer_start_index().saturating_add(rel_start);
-                    let global_end = global_start.saturating_add(content.len());
-                    layers.collect_local_spans(
-                        global_start..global_end,
-                        &mut local_spans,
-                        &mut boundaries,
-                    );
-                    if local_spans.is_empty() {
-                        x = write_str_to_row(buf, x, y, text_max_x, content, base_text_style);
-                    } else {
-                        boundaries.sort_unstable();
-                        boundaries.dedup();
-                        sweep_local_spans(
-                            &local_spans,
-                            &boundaries,
-                            &mut sweep_scratch,
-                            |seg_start, seg_end, resolved_style| {
-                                if x >= text_max_x
-                                    || !content.is_char_boundary(seg_start)
-                                    || !content.is_char_boundary(seg_end)
-                                {
-                                    return;
-                                }
-                                let style = match resolved_style {
-                                    Some(sp_style) => base_text_style.patch(sp_style),
-                                    None => base_text_style,
-                                };
-                                x = write_str_to_row(
-                                    buf,
-                                    x,
-                                    y,
-                                    text_max_x,
-                                    &content[seg_start..seg_end],
-                                    style,
-                                );
-                            },
-                        );
-                    }
-                }
-            }
-            if x < text_max_x {
-                fill_row_rest(buf, x, y, text_max_x, tail_style);
-            }
-        }
-
-        // Fill any remaining rows below the last document line.
-        for row in render_slice.len()..text_rect.height as usize {
-            let y = text_rect
-                .y
-                .saturating_add(u16::try_from(row).unwrap_or(u16::MAX));
-            fill_row_rest(buf, gutter_rect.x, y, gutter_max_x, gutter_bg_style);
-            fill_row_rest(buf, text_rect.x, y, text_max_x, text_bg_style);
         }
     }
 
@@ -2370,64 +1956,6 @@ mod tests {
                 );
             })
             .unwrap();
-    }
-
-    #[test]
-    fn render_editor_gutter_and_text_preserves_alignment_across_split_wide_char() {
-        for (content, expected_row) in [("漢abc\n", " abc"), ("😀xy\n", " xy ")] {
-            let mut app = ui_test_app(content, 20, 6);
-            app.active_viewport_mut().set_wrap(false);
-            app.active_document_mut().compute_line_starts_with_no_wrap();
-            app.active_viewport_mut().set_start_of_line_for_test(1);
-
-            let gutter_rect = Rect::new(0, 0, 3, 2);
-            let text_rect = Rect::new(3, 0, 4, 2);
-            let layers = app.editor_decoration_layers();
-            let mut terminal = Terminal::new(TestBackend::new(7, 2)).unwrap();
-            terminal
-                .draw(|frame| {
-                    app.render_editor_gutter_and_text(frame, gutter_rect, text_rect, &layers);
-                })
-                .unwrap();
-
-            let buf = terminal.backend().buffer();
-            let rendered_text: String = (text_rect.x..text_rect.right())
-                .map(|x| buf[(x, 0)].symbol())
-                .collect();
-            assert_eq!(
-                rendered_text, expected_row,
-                "expected pad_cols alignment for {content:?}, got {rendered_text:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn write_str_to_row_and_fill_row_rest_clip_out_of_bounds_without_panicking() {
-        let mut buf = Buffer::empty(Rect::new(2, 3, 5, 2));
-        let style = Style::default().fg(theme::TEXT).bg(theme::BG);
-
-        // Out-of-bounds rows must be no-ops.
-        assert_eq!(write_str_to_row(&mut buf, 2, 0, 7, "hello", style), 2);
-        assert_eq!(write_str_to_row(&mut buf, 2, 5, 7, "hello", style), 2);
-        fill_row_rest(&mut buf, 0, 0, 10, style);
-        fill_row_rest(&mut buf, 0, 5, 10, style);
-
-        // Out-of-bounds x and max_x on ASCII text clip cleanly to buf.area.
-        let next_x = write_str_to_row(&mut buf, 0, 3, 20, "abcdef", style);
-        assert_eq!(next_x, 6);
-        let row3: String = (2..7).map(|x| buf[(x, 3)].symbol()).collect();
-        assert_eq!(row3, "cdef ");
-
-        // Out-of-bounds x on wide Unicode text splits wide char safely without panicking.
-        let next_wide_x = write_str_to_row(&mut buf, 1, 4, 20, "漢ab", style);
-        assert_eq!(next_wide_x, 5);
-        let row4: String = (2..7).map(|x| buf[(x, 4)].symbol()).collect();
-        assert_eq!(row4, " ab  ");
-
-        // fill_row_rest clamps both ends to buf.area.
-        fill_row_rest(&mut buf, 0, 3, 100, style);
-        let cleared: String = (2..7).map(|x| buf[(x, 3)].symbol()).collect();
-        assert_eq!(cleared, "     ");
     }
 
     #[test]
