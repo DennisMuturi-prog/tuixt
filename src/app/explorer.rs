@@ -512,7 +512,7 @@ impl App {
                     Err(msg) => {
                         self.explorer.set_error(msg.clone());
                         if !self.documents.is_empty() {
-                            self.active_file_mut().lsp_status_message =
+                            self.active_document_mut().lsp_status_message =
                                 Some((msg, MessageType::Error));
                         }
                     }

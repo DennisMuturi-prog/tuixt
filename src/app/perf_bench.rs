@@ -210,14 +210,14 @@ fn run_perf_benchmarks() {
     // 10. byte_offset_to_lsp_position / byte_offset_to_ts_point
     {
         let app = make_rust_app(&source, 120, 45, false);
-        let len = app.active_buffer().tree().get_tree_len();
+        let len = app.active_document().tree().get_tree_len();
         let iters = 5_000;
         bench_op("offset_to_pos (5000x lsp+ts):", iters, "pair", || {
             let mut acc = 0usize;
             for i in 0..iters {
                 let off = (i * 997) % len;
                 let p = app.byte_offset_to_lsp_position(off);
-                let pt = app.byte_offset_to_ts_point(off);
+                let pt = app.active_document().byte_offset_to_ts_point(off);
                 acc += p.line as usize + p.character as usize + pt.row + pt.column;
             }
             black_box(acc);
@@ -233,8 +233,8 @@ fn run_perf_benchmarks() {
         app.active_document_mut().compute_line_starts_with_wrap();
         for _ in 0..50 {
             let doc = app.active_document_mut();
-            doc.viewport
-                .move_down(doc.buffer.tree(), CursorMode::Normal);
+            let (viewport, tree) = doc.viewport_and_tree_mut();
+            viewport.move_down(tree, CursorMode::Normal);
         }
         black_box(app.active_viewport().cursor_index());
         let elapsed = t0.elapsed();
@@ -319,7 +319,7 @@ fn run_perf_benchmarks() {
 
         // Measure insert WITHOUT syntax highlighter (just piece_tree + viewport refresh)
         let mut app3 = make_rust_app(&source, 120, 45, true);
-        app3.active_file_mut().syntax = None;
+        app3.active_document_mut().disable_syntax();
         app3.active_document_mut().mode = Mode::Insert;
         let t0 = Instant::now();
         for i in 0..20 {
@@ -432,7 +432,7 @@ fn windowed_syntax_highlighting_and_direct_draw_work_on_large_files() {
     assert!(source.len() > 48 * 1024);
     let mut app = make_rust_app(&source, 100, 30, true);
     assert!(matches!(
-        app.active_file().syntax.as_ref().unwrap().window(),
+        app.active_document().syntax().unwrap().window(),
         SyntaxWindow::Window { .. }
     ));
 
@@ -445,7 +445,7 @@ fn windowed_syntax_highlighting_and_direct_draw_work_on_large_files() {
     let SyntaxWindow::Window {
         start: win_start,
         end: win_end,
-    } = app.active_file().syntax.as_ref().unwrap().window()
+    } = app.active_document().syntax().unwrap().window()
     else {
         panic!("expected windowed syntax state after jumping deep into large file");
     };
@@ -459,7 +459,7 @@ fn windowed_syntax_highlighting_and_direct_draw_work_on_large_files() {
     // Edit inside the large file and redraw
     app.active_document_mut().mode = Mode::Insert;
     app.handle_insert_char('x');
-    assert!(app.active_file().syntax.as_ref().unwrap().is_dirty());
+    assert!(app.active_document().syntax().unwrap().is_dirty());
     terminal.draw(|f| app.draw(f)).unwrap();
-    assert!(!app.active_file().syntax.as_ref().unwrap().is_dirty());
+    assert!(!app.active_document().syntax().unwrap().is_dirty());
 }

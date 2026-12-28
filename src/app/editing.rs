@@ -1,7 +1,6 @@
 use std::{io, ops::Range, path::Path};
 
 use super::*;
-use crate::syntax::{SyntaxEdit, SyntaxWindow};
 use crate::text::SearchDirection;
 
 /// Maximum visible rows in completion and code-action popups.
@@ -68,16 +67,16 @@ impl App {
     pub(super) fn current_line_byte_range(&self) -> Range<usize> {
         let line_no = self.active_document().current_hard_line();
         let line_start = self
-            .active_buffer()
+            .active_document()
             .tree()
             .get_start_offset_of_a_line(line_no);
-        let total_lines = self.active_buffer().tree().get_line_feed_count() + 1;
+        let total_lines = self.active_document().tree().get_line_feed_count() + 1;
         let line_end = if line_no + 1 < total_lines {
-            self.active_buffer()
+            self.active_document()
                 .tree()
                 .get_start_offset_of_a_line(line_no + 1)
         } else {
-            self.active_buffer().tree().get_tree_len()
+            self.active_document().tree().get_tree_len()
         };
         line_start..line_end
     }
@@ -86,7 +85,7 @@ impl App {
         let range = self.current_line_byte_range();
         let mut yanked = String::new();
         if !range.is_empty() {
-            self.active_buffer()
+            self.active_document()
                 .tree()
                 .get_sub_text(&mut yanked, range.start, range.len());
         }
@@ -99,11 +98,11 @@ impl App {
 
     pub(super) fn delete_current_line(&mut self) {
         let line_no = self.active_document().current_hard_line();
-        let total_lines = self.active_buffer().tree().get_line_feed_count() + 1;
+        let total_lines = self.active_document().tree().get_line_feed_count() + 1;
         let line_range = self.current_line_byte_range();
         let mut yanked = String::new();
         if !line_range.is_empty() {
-            self.active_buffer().tree().get_sub_text(
+            self.active_document().tree().get_sub_text(
                 &mut yanked,
                 line_range.start,
                 line_range.len(),
@@ -120,7 +119,7 @@ impl App {
             delete_range.start = delete_range.start.saturating_sub(1);
             if delete_range.start > 0
                 && self
-                    .active_buffer()
+                    .active_document()
                     .tree()
                     .get_bytes_starting_at(delete_range.start - 1)
                     .first()
@@ -137,7 +136,8 @@ impl App {
 
     pub(super) fn fix_normal_cursor_after_mutation(&mut self) {
         let doc = self.active_document_mut();
-        doc.viewport.clamp_normal_cursor(doc.buffer.tree());
+        let (viewport, tree) = doc.viewport_and_tree_mut();
+        viewport.clamp_normal_cursor(tree);
     }
 
     pub(super) fn paste_yank(&mut self) {
@@ -148,7 +148,7 @@ impl App {
         if self.active_document().yank_is_linewise {
             let line_range = self.current_line_byte_range();
             let line_no = self.active_document().current_hard_line();
-            let total_lines = self.active_buffer().tree().get_line_feed_count() + 1;
+            let total_lines = self.active_document().tree().get_line_feed_count() + 1;
             let target_cursor = if line_no + 1 < total_lines {
                 self.insert(line_range.end, &yanked);
                 line_range.end
@@ -158,12 +158,12 @@ impl App {
                 line_range.end.saturating_add(1)
             };
             self.active_document_mut().yank_buffer = yanked;
-            let target_cursor = target_cursor.min(self.active_buffer().tree().get_tree_len());
+            let target_cursor = target_cursor.min(self.active_document().tree().get_tree_len());
             self.jump_to_byte_offset(target_cursor);
         } else {
             let cursor = self.active_viewport().cursor_index();
             let at_line_ending = self
-                .active_buffer()
+                .active_document()
                 .tree()
                 .get_bytes_starting_at(cursor)
                 .first()
@@ -173,12 +173,8 @@ impl App {
             } else {
                 let doc = self.active_document();
                 doc.viewport
-                    .grapheme_at_cursor_metrics(doc.buffer.tree())
-                    .map(|(len, _)| {
-                        cursor
-                            .saturating_add(len)
-                            .min(doc.buffer.tree().get_tree_len())
-                    })
+                    .grapheme_at_cursor_metrics(doc.tree())
+                    .map(|(len, _)| cursor.saturating_add(len).min(doc.tree().get_tree_len()))
                     .unwrap_or(cursor)
             };
             self.insert(insert_offset, &yanked);
@@ -190,15 +186,15 @@ impl App {
     pub(super) fn apply_editor_motion(&mut self, motion: Motion, count: usize) {
         let doc = self.active_document_mut();
         let mode = doc.cursor_mode();
-        doc.viewport
-            .apply_motion(doc.buffer.tree(), motion, count, mode);
+        let (viewport, tree) = doc.viewport_and_tree_mut();
+        viewport.apply_motion(tree, motion, count, mode);
     }
 
     #[cfg(test)]
     pub(super) fn jump_to_document_line(&mut self, target_line: usize) {
         let doc = self.active_document_mut();
-        doc.viewport
-            .jump_to_document_line(doc.buffer.tree(), target_line);
+        let (viewport, tree) = doc.viewport_and_tree_mut();
+        viewport.jump_to_document_line(tree, target_line);
     }
 
     pub(super) fn dirty_tab_count(&self) -> usize {
@@ -212,15 +208,15 @@ impl App {
                 "invalid tab index",
             ));
         };
-        if doc.file.file_path.is_empty() {
+        if doc.file_path.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "no file path specified",
             ));
         }
-        let file_path = doc.file.file_path.clone();
-        let doc_opened = doc.file.document_opened;
-        let doc_uri = doc.file.document_uri.clone();
+        let file_path = doc.file_path.clone();
+        let doc_opened = doc.document_opened;
+        let doc_uri = doc.document_uri.clone();
 
         let content = {
             let tree = doc.tree();
@@ -270,7 +266,7 @@ impl App {
         Ok(())
     }
     pub(super) fn accept_selected_completion(&mut self) {
-        let outcome = self.active_file_mut().completion.accept_selected();
+        let outcome = self.active_document_mut().completion.accept_selected();
         self.pending_lsp_requests
             .remove(&LspRequestKind::Completion);
         let cancel_resolve = self
@@ -285,33 +281,35 @@ impl App {
             return;
         };
         let main_edit = match item.text_edit {
-            Some(CompletionItemTextEdit::TextEdit(edit)) => {
-                TextEdit::new(edit.range, edit.new_text)
-            }
-            Some(CompletionItemTextEdit::InsertReplaceEdit(edit)) => {
-                TextEdit::new(edit.replace, edit.new_text)
-            }
+            Some(CompletionItemTextEdit::TextEdit(edit)) => ByteEdit {
+                start: self.lsp_position_to_byte_offset(edit.range.start),
+                end: self.lsp_position_to_byte_offset(edit.range.end),
+                new_text: edit.new_text,
+            },
+            Some(CompletionItemTextEdit::InsertReplaceEdit(edit)) => ByteEdit {
+                start: self.lsp_position_to_byte_offset(edit.replace.start),
+                end: self.lsp_position_to_byte_offset(edit.replace.end),
+                new_text: edit.new_text,
+            },
             None => {
                 let insert_str = item.insert_text.unwrap_or(item.label);
                 let prefix_len = self.identifier_prefix_at_cursor().len();
                 let cursor = self.active_viewport().cursor_index();
                 let start = cursor.saturating_sub(prefix_len);
-                TextEdit::new(
-                    LspRange::new(
-                        self.byte_offset_to_lsp_position(start),
-                        self.byte_offset_to_lsp_position(cursor),
-                    ),
-                    insert_str,
-                )
+                ByteEdit {
+                    start,
+                    end: cursor,
+                    new_text: insert_str,
+                }
             }
         };
-        let mut edits =
+        let mut byte_edits =
             Vec::with_capacity(1 + item.additional_text_edits.as_ref().map_or(0, Vec::len));
-        edits.push(main_edit);
+        byte_edits.push(main_edit);
         if let Some(additional_edits) = item.additional_text_edits {
-            edits.extend(additional_edits);
+            byte_edits.extend(self.text_edits_to_byte_edits(&additional_edits));
         }
-        self.apply_text_edits(&edits, CursorPlacement::TrackByteOffset);
+        self.apply_byte_edits(byte_edits, CursorPlacement::TrackByteOffset);
     }
     fn open_help_popup(&mut self) {
         let text = crate::render::decorations::help_read_only_text();
@@ -368,14 +366,14 @@ impl App {
 
     fn autosave_on_normal_mode(&mut self) {
         if self.documents.is_empty()
-            || !self.active_buffer().is_dirty()
-            || self.active_file().file_path.is_empty()
+            || !self.active_document().is_dirty()
+            || self.active_document().file_path.is_empty()
         {
             return;
         }
         match self.save_file() {
             Ok(()) => {
-                if self.active_file().lsp_status_message.is_none() {
+                if self.active_document().lsp_status_message.is_none() {
                     self.set_lsp_status("Saved", MessageType::Info);
                 }
             }
@@ -401,7 +399,7 @@ impl App {
             return None;
         }
         let mut yanked = String::new();
-        self.active_buffer()
+        self.active_document()
             .tree()
             .get_sub_text(&mut yanked, range.start, range.len());
         self.active_document_mut().yank_buffer = yanked;
@@ -446,10 +444,10 @@ impl App {
 
     pub(super) fn run_editor_search(&mut self, query: &str, direction: SearchDirection) {
         let doc = self.active_document_mut();
-        let cursor = doc.viewport.cursor_index();
-        let tree = doc.buffer.tree();
+        let (viewport, tree) = doc.viewport_and_tree_mut();
+        let cursor = viewport.cursor_index();
         if let Some(target) = tree.find_wrapped(query, cursor, direction) {
-            doc.viewport.jump_to_byte_offset(tree, target);
+            viewport.jump_to_byte_offset(tree, target);
         }
     }
 
@@ -568,15 +566,20 @@ impl App {
     }
 
     fn handle_code_action_key(&mut self, key: event::KeyEvent, ctx: OperatorContext) {
-        let version = self.active_file().document_version;
-        match self.active_file_mut().code_actions.handle_key(key, version) {
+        let version = self.active_document().document_version;
+        match self
+            .active_document_mut()
+            .code_actions
+            .handle_key(key, version)
+        {
             CodeActionKeyOutcome::None | CodeActionKeyOutcome::Close => {}
             CodeActionKeyOutcome::CancelPending(kind) => {
                 self.cancel_code_action_request(kind);
             }
             CodeActionKeyOutcome::Select(selection) => {
                 self.apply_code_action_selection(selection);
-                if ctx == OperatorContext::Visual && !self.active_file().code_actions.is_resolving()
+                if ctx == OperatorContext::Visual
+                    && !self.active_document().code_actions.is_resolving()
                 {
                     self.exit_visual_mode();
                 }
@@ -672,7 +675,7 @@ impl App {
             self.open_help_popup();
             return None;
         }
-        self.active_file_mut().lsp_status_message = None;
+        self.active_document_mut().lsp_status_message = None;
         if let Some(op) = self.active_document_mut().pending_operator.take() {
             self.handle_pending_operator(op, key, ctx);
             return None;
@@ -744,7 +747,8 @@ impl App {
                 }
                 KeyCode::Char('a') => {
                     let doc = self.active_document_mut();
-                    doc.viewport.step_append_right(doc.buffer.tree());
+                    let (viewport, tree) = doc.viewport_and_tree_mut();
+                    viewport.step_append_right(tree);
                     doc.mode = Mode::Insert;
                 }
                 KeyCode::Char('d') => {
@@ -888,11 +892,10 @@ impl App {
 
     fn handle_completion_docs_key(&mut self, key: event::KeyEvent) {
         let doc = &mut self.documents[self.active_document];
-        doc.file.lsp_status_message = None;
+        doc.lsp_status_message = None;
         let outcome = doc
-            .file
             .completion
-            .handle_docs_key(key, &mut doc.file.doc_lines_cache);
+            .handle_docs_key(key, &mut doc.doc_lines_cache);
         match outcome {
             CompletionDocsKeyOutcome::Handled => {}
             CompletionDocsKeyOutcome::Accept => self.accept_selected_completion(),
@@ -906,11 +909,10 @@ impl App {
 
     fn handle_completion_list_key(&mut self, key: event::KeyEvent) {
         let doc = &mut self.documents[self.active_document];
-        doc.file.lsp_status_message = None;
+        doc.lsp_status_message = None;
         let outcome = doc
-            .file
             .completion
-            .handle_list_key(key, &mut doc.file.doc_lines_cache);
+            .handle_list_key(key, &mut doc.doc_lines_cache);
         match outcome {
             CompletionListKeyOutcome::Handled => {}
             CompletionListKeyOutcome::SelectionChanged => {
@@ -925,7 +927,7 @@ impl App {
     }
 
     fn handle_insert_mode_key(&mut self, key: event::KeyEvent) {
-        self.active_file_mut().lsp_status_message = None;
+        self.active_document_mut().lsp_status_message = None;
         match key.code {
             KeyCode::Char(' ') if key.modifiers == KeyModifiers::CONTROL => {
                 self.request_completions(CompletionTriggerKind::Invoked, None);
@@ -939,8 +941,9 @@ impl App {
             KeyCode::Esc => {
                 self.close_completion();
                 let doc = self.active_document_mut();
-                if doc.viewport.line_column() > 0 {
-                    doc.viewport.move_left_and_sync(doc.buffer.tree());
+                let (viewport, tree) = doc.viewport_and_tree_mut();
+                if viewport.line_column() > 0 {
+                    viewport.move_left_and_sync(tree);
                 }
                 self.enter_normal_mode();
             }
@@ -972,250 +975,71 @@ impl App {
             KeyCode::Left => {
                 self.close_completion();
                 let doc = self.active_document_mut();
-                doc.viewport.step_insert_left(doc.buffer.tree());
+                let (viewport, tree) = doc.viewport_and_tree_mut();
+                viewport.step_insert_left(tree);
             }
             KeyCode::Right => {
                 self.close_completion();
                 let doc = self.active_document_mut();
-                doc.viewport.step_insert_right(doc.buffer.tree());
+                let (viewport, tree) = doc.viewport_and_tree_mut();
+                viewport.step_insert_right(tree);
             }
             KeyCode::Up => {
                 let doc = self.active_document_mut();
                 let mode = doc.cursor_mode();
-                doc.viewport.move_up(doc.buffer.tree(), mode);
+                let (viewport, tree) = doc.viewport_and_tree_mut();
+                viewport.move_up(tree, mode);
             }
             KeyCode::Down => {
                 let doc = self.active_document_mut();
                 let mode = doc.cursor_mode();
-                doc.viewport.move_down(doc.buffer.tree(), mode);
+                let (viewport, tree) = doc.viewport_and_tree_mut();
+                viewport.move_down(tree, mode);
             }
             _ => {}
         }
     }
     pub(super) fn visual_selection_range(&self) -> Option<Range<usize>> {
         let doc = self.active_document();
-        doc.viewport
-            .selection_range(doc.buffer.tree(), doc.cursor_mode())
+        doc.viewport.selection_range(doc.tree(), doc.cursor_mode())
     }
-    pub(super) fn snapshot(&self, edit: SyntaxEdit) -> UndoRedoState {
-        UndoRedoState {
-            index: self.active_viewport().cursor_index(),
-            top_visible_line: self.active_viewport().top_visible_line(),
-            edit,
-        }
-    }
-
     pub(super) fn ensure_syntax_window_for_viewport(&mut self) {
         if self.documents.is_empty() {
             return;
         }
-        if self
-            .active_file()
-            .syntax
-            .as_ref()
-            .is_none_or(|s| s.window() == SyntaxWindow::FullDocument)
-        {
-            return;
-        }
-        let visible_start = self.active_document().visible_start_byte();
-        let query_range = self.active_document().query_range(visible_start);
-        let doc = &mut self.documents[self.active_document];
-        let Some(ref mut syntax) = doc.file.syntax else {
-            return;
-        };
-        syntax.ensure_window_for_range(doc.buffer.text(), query_range);
+        self.active_document_mut()
+            .ensure_syntax_window_for_viewport();
     }
 
-    pub(super) fn reparse_syntax_tree(&mut self, edit: SyntaxEdit) {
-        let doc = &mut self.documents[self.active_document];
-        let Some(ref mut syntax) = doc.file.syntax else {
-            return;
-        };
-        syntax.apply_edit(doc.buffer.text(), edit);
-    }
-    pub(super) fn push_undo_state(&mut self, state: UndoRedoState) {
-        if self.active_file().undo_states.len() >= crate::piece_tree::MAX_UNDO_HISTORY {
-            self.active_file_mut().undo_states.pop_front();
+    /// Forwards a committed document edit to the language server, if any.
+    fn dispatch_document_edit_delta(&mut self, delta: Option<DocumentEditDelta>) {
+        match delta {
+            Some(DocumentEditDelta::Incremental { start, end, text }) => {
+                self.lsp_did_change_incremental(start, end, text);
+            }
+            Some(DocumentEditDelta::Full) => self.lsp_did_change_full(),
+            None => {}
         }
-        self.active_file_mut().undo_states.push_back(state);
     }
-    pub(super) fn push_redo_state(&mut self, state: UndoRedoState) {
-        if self.active_file().redo_states.len() >= crate::piece_tree::MAX_UNDO_HISTORY {
-            self.active_file_mut().redo_states.pop_front();
-        }
-        self.active_file_mut().redo_states.push_back(state);
-    }
+
     pub(super) fn undo(&mut self) {
-        let undone = self
-            .active_buffer_mut()
-            .undo()
-            .expect("editor buffer must be modifiable");
-        if let Some(previous) = self.active_file_mut().undo_states.pop_back() {
-            // The current state is the post-edit state, so it is what a
-            // subsequent redo must restore.
-            self.push_redo_state(self.snapshot(previous.edit));
-            if !undone {
-                // Preserve dirty state if UI undo history ever outlived tree history.
-                self.active_document_mut().mark_dirty();
-            }
-            let doc = self.active_document_mut();
-            doc.viewport.restore_top_and_cursor(
-                doc.buffer.tree(),
-                previous.top_visible_line,
-                previous.index,
-            );
-            let inverse_edit = SyntaxEdit {
-                start_byte: previous.edit.start_byte,
-                old_end_byte: previous.edit.new_end_byte,
-                new_end_byte: previous.edit.old_end_byte,
-                start_position: previous.edit.start_position,
-                old_end_position: previous.edit.new_end_position,
-                new_end_position: previous.edit.old_end_position,
-            };
-            self.reparse_syntax_tree(inverse_edit);
-            self.lsp_did_change_full();
-        }
+        let delta = self.active_document_mut().undo();
+        self.dispatch_document_edit_delta(delta);
     }
+
     pub(super) fn redo(&mut self) {
-        let redone = self
-            .active_buffer_mut()
-            .redo()
-            .expect("editor buffer must be modifiable");
-        if let Some(next) = self.active_file_mut().redo_states.pop_back() {
-            // The current state is the pre-edit state, so it is what a
-            // subsequent undo must restore.
-            self.push_undo_state(self.snapshot(next.edit));
-            if !redone {
-                // Preserve dirty state if UI redo history ever outlived tree history.
-                self.active_document_mut().mark_dirty();
-            }
-            let doc = self.active_document_mut();
-            doc.viewport.restore_top_and_cursor(
-                doc.buffer.tree(),
-                next.top_visible_line,
-                next.index,
-            );
-            self.reparse_syntax_tree(next.edit);
-            self.lsp_did_change_full();
-        }
+        let delta = self.active_document_mut().redo();
+        self.dispatch_document_edit_delta(delta);
     }
+
     pub(super) fn delete(&mut self, offset: usize, length: usize) {
-        let tree_len = self.active_buffer().tree().get_tree_len();
-        if length == 0 || offset >= tree_len {
-            return;
-        }
-        let length = length.min(tree_len - offset);
-        let lsp_opened = self.active_file().document_opened;
-        let (start_pos, end_pos, start_position, old_end_position) = {
-            let tree = self.active_buffer().tree();
-            let (s_line, s_line_start) = tree.get_line_and_offset_at(offset);
-            let start_position = Point::new(s_line, offset.saturating_sub(s_line_start));
-            let (e_line, e_line_start) =
-                if length == 1 && tree.get_bytes_starting_at(offset).first() != Some(&b'\n') {
-                    (s_line, s_line_start)
-                } else {
-                    tree.get_line_and_offset_at(offset + length)
-                };
-            let old_end_position =
-                Point::new(e_line, (offset + length).saturating_sub(e_line_start));
-            let (start_pos, end_pos) = if lsp_opened {
-                (
-                    LspPosition::new(
-                        u32::try_from(s_line).unwrap_or(u32::MAX),
-                        tree.utf16_len_in_range(s_line_start, offset),
-                    ),
-                    LspPosition::new(
-                        u32::try_from(e_line).unwrap_or(u32::MAX),
-                        tree.utf16_len_in_range(e_line_start, offset + length),
-                    ),
-                )
-            } else {
-                (LspPosition::default(), LspPosition::default())
-            };
-            (start_pos, end_pos, start_position, old_end_position)
-        };
-        let edit = SyntaxEdit {
-            start_byte: offset,
-            old_end_byte: offset + length,
-            new_end_byte: offset,
-            start_position,
-            old_end_position,
-            new_end_position: start_position,
-        };
-        self.push_undo_state(self.snapshot(edit));
-        self.active_file_mut().redo_states.clear();
-        self.active_document_mut().mark_dirty();
-        let previous_lf_count = self.active_buffer().tree().get_line_feed_count();
-        self.active_buffer_mut()
-            .delete_range(offset, offset + length)
-            .expect("editor buffer must be modifiable");
-        let current_lf_count = self.active_buffer().tree().get_line_feed_count();
-        let removed_lines_count = previous_lf_count - current_lf_count;
-        let doc = self.active_document_mut();
-        doc.viewport
-            .sync_after_deletion(doc.buffer.tree(), offset, removed_lines_count);
-        self.reparse_syntax_tree(edit);
-        self.lsp_did_change_incremental(start_pos, end_pos, String::new());
+        let delta = self.active_document_mut().delete(offset, length);
+        self.dispatch_document_edit_delta(delta);
     }
+
     pub(super) fn insert(&mut self, offset: usize, new_content: &str) {
-        if new_content.is_empty() {
-            return;
-        }
-        let lsp_opened = self.active_file().document_opened;
-        let (offset, start_pos, start_position) = {
-            let tree = self.active_buffer().tree();
-            let offset = offset.min(tree.get_tree_len());
-            let (line, line_start) = tree.get_line_and_offset_at(offset);
-            let start_position = Point::new(line, offset.saturating_sub(line_start));
-            let start_pos = if lsp_opened {
-                LspPosition::new(
-                    u32::try_from(line).unwrap_or(u32::MAX),
-                    tree.utf16_len_in_range(line_start, offset),
-                )
-            } else {
-                LspPosition::default()
-            };
-            (offset, start_pos, start_position)
-        };
-        let new_end_position = if let Some(last_nl) = new_content.rfind('\n') {
-            let newlines = new_content.bytes().filter(|&b| b == b'\n').count();
-            Point::new(
-                start_position.row + newlines,
-                new_content.len() - last_nl - 1,
-            )
-        } else {
-            Point::new(
-                start_position.row,
-                start_position.column + new_content.len(),
-            )
-        };
-        let edit = SyntaxEdit {
-            start_byte: offset,
-            old_end_byte: offset,
-            new_end_byte: offset + new_content.len(),
-            start_position,
-            old_end_position: start_position,
-            new_end_position,
-        };
-        self.push_undo_state(self.snapshot(edit));
-        self.active_file_mut().redo_states.clear();
-        self.active_document_mut().mark_dirty();
-        let previous_lf_count = self.active_buffer().tree().get_line_feed_count();
-        self.active_buffer_mut()
-            .insert_text(offset, new_content)
-            .expect("editor buffer must be modifiable");
-        let current_lf_count = self.active_buffer().tree().get_line_feed_count();
-        let new_hard_lines_added = current_lf_count - previous_lf_count;
-        let doc = self.active_document_mut();
-        doc.viewport.sync_after_insertion(
-            doc.buffer.tree(),
-            offset + new_content.len(),
-            new_hard_lines_added,
-        );
-        self.reparse_syntax_tree(edit);
-        if lsp_opened {
-            self.lsp_did_change_incremental(start_pos, start_pos, new_content.to_string());
-        }
+        let delta = self.active_document_mut().insert(offset, new_content);
+        self.dispatch_document_edit_delta(delta);
     }
     pub(super) fn matching_closing_pair(ch: char) -> Option<char> {
         match ch {
@@ -1235,30 +1059,29 @@ impl App {
         new_content: &str,
         cursor_offset_within_insert: usize,
     ) {
-        let clamped_offset = offset.min(self.active_buffer().tree().get_tree_len());
+        let clamped_offset = offset.min(self.active_document().tree().get_tree_len());
         self.insert(clamped_offset, new_content);
         if cursor_offset_within_insert < new_content.len() {
             let doc = self.active_document_mut();
-            let tree = doc.buffer.tree();
+            let (viewport, tree) = doc.viewport_and_tree_mut();
             let tree_len = tree.get_tree_len();
-            doc.viewport.set_cursor_index(
+            viewport.set_cursor_index(
                 clamped_offset
                     .saturating_add(cursor_offset_within_insert)
                     .min(tree_len),
             );
-            doc.viewport
-                .compute_position_from_index_due_to_deletion(tree);
-            doc.viewport.compute_new_horizontal_start_line();
+            viewport.compute_position_from_index_due_to_deletion(tree);
+            viewport.compute_new_horizontal_start_line();
         }
     }
     pub(super) fn current_line_parts(&self) -> (usize, String, usize) {
         let line_no = self.active_document().current_hard_line();
         let line_start = self
-            .active_buffer()
+            .active_document()
             .tree()
             .get_start_offset_of_a_line(line_no);
         let mut line_text = String::new();
-        self.active_buffer()
+        self.active_document()
             .tree()
             .get_line_text(line_no, &mut line_text);
         let raw_rel = self
@@ -1324,7 +1147,8 @@ impl App {
             if at == Some(value) && (value != '"' || before != Some('\\')) {
                 self.close_completion();
                 let doc = self.active_document_mut();
-                doc.viewport.move_right_and_sync(doc.buffer.tree());
+                let (viewport, tree) = doc.viewport_and_tree_mut();
+                viewport.move_right_and_sync(tree);
                 return;
             }
         }
@@ -1391,10 +1215,7 @@ impl App {
 
         let byte_width = if rel == 0 {
             let doc = self.active_document();
-            let Some((w, _)) = doc
-                .viewport
-                .grapheme_before_cursor_metrics(doc.buffer.tree())
-            else {
+            let Some((w, _)) = doc.viewport.grapheme_before_cursor_metrics(doc.tree()) else {
                 return;
             };
             w
@@ -1430,11 +1251,11 @@ impl App {
             self.delete(line_start, delete_len);
             let target_index = orig_index.saturating_sub(delete_len).max(line_start);
             let doc = self.active_document_mut();
-            if target_index != doc.viewport.cursor_index() {
-                doc.viewport.set_cursor_index(target_index);
-                doc.viewport
-                    .compute_position_from_index_due_to_deletion(doc.buffer.tree());
-                doc.viewport.compute_new_horizontal_start_line();
+            let (viewport, tree) = doc.viewport_and_tree_mut();
+            if target_index != viewport.cursor_index() {
+                viewport.set_cursor_index(target_index);
+                viewport.compute_position_from_index_due_to_deletion(tree);
+                viewport.compute_new_horizontal_start_line();
             }
         }
     }
@@ -1473,18 +1294,18 @@ impl App {
             && !range.is_empty()
         {
             let mut selected = String::new();
-            self.active_buffer()
+            self.active_document()
                 .tree()
                 .get_sub_text(&mut selected, range.start, range.len());
             let wrapped = format!("{open}{selected}{close}");
-            let edit = TextEdit::new(
-                LspRange::new(
-                    self.byte_offset_to_lsp_position(range.start),
-                    self.byte_offset_to_lsp_position(range.end),
-                ),
-                wrapped,
+            self.apply_byte_edits(
+                vec![ByteEdit {
+                    start: range.start,
+                    end: range.end,
+                    new_text: wrapped,
+                }],
+                CursorPlacement::TrackByteOffset,
             );
-            self.apply_text_edits(&[edit], CursorPlacement::TrackByteOffset);
         }
         self.exit_visual_mode();
     }
@@ -1493,7 +1314,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::view::CursorMode;
+    use crate::{syntax::SyntaxWindow, view::CursorMode};
     use std::sync::mpsc;
 
     fn test_app(content: &str) -> App {
@@ -1535,47 +1356,55 @@ mod tests {
     fn f2_focuses_completion_docs_and_routes_motions_to_doc_view() {
         let mut app = test_app("fn main() {}");
         app.active_document_mut().mode = Mode::Insert;
-        app.active_file_mut().completion.open_configured_for_test(
-            vec![CompletionItem {
-                label: "println!".to_string(),
-                documentation: Some(Documentation::String(
-                    "first line\nsecond line\nthird line".to_string(),
-                )),
-                ..Default::default()
-            }],
-            0,
-            false,
-            false,
-            FloatingPane::new_read_only("Docs", crate::text::ReadOnlyText::new(""), 20, 3, true),
-        );
+        app.active_document_mut()
+            .completion
+            .open_configured_for_test(
+                vec![CompletionItem {
+                    label: "println!".to_string(),
+                    documentation: Some(Documentation::String(
+                        "first line\nsecond line\nthird line".to_string(),
+                    )),
+                    ..Default::default()
+                }],
+                0,
+                false,
+                false,
+                FloatingPane::new_read_only(
+                    "Docs",
+                    crate::text::ReadOnlyText::new(""),
+                    20,
+                    3,
+                    true,
+                ),
+            );
 
         press(&mut app, KeyCode::F(2));
-        assert!(app.active_file().completion.is_open());
-        assert!(app.active_file().completion.is_docs_focused());
+        assert!(app.active_document().completion.is_open());
+        assert!(app.active_document().completion.is_docs_focused());
 
         press(&mut app, KeyCode::Char('G'));
-        assert!(app.active_file().completion.is_open());
+        assert!(app.active_document().completion.is_open());
         assert!(
-            app.active_file()
+            app.active_document()
                 .completion
                 .doc_pane()
                 .is_some_and(|p| p.view.cursor.index > 0)
         );
-        assert!(app.active_file().completion.is_docs_focused());
+        assert!(app.active_document().completion.is_docs_focused());
 
         press(&mut app, KeyCode::Esc);
-        assert!(app.active_file().completion.is_open());
-        assert!(!app.active_file().completion.is_docs_focused());
+        assert!(app.active_document().completion.is_open());
+        assert!(!app.active_document().completion.is_docs_focused());
 
         press(&mut app, KeyCode::F(2));
         press(&mut app, KeyCode::Char('x'));
         let mut text = String::new();
-        app.active_buffer().tree().get_text(&mut text);
+        app.active_document().tree().get_text(&mut text);
         assert!(
             text.contains('x'),
             "unhandled docs key should fall back to insert"
         );
-        assert!(!app.active_file().completion.is_docs_focused());
+        assert!(!app.active_document().completion.is_docs_focused());
     }
 
     #[test]
@@ -1584,7 +1413,7 @@ mod tests {
         let (lsp_tx, lsp_rx) = mpsc::channel();
         app.to_lsp_tx = Some(lsp_tx);
         app.active_document_mut().mode = Mode::Insert;
-        app.active_file_mut()
+        app.active_document_mut()
             .completion
             .open_for_test(vec![CompletionItem {
                 label: "alpha".to_string(),
@@ -1592,13 +1421,13 @@ mod tests {
             }]);
         let token = app.track_lsp_request(LspRequestKind::CompletionResolve);
         assert!(token > 0);
-        app.active_file_mut()
+        app.active_document_mut()
             .completion
             .set_pending_resolve_for_test(Some(0));
 
         press(&mut app, KeyCode::Esc);
 
-        assert!(!app.active_file().completion.is_active());
+        assert!(!app.active_document().completion.is_active());
         assert!(
             !app.pending_lsp_requests
                 .contains_key(&LspRequestKind::CompletionResolve)
@@ -1638,28 +1467,28 @@ mod tests {
             ui_rx,
         );
         app.to_lsp_tx = Some(lsp_tx);
-        app.active_file_mut().document_opened = true;
-        app.active_file_mut().document_uri = Some(path_to_uri(&file_path).unwrap());
+        app.active_document_mut().document_opened = true;
+        app.active_document_mut().document_uri = Some(path_to_uri(&file_path).unwrap());
         app.active_document_mut().compute_line_starts_with_no_wrap();
 
         // Clean buffer exiting insert mode does not set Saved status or send didSave.
         app.active_document_mut().mode = Mode::Insert;
         press(&mut app, KeyCode::Esc);
         assert!(matches!(app.active_document().mode, Mode::Normal));
-        assert!(app.active_file().lsp_status_message.is_none());
+        assert!(app.active_document().lsp_status_message.is_none());
         assert!(lsp_rx.try_recv().is_err());
 
         // Dirty buffer exiting insert mode autosaves, clears dirty flag, and sends didSave.
         app.active_document_mut().mode = Mode::Insert;
         press(&mut app, KeyCode::Char('!'));
-        assert!(app.active_buffer().is_dirty());
+        assert!(app.active_document().is_dirty());
         while lsp_rx.try_recv().is_ok() {}
         press(&mut app, KeyCode::Esc);
         assert!(matches!(app.active_document().mode, Mode::Normal));
-        assert!(!app.active_buffer().is_dirty());
+        assert!(!app.active_document().is_dirty());
         assert_eq!(std::fs::read_to_string(&file_path).unwrap(), "!hello\n");
         assert_eq!(
-            app.active_file()
+            app.active_document()
                 .lsp_status_message
                 .as_ref()
                 .map(|(m, _)| m.as_str()),
@@ -1679,28 +1508,28 @@ mod tests {
         // Cancelling quit (Exiting -> Normal) does NOT autosave.
         app.active_document_mut().mode = Mode::Insert;
         press(&mut app, KeyCode::Char('?'));
-        assert!(app.active_buffer().is_dirty());
+        assert!(app.active_document().is_dirty());
         app.active_document_mut().mode = Mode::Exiting;
         press(&mut app, KeyCode::Esc);
         assert!(matches!(app.active_document().mode, Mode::Normal));
-        assert!(app.active_buffer().is_dirty());
+        assert!(app.active_document().is_dirty());
         assert_eq!(std::fs::read_to_string(&file_path).unwrap(), "!hello\n");
 
         // Exiting visual mode after deleting selection autosaves.
         press(&mut app, KeyCode::Char('v'));
         press(&mut app, KeyCode::Char('d'));
         assert!(matches!(app.active_document().mode, Mode::Normal));
-        assert!(!app.active_buffer().is_dirty());
+        assert!(!app.active_document().is_dirty());
         assert_eq!(std::fs::read_to_string(&file_path).unwrap(), "?hello\n");
 
         // Existing status message is preserved on autosave.
         app.active_document_mut().mode = Mode::Visual;
-        app.active_buffer_mut().mark_dirty();
+        app.active_document_mut().mark_dirty();
         app.set_lsp_status("Applied: Fix", MessageType::Info);
         app.enter_normal_mode();
-        assert!(!app.active_buffer().is_dirty());
+        assert!(!app.active_document().is_dirty());
         assert_eq!(
-            app.active_file()
+            app.active_document()
                 .lsp_status_message
                 .as_ref()
                 .map(|(m, _)| m.as_str()),
@@ -1709,23 +1538,23 @@ mod tests {
 
         // Save failure keeps dirty flag and surfaces error message.
         let bad_path = dir.join("missing-dir").join("file.txt");
-        app.active_file_mut().file_path = bad_path.to_string_lossy().to_string();
-        app.active_file_mut().lsp_status_message = None;
-        app.active_buffer_mut().mark_dirty();
+        app.active_document_mut().file_path = bad_path.to_string_lossy().to_string();
+        app.active_document_mut().lsp_status_message = None;
+        app.active_document_mut().mark_dirty();
         app.enter_normal_mode();
-        assert!(app.active_buffer().is_dirty());
+        assert!(app.active_document().is_dirty());
         assert!(matches!(
-            app.active_file().lsp_status_message,
+            app.active_document().lsp_status_message,
             Some((ref msg, MessageType::Error)) if msg.starts_with("Save failed:")
         ));
 
         // Unnamed buffer does not error on exiting insert mode.
-        app.active_file_mut().file_path.clear();
-        app.active_file_mut().lsp_status_message = None;
+        app.active_document_mut().file_path.clear();
+        app.active_document_mut().lsp_status_message = None;
         app.active_document_mut().mode = Mode::Insert;
         press(&mut app, KeyCode::Esc);
         assert!(matches!(app.active_document().mode, Mode::Normal));
-        assert!(app.active_file().lsp_status_message.is_none());
+        assert!(app.active_document().lsp_status_message.is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1736,7 +1565,7 @@ mod tests {
 
     fn buffer_text(app: &App) -> String {
         let mut s = String::new();
-        app.active_buffer().tree().get_text(&mut s);
+        app.active_document().tree().get_text(&mut s);
         s
     }
 
@@ -1764,8 +1593,8 @@ mod tests {
             // Scroll well past the initial viewport so top_visible_line.pos_into_render_lines > 0.
             for _ in 0..25 {
                 let doc = app.active_document_mut();
-                doc.viewport
-                    .move_down(doc.buffer.tree(), CursorMode::Normal);
+                let (viewport, tree) = doc.viewport_and_tree_mut();
+                viewport.move_down(tree, CursorMode::Normal);
             }
             assert!(
                 app.active_viewport()
@@ -1783,12 +1612,12 @@ mod tests {
             assert!(buffer_text(&app).contains("EDITED_"));
 
             // Simulate saved state so we can prove undo() marks the buffer dirty.
-            app.active_buffer_mut().mark_clean();
-            assert!(!app.active_buffer().is_dirty());
+            app.active_document_mut().mark_clean();
+            assert!(!app.active_document().is_dirty());
 
             press(&mut app, KeyCode::Char('u'));
             assert!(
-                app.active_buffer().is_dirty(),
+                app.active_document().is_dirty(),
                 "undo must mark buffer dirty (wrap={wrap})"
             );
             assert_eq!(app.active_viewport().cursor_index(), pre_edit_cursor);
@@ -1803,12 +1632,12 @@ mod tests {
             );
 
             // Simulate saved state again so we can prove redo() marks the buffer dirty.
-            app.active_buffer_mut().mark_clean();
-            assert!(!app.active_buffer().is_dirty());
+            app.active_document_mut().mark_clean();
+            assert!(!app.active_document().is_dirty());
 
             press_mod(&mut app, KeyCode::Char('r'), KeyModifiers::CONTROL);
             assert!(
-                app.active_buffer().is_dirty(),
+                app.active_document().is_dirty(),
                 "redo must mark buffer dirty (wrap={wrap})"
             );
             assert_eq!(app.active_viewport().cursor_index(), post_edit_cursor);
@@ -1839,8 +1668,8 @@ mod tests {
         // buffer_start_index < top_visible_line.hard_line_info.start_idx_in_global_buf.
         for _ in 0..20 {
             let doc = app.active_document_mut();
-            doc.viewport
-                .move_down(doc.buffer.tree(), CursorMode::Normal);
+            let (viewport, tree) = doc.viewport_and_tree_mut();
+            viewport.move_down(tree, CursorMode::Normal);
         }
         let top_start = app
             .active_viewport()
@@ -1850,7 +1679,7 @@ mod tests {
         assert!(top_start > app.active_viewport().buffer_start_index());
 
         // Branch 1: buffer_start_index <= offset < top_visible_line.hard_line_info.start_idx_in_global_buf.
-        let del_offset = app.active_buffer().tree().get_start_offset_of_a_line(1) + 5;
+        let del_offset = app.active_document().tree().get_start_offset_of_a_line(1) + 5;
         assert!(del_offset >= app.active_viewport().buffer_start_index());
         assert!(del_offset < top_start);
         app.delete(del_offset, 10);
@@ -1868,7 +1697,7 @@ mod tests {
         // Branch 2: offset < buffer_start_index (jump far down so buffer_start_index > 0).
         app.jump_to_document_line(20);
         assert!(app.active_viewport().buffer_start_index() > 0);
-        let earlier_offset = app.active_buffer().tree().get_start_offset_of_a_line(2) + 8;
+        let earlier_offset = app.active_document().tree().get_start_offset_of_a_line(2) + 8;
         assert!(earlier_offset < app.active_viewport().buffer_start_index());
         app.delete(earlier_offset, 6);
         assert_eq!(app.active_viewport().cursor_index(), earlier_offset);
@@ -1908,9 +1737,9 @@ mod tests {
         // Make Tab 0 dirty while Tab 1 (active) stays clean.
         app.switch_tab(0);
         app.insert(0, "DIRTY ");
-        assert!(app.active_buffer().is_dirty());
+        assert!(app.active_document().is_dirty());
         app.switch_tab(1);
-        assert!(!app.active_buffer().is_dirty());
+        assert!(!app.active_document().is_dirty());
         assert_eq!(app.dirty_tab_count(), 1);
 
         // Pressing `q` on clean Tab 1 must enter Mode::Exiting because Tab 0 is dirty.
@@ -1956,7 +1785,7 @@ mod tests {
         // Unnamed dirty Tab 0 causes `q` -> `Enter` to fail save, switch to Tab 0, and NOT exit.
         app.exit = false;
         app.active_document_mut().mode = Mode::Normal;
-        app.documents[0].file.file_path.clear();
+        app.documents[0].file_path.clear();
         app.switch_tab(1);
         press(&mut app, KeyCode::Char('q'));
         assert!(matches!(app.active_document().mode, Mode::Exiting));
@@ -1966,7 +1795,7 @@ mod tests {
         assert!(matches!(app.active_document().mode, Mode::Normal));
         assert!(matches!(app.documents[1].mode, Mode::Normal));
         assert!(matches!(
-            app.active_file().lsp_status_message,
+            app.active_document().lsp_status_message,
             Some((ref msg, MessageType::Error)) if msg.starts_with("Save failed:")
         ));
 
@@ -2066,7 +1895,7 @@ mod tests {
         );
         app.active_document_mut().compute_line_starts_with_no_wrap();
         assert_eq!(
-            app.active_file().syntax.as_ref().unwrap().window(),
+            app.active_document().syntax().unwrap().window(),
             SyntaxWindow::FullDocument
         );
 
@@ -2075,11 +1904,11 @@ mod tests {
         while big_chunk.len() <= crate::syntax::FULL_SYNTAX_PARSE_LIMIT {
             big_chunk.push_str("fn filler() { let count = 42; }\n");
         }
-        let end = app.active_buffer().tree().get_tree_len();
+        let end = app.active_document().tree().get_tree_len();
         app.insert(end, &big_chunk);
 
         // Fallback must invalidate the window rather than reuse un-edited old_tree.
-        let syntax = app.active_file().syntax.as_ref().unwrap();
+        let syntax = app.active_document().syntax().unwrap();
         assert_eq!(syntax.window(), SyntaxWindow::Invalidated);
         assert!(syntax.is_dirty());
 
@@ -2087,7 +1916,7 @@ mod tests {
         // (`old_tree = None`) with valid highlights.
         app.jump_to_document_line(0);
         app.ensure_syntax_window_for_viewport();
-        let syntax = app.active_file().syntax.as_ref().unwrap();
+        let syntax = app.active_document().syntax().unwrap();
         assert!(!syntax.is_dirty());
         let SyntaxWindow::Window {
             start: w_start,
@@ -2120,21 +1949,21 @@ mod tests {
         );
 
         // Now edit completely outside the current syntax_window and verify fallback invalidates again.
-        let far_offset = app.active_buffer().tree().get_tree_len();
+        let far_offset = app.active_document().tree().get_tree_len();
         assert!(far_offset > w_end);
         app.insert(far_offset, "fn tail_fn() -> usize { 99 }\n");
-        let syntax = app.active_file().syntax.as_ref().unwrap();
+        let syntax = app.active_document().syntax().unwrap();
         assert_eq!(syntax.window(), SyntaxWindow::Invalidated);
         assert!(syntax.is_dirty());
 
         let last_line = app
-            .active_buffer()
+            .active_document()
             .tree()
             .get_line_feed_count()
             .saturating_sub(1);
         app.jump_to_document_line(last_line);
         app.ensure_syntax_window_for_viewport();
-        let syntax = app.active_file().syntax.as_ref().unwrap();
+        let syntax = app.active_document().syntax().unwrap();
         assert!(!syntax.is_dirty());
         assert!(
             !syntax.has_parse_error(),
@@ -2226,7 +2055,7 @@ mod tests {
         // Create a redo entry that replaces ASCII with multibyte text.
         app.insert(0, "🦀");
         app.undo();
-        assert!(!app.active_file().redo_states.is_empty());
+        assert!(app.active_document().redo_len() > 0);
 
         // Enter Visual mode, move cursor, then press Ctrl+r followed by `o`.
         press(&mut app, KeyCode::Char('v'));
@@ -2261,19 +2090,19 @@ mod tests {
         assert_eq!(buffer_text(&app), "abc");
 
         // 2. KeyCode::Right in Insert mode closes completion popup.
-        app.active_file_mut()
+        app.active_document_mut()
             .completion
             .open_for_test(vec![CompletionItem {
                 label: "alpha".to_string(),
                 ..Default::default()
             }]);
         press(&mut app, KeyCode::Right);
-        assert!(!app.active_file().completion.is_active());
+        assert!(!app.active_document().completion.is_active());
 
         // 3. KeyCode::Right across a lone `\r` at EOF never advances past tree_len or panics.
         let mut cr_app = test_app("a\n\r");
         cr_app.active_document_mut().mode = Mode::Insert;
-        let tree_len = cr_app.active_buffer().tree().get_tree_len();
+        let tree_len = cr_app.active_document().tree().get_tree_len();
         for _ in 0..6 {
             press(&mut cr_app, KeyCode::Right);
             assert!(cr_app.active_viewport().cursor_index() <= tree_len);
@@ -2313,7 +2142,7 @@ mod tests {
                     content.is_char_boundary(idx),
                     "cursor split UTF-8 at {idx} for {content:?}"
                 );
-                let expected_line = app.active_buffer().tree().get_line_and_offset_at(idx).0;
+                let expected_line = app.active_document().tree().get_line_and_offset_at(idx).0;
                 assert_eq!(
                     app.active_document().current_hard_line(),
                     expected_line,
@@ -2329,7 +2158,7 @@ mod tests {
                     content.is_char_boundary(idx),
                     "cursor split UTF-8 at {idx} for {content:?}"
                 );
-                let expected_line = app.active_buffer().tree().get_line_and_offset_at(idx).0;
+                let expected_line = app.active_document().tree().get_line_and_offset_at(idx).0;
                 assert_eq!(
                     app.active_document().current_hard_line(),
                     expected_line,
@@ -2440,8 +2269,8 @@ mod tests {
         // `gd` invokes definition request (and reports unsupported capability when disabled).
         let (lsp_tx, _lsp_rx) = mpsc::channel();
         app.to_lsp_tx = Some(lsp_tx);
-        app.active_file_mut().document_opened = true;
-        app.active_file_mut().document_uri =
+        app.active_document_mut().document_opened = true;
+        app.active_document_mut().document_uri =
             Some(path_to_uri(&std::env::temp_dir().join("test.txt")).unwrap());
         app.server_capabilities = Some(ServerCapabilities {
             definition_provider: Some(DefinitionProvider::Bool(false)),
@@ -2450,7 +2279,7 @@ mod tests {
         press(&mut app, KeyCode::Char('g'));
         press(&mut app, KeyCode::Char('d'));
         assert_eq!(
-            app.active_file()
+            app.active_document()
                 .lsp_status_message
                 .as_ref()
                 .map(|(m, _)| m.as_str()),

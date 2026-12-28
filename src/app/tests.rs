@@ -101,7 +101,7 @@ fn lsp_document_lifecycle_and_completion_insertion() {
     app.active_document_mut().compute_line_starts_with_no_wrap();
     app.to_lsp_tx = Some(lsp_tx);
     app.lsp_did_open();
-    assert!(app.active_file().document_opened);
+    assert!(app.active_document().document_opened);
 
     match lsp_rx.try_recv().unwrap() {
         ToLspMessage::Notification(n) => assert_eq!(n.method, "textDocument/didOpen"),
@@ -112,7 +112,7 @@ fn lsp_document_lifecycle_and_completion_insertion() {
     app.active_viewport_mut().set_cursor_index(19);
     app.active_document_mut().mode = Mode::Insert;
     app.request_completions(CompletionTriggerKind::Invoked, None);
-    assert!(app.active_file().completion.is_pending());
+    assert!(app.active_document().completion.is_pending());
     match lsp_rx.try_recv().unwrap() {
         ToLspMessage::Request { method, kind, .. } => {
             assert_eq!(method, "textDocument/completion");
@@ -121,7 +121,7 @@ fn lsp_document_lifecycle_and_completion_insertion() {
         _ => panic!("expected completion request"),
     }
 
-    app.active_file_mut().completion.open_for_test(vec![
+    app.active_document_mut().completion.open_for_test(vec![
         CompletionItem {
             label: "println!".to_string(),
             text_edit: Some(CompletionItemTextEdit::TextEdit(TextEdit::new(
@@ -136,10 +136,10 @@ fn lsp_document_lifecycle_and_completion_insertion() {
         },
     ]);
     app.accept_selected_completion();
-    assert!(!app.active_file().completion.is_active());
+    assert!(!app.active_document().completion.is_active());
 
     let mut text = String::new();
-    app.active_buffer().tree().get_text(&mut text);
+    app.active_document().tree().get_text(&mut text);
     assert_eq!(text, "fn main() {\n    println!\n}\n");
 
     // The replacement is applied as one atomic edit with a single didChange.
@@ -149,7 +149,7 @@ fn lsp_document_lifecycle_and_completion_insertion() {
     }
 
     app.lsp_did_close();
-    assert!(!app.active_file().document_opened);
+    assert!(!app.active_document().document_opened);
     match lsp_rx.try_recv().unwrap() {
         ToLspMessage::Notification(n) => assert_eq!(n.method, "textDocument/didClose"),
         _ => panic!("expected didClose notification"),
@@ -187,10 +187,10 @@ fn completion_state_machine_filters_locally_and_handles_incomplete() {
         }
         _ => panic!("expected Invoked completion request"),
     }
-    assert!(app.active_file().completion.is_pending());
+    assert!(app.active_document().completion.is_pending());
 
     // 2. Server responds with is_incomplete: false -> Open
-    app.active_file_mut().completion.open_for_test(vec![
+    app.active_document_mut().completion.open_for_test(vec![
         CompletionItem {
             label: "println!".to_string(),
             ..Default::default()
@@ -217,12 +217,12 @@ fn completion_state_machine_filters_locally_and_handles_incomplete() {
         "should not re-request when is_incomplete is false"
     );
     assert_eq!(
-        app.active_file().completion.filtered_indices(),
+        app.active_document().completion.filtered_indices(),
         Some([0, 1].as_slice())
     ); // println!, print! (panic! filtered out)
 
     // 4. With is_incomplete: true -> typing 'i' fires TriggerForIncompleteCompletions (3)
-    app.active_file_mut()
+    app.active_document_mut()
         .completion
         .set_incomplete_for_test(true);
     app.insert(app.active_viewport().cursor_index(), "i");
@@ -250,16 +250,16 @@ fn auto_indent_and_smart_enter_between_braces() {
     app.active_viewport_mut().set_cursor_index(14); // end of "    let x = 1;"
     {
         let doc = app.active_document_mut();
-        doc.viewport
-            .compute_position_from_index_due_to_insertion(doc.buffer.tree());
+        let (viewport, tree) = doc.viewport_and_tree_mut();
+        viewport.compute_position_from_index_due_to_insertion(tree);
     }
     app.handle_insert_enter();
 
     let mut text = String::new();
-    app.active_buffer().tree().get_sub_text(
+    app.active_document().tree().get_sub_text(
         &mut text,
         0,
-        app.active_buffer().tree().get_tree_len(),
+        app.active_document().tree().get_tree_len(),
     );
     assert_eq!(text, "    let x = 1;\n    ");
     assert_eq!(
@@ -273,16 +273,16 @@ fn auto_indent_and_smart_enter_between_braces() {
         .set_cursor_index("    fn foo() {".len());
     {
         let doc = app2.active_document_mut();
-        doc.viewport
-            .compute_position_from_index_due_to_insertion(doc.buffer.tree());
+        let (viewport, tree) = doc.viewport_and_tree_mut();
+        viewport.compute_position_from_index_due_to_insertion(tree);
     }
     app2.handle_insert_enter();
 
     let mut text2 = String::new();
-    app2.active_buffer().tree().get_sub_text(
+    app2.active_document().tree().get_sub_text(
         &mut text2,
         0,
-        app2.active_buffer().tree().get_tree_len(),
+        app2.active_document().tree().get_tree_len(),
     );
     assert_eq!(text2, "    fn foo() {\n        \n    }");
     assert_eq!(
@@ -298,10 +298,10 @@ fn autopairs_overtype_and_pair_backspace() {
     // '(' inserts '()' and places cursor between them
     app.handle_insert_char('(');
     let mut text = String::new();
-    app.active_buffer().tree().get_sub_text(
+    app.active_document().tree().get_sub_text(
         &mut text,
         0,
-        app.active_buffer().tree().get_tree_len(),
+        app.active_document().tree().get_tree_len(),
     );
     assert_eq!(text, "()");
     assert_eq!(app.active_viewport().cursor_index(), 1);
@@ -309,10 +309,10 @@ fn autopairs_overtype_and_pair_backspace() {
     // Overtyping ')' moves cursor past ')' without duplicating it
     app.handle_insert_char(')');
     text.clear();
-    app.active_buffer().tree().get_sub_text(
+    app.active_document().tree().get_sub_text(
         &mut text,
         0,
-        app.active_buffer().tree().get_tree_len(),
+        app.active_document().tree().get_tree_len(),
     );
     assert_eq!(text, "()");
     assert_eq!(app.active_viewport().cursor_index(), 2);
@@ -322,10 +322,10 @@ fn autopairs_overtype_and_pair_backspace() {
     assert_eq!(app.active_viewport().cursor_index(), 3);
     app.handle_insert_backspace();
     text.clear();
-    app.active_buffer().tree().get_sub_text(
+    app.active_document().tree().get_sub_text(
         &mut text,
         0,
-        app.active_buffer().tree().get_tree_len(),
+        app.active_document().tree().get_tree_len(),
     );
     assert_eq!(text, "()");
     assert_eq!(app.active_viewport().cursor_index(), 2);
@@ -338,10 +338,10 @@ fn tab_backtab_soft_backspace_and_open_lines() {
     // Tab at col 0 inserts 4 spaces
     app.handle_insert_tab();
     let mut text = String::new();
-    app.active_buffer().tree().get_sub_text(
+    app.active_document().tree().get_sub_text(
         &mut text,
         0,
-        app.active_buffer().tree().get_tree_len(),
+        app.active_document().tree().get_tree_len(),
     );
     assert_eq!(text, "    let x = 1;");
     assert_eq!(app.active_viewport().cursor_index(), 4);
@@ -349,10 +349,10 @@ fn tab_backtab_soft_backspace_and_open_lines() {
     // Soft-tab backspace deletes 4 spaces at once
     app.handle_insert_backspace();
     text.clear();
-    app.active_buffer().tree().get_sub_text(
+    app.active_document().tree().get_sub_text(
         &mut text,
         0,
-        app.active_buffer().tree().get_tree_len(),
+        app.active_document().tree().get_tree_len(),
     );
     assert_eq!(text, "let x = 1;");
     assert_eq!(app.active_viewport().cursor_index(), 0);
@@ -362,10 +362,10 @@ fn tab_backtab_soft_backspace_and_open_lines() {
     app.handle_insert_char('a');
     app.handle_insert_backtab();
     text.clear();
-    app.active_buffer().tree().get_sub_text(
+    app.active_document().tree().get_sub_text(
         &mut text,
         0,
-        app.active_buffer().tree().get_tree_len(),
+        app.active_document().tree().get_tree_len(),
     );
     assert_eq!(text, "alet x = 1;");
     assert_eq!(app.active_viewport().cursor_index(), 1);
@@ -374,10 +374,10 @@ fn tab_backtab_soft_backspace_and_open_lines() {
     let mut app2 = make_test_app("fn main() {");
     app2.open_line_below();
     let mut text2 = String::new();
-    app2.active_buffer().tree().get_sub_text(
+    app2.active_document().tree().get_sub_text(
         &mut text2,
         0,
-        app2.active_buffer().tree().get_tree_len(),
+        app2.active_document().tree().get_tree_len(),
     );
     assert_eq!(text2, "fn main() {\n    ");
     assert!(matches!(app2.active_document().mode, Mode::Insert));
@@ -392,10 +392,10 @@ fn tab_backtab_soft_backspace_and_open_lines() {
     app3.active_document_mut().mode = Mode::Visual;
     app3.surround_visual_selection('(', ')');
     let mut text3 = String::new();
-    app3.active_buffer().tree().get_sub_text(
+    app3.active_document().tree().get_sub_text(
         &mut text3,
         0,
-        app3.active_buffer().tree().get_tree_len(),
+        app3.active_document().tree().get_tree_len(),
     );
     assert_eq!(text3, "(hello)");
     assert!(matches!(app3.active_document().mode, Mode::Normal));
@@ -422,7 +422,7 @@ fn make_diag(
 #[test]
 fn lsp_diagnostics_filtering_counts_and_current_line() {
     let mut app = make_test_app("fn main() {\n    let x = ;\n    let y = 1;\n}\n");
-    let doc_uri = app.active_file().document_uri.clone().unwrap();
+    let doc_uri = app.active_document().document_uri.clone().unwrap();
     let other_uri = file_path_to_uri("/tmp/other.rs").unwrap();
 
     // Diagnostics for a different file are ignored
@@ -431,16 +431,16 @@ fn lsp_diagnostics_filtering_counts_and_current_line() {
         None,
         vec![make_diag(0, 0, 2, DiagnosticSeverity::Error, "wrong file")],
     );
-    assert!(app.active_file().diagnostics.is_empty());
+    assert!(app.active_document().diagnostics.is_empty());
 
     // Stale version diagnostics are ignored
-    app.active_file_mut().document_version = 3;
+    app.active_document_mut().document_version = 3;
     app.handle_lsp_diagnostics(
         doc_uri.clone(),
         Some(2),
         vec![make_diag(0, 0, 2, DiagnosticSeverity::Error, "stale")],
     );
-    assert!(app.active_file().diagnostics.is_empty());
+    assert!(app.active_document().diagnostics.is_empty());
 
     // Matching version diagnostics are stored, sorted, counted, and shown on cursor line
     app.handle_lsp_diagnostics(
@@ -451,13 +451,13 @@ fn lsp_diagnostics_filtering_counts_and_current_line() {
             make_diag(1, 12, 13, DiagnosticSeverity::Error, "expected expression"),
         ],
     );
-    assert_eq!(app.active_file().diagnostics.counts(), (1, 1));
+    assert_eq!(app.active_document().diagnostics.counts(), (1, 1));
     assert_eq!(
-        app.active_file().diagnostics.line_severity(1),
+        app.active_document().diagnostics.line_severity(1),
         Some(DiagnosticSeverity::Error)
     );
     assert_eq!(
-        app.active_file().diagnostics.line_severity(2),
+        app.active_document().diagnostics.line_severity(2),
         Some(DiagnosticSeverity::Warning)
     );
 
@@ -483,7 +483,7 @@ fn lsp_diagnostics_filtering_counts_and_current_line() {
 #[test]
 fn lsp_diagnostics_navigation_and_rendering() {
     let mut app = make_test_app("fn main() {\n    let a = ;\n    let b = ;\n}\n");
-    let doc_uri = app.active_file().document_uri.clone().unwrap();
+    let doc_uri = app.active_document().document_uri.clone().unwrap();
     app.handle_lsp_diagnostics(
         doc_uri,
         None,
@@ -545,7 +545,7 @@ fn leader_key_triggers_code_actions_and_formatting_and_cancels() {
     let _ = lsp_rx.try_recv().unwrap(); // didOpen
 
     // Place a diagnostic on line 1 and move cursor there
-    let doc_uri = app.active_file().document_uri.clone().unwrap();
+    let doc_uri = app.active_document().document_uri.clone().unwrap();
     app.handle_lsp_diagnostics(
         doc_uri,
         None,
@@ -561,8 +561,8 @@ fn leader_key_triggers_code_actions_and_formatting_and_cancels() {
         .set_cursor_index("fn main() {\n    let x = ".len());
     {
         let doc = app.active_document_mut();
-        doc.viewport
-            .compute_position_from_index_due_to_insertion(doc.buffer.tree());
+        let (viewport, tree) = doc.viewport_and_tree_mut();
+        viewport.compute_position_from_index_due_to_insertion(tree);
     }
 
     // Unrelated key after <Space> cancels cleanly
@@ -584,7 +584,7 @@ fn leader_key_triggers_code_actions_and_formatting_and_cancels() {
     );
     press_key(&mut app, KeyCode::Char('a'));
     assert_eq!(app.active_document().pending_operator, None);
-    assert!(app.active_file().code_actions.pending_kind().is_some());
+    assert!(app.active_document().code_actions.pending_kind().is_some());
     match lsp_rx.try_recv().unwrap() {
         ToLspMessage::Request {
             method,
@@ -606,7 +606,7 @@ fn leader_key_triggers_code_actions_and_formatting_and_cancels() {
 
     // Esc while Pending closes popup and sends Cancel
     press_key(&mut app, KeyCode::Esc);
-    assert!(!app.active_file().code_actions.is_active());
+    assert!(!app.active_document().code_actions.is_active());
     match lsp_rx.try_recv().unwrap() {
         ToLspMessage::Cancel(LspRequestKind::CodeAction) => {}
         _ => panic!("expected Cancel(CodeAction)"),
@@ -617,8 +617,8 @@ fn leader_key_triggers_code_actions_and_formatting_and_cancels() {
     press_key(&mut app, KeyCode::Char('l'));
     press_key(&mut app, KeyCode::Char('f'));
     assert_eq!(
-        app.active_file().formatting_pending_version,
-        Some(app.active_file().document_version)
+        app.active_document().formatting_pending_version,
+        Some(app.active_document().document_version)
     );
     match lsp_rx.try_recv().unwrap() {
         ToLspMessage::Request {
@@ -641,18 +641,18 @@ fn leader_key_triggers_code_actions_and_formatting_and_cancels() {
         document_formatting_provider: Some(DocumentFormattingProvider::Bool(false)),
         ..Default::default()
     });
-    app.active_file_mut().code_actions.close();
-    app.active_file_mut().formatting_pending_version = None;
+    app.active_document_mut().code_actions.close();
+    app.active_document_mut().formatting_pending_version = None;
     press_key(&mut app, KeyCode::Char(' '));
     press_key(&mut app, KeyCode::Char('l'));
     press_key(&mut app, KeyCode::Char('a'));
-    assert!(!app.active_file().code_actions.is_active());
+    assert!(!app.active_document().code_actions.is_active());
     assert!(lsp_rx.try_recv().is_err());
 
     press_key(&mut app, KeyCode::Char(' '));
     press_key(&mut app, KeyCode::Char('l'));
     press_key(&mut app, KeyCode::Char('f'));
-    assert_eq!(app.active_file().formatting_pending_version, None);
+    assert_eq!(app.active_document().formatting_pending_version, None);
     assert!(lsp_rx.try_recv().is_err());
 }
 
@@ -672,7 +672,7 @@ fn code_actions_popup_navigation_apply_resolve_and_command() {
     app.to_lsp_tx = Some(lsp_tx);
     app.lsp_did_open();
     let _ = lsp_rx.try_recv().unwrap(); // didOpen
-    let doc_uri = app.active_file().document_uri.clone().unwrap();
+    let doc_uri = app.active_document().document_uri.clone().unwrap();
 
     // Empty response closes popup with status message
     press_key(&mut app, KeyCode::Char(' '));
@@ -680,9 +680,9 @@ fn code_actions_popup_navigation_apply_resolve_and_command() {
     press_key(&mut app, KeyCode::Char('a'));
     let _ = lsp_rx.try_recv().unwrap();
     app.handle_lsp_code_actions(vec![]);
-    assert!(!app.active_file().code_actions.is_active());
+    assert!(!app.active_document().code_actions.is_active());
     assert_eq!(
-        app.active_file()
+        app.active_document()
             .lsp_status_message
             .as_ref()
             .map(|(m, _)| m.as_str()),
@@ -741,31 +741,31 @@ fn code_actions_popup_navigation_apply_resolve_and_command() {
     let _ = lsp_rx.try_recv().unwrap();
     app.handle_lsp_code_actions(actions);
 
-    assert_eq!(app.active_file().code_actions.selected_index(), Some(1));
+    assert_eq!(app.active_document().code_actions.selected_index(), Some(1));
 
     // Navigate down -> 2 (command), up -> 1 (edit), Enter -> applies both edits atomically
     press_key(&mut app, KeyCode::Char('j'));
-    assert_eq!(app.active_file().code_actions.selected_index(), Some(2));
+    assert_eq!(app.active_document().code_actions.selected_index(), Some(2));
     press_key(&mut app, KeyCode::Char('k'));
     press_key(&mut app, KeyCode::Enter);
-    assert!(!app.active_file().code_actions.is_active());
+    assert!(!app.active_document().code_actions.is_active());
 
     let mut text = String::new();
-    app.active_buffer().tree().get_text(&mut text);
+    app.active_document().tree().get_text(&mut text);
     assert_eq!(text, "use std::fmt;\nfn main() {\n    let _x = 1;\n}\n");
 
     // Single undo reverts BOTH edits from the code action
     app.undo();
     text.clear();
-    app.active_buffer().tree().get_text(&mut text);
+    app.active_document().tree().get_text(&mut text);
     assert_eq!(text, "fn main() {\n    let x = 1;\n}\n");
     let _ = lsp_rx.try_recv().unwrap(); // didChange from apply
     let _ = lsp_rx.try_recv().unwrap(); // didChange from undo
 
     // Command action sends workspace/executeCommand
-    let version = app.active_file().document_version;
-    app.active_file_mut().code_actions.begin_fetch(version);
-    app.active_file_mut().code_actions.on_actions_received(
+    let version = app.active_document().document_version;
+    app.active_document_mut().code_actions.begin_fetch(version);
+    app.active_document_mut().code_actions.on_actions_received(
         vec![CodeActionResponse::Command(Command::new(
             "Run test".to_string(),
             None,
@@ -792,9 +792,9 @@ fn code_actions_popup_navigation_apply_resolve_and_command() {
     }
 
     // Unresolved action sends codeAction/resolve and applies resolved edit
-    let version = app.active_file().document_version;
-    app.active_file_mut().code_actions.begin_fetch(version);
-    app.active_file_mut().code_actions.on_actions_received(
+    let version = app.active_document().document_version;
+    app.active_document_mut().code_actions.begin_fetch(version);
+    app.active_document_mut().code_actions.on_actions_received(
         vec![CodeActionResponse::CodeAction(CodeAction {
             title: "Lazy action".to_string(),
             data: Some(serde_json::json!({ "id": 7 })),
@@ -805,7 +805,7 @@ fn code_actions_popup_navigation_apply_resolve_and_command() {
         MenuAvailability::Allowed,
     );
     press_key(&mut app, KeyCode::Enter);
-    assert!(app.active_file().code_actions.is_resolving());
+    assert!(app.active_document().code_actions.is_resolving());
     match lsp_rx.try_recv().unwrap() {
         ToLspMessage::Request { method, kind, .. } => {
             assert_eq!(method, "codeAction/resolve");
@@ -830,7 +830,7 @@ fn code_actions_popup_navigation_apply_resolve_and_command() {
         ..Default::default()
     });
     text.clear();
-    app.active_buffer().tree().get_text(&mut text);
+    app.active_document().tree().get_text(&mut text);
     assert_eq!(text, "fn main() {\n    let x = 42;\n}\n");
 }
 
@@ -896,10 +896,10 @@ fn formatting_applies_edits_preserves_cursor_undoes_and_discards_stale() {
         formatted.to_string(),
     )]);
     let mut text = String::new();
-    app.active_buffer().tree().get_text(&mut text);
+    app.active_document().tree().get_text(&mut text);
     assert_eq!(text, formatted);
     assert_eq!(
-        app.active_file()
+        app.active_document()
             .lsp_status_message
             .as_ref()
             .map(|(m, _)| m.as_str()),
@@ -909,13 +909,13 @@ fn formatting_applies_edits_preserves_cursor_undoes_and_discards_stale() {
     // Single undo restores original
     app.undo();
     text.clear();
-    app.active_buffer().tree().get_text(&mut text);
+    app.active_document().tree().get_text(&mut text);
     assert_eq!(text, original);
 
     // Redo restores formatted
     app.redo();
     text.clear();
-    app.active_buffer().tree().get_text(&mut text);
+    app.active_document().tree().get_text(&mut text);
     assert_eq!(text, formatted);
 
     // Empty formatting response reports already formatted
@@ -925,7 +925,7 @@ fn formatting_applies_edits_preserves_cursor_undoes_and_discards_stale() {
     let _ = lsp_rx.try_recv().unwrap();
     app.handle_lsp_formatting_edits(vec![]);
     assert_eq!(
-        app.active_file()
+        app.active_document()
             .lsp_status_message
             .as_ref()
             .map(|(m, _)| m.as_str()),
@@ -943,10 +943,10 @@ fn formatting_applies_edits_preserves_cursor_undoes_and_discards_stale() {
         "stale".to_string(),
     )]);
     text.clear();
-    app.active_buffer().tree().get_text(&mut text);
+    app.active_document().tree().get_text(&mut text);
     assert_eq!(text, format!("// edit\n{formatted}"));
     assert_eq!(
-        app.active_file()
+        app.active_document()
             .lsp_status_message
             .as_ref()
             .map(|(m, _)| m.as_str()),
@@ -968,7 +968,7 @@ fn formatting_applies_edits_preserves_cursor_undoes_and_discards_stale() {
         CursorPlacement::TrackByteOffset,
     ));
     text.clear();
-    app.active_buffer().tree().get_text(&mut text);
+    app.active_document().tree().get_text(&mut text);
     assert_eq!(text, format!("// edit\n{formatted}"));
 }
 
@@ -983,9 +983,9 @@ fn code_actions_empty_while_indexing_shows_indexing_status() {
         "src/main.rs".to_string(),
         ui_rx,
     );
-    app.active_file_mut().document_opened = true;
-    let version = app.active_file().document_version;
-    app.active_file_mut().code_actions.begin_fetch(version);
+    app.active_document_mut().document_opened = true;
+    let version = app.active_document().document_version;
+    app.active_document_mut().code_actions.begin_fetch(version);
     app.lsp_progress.push(LspProgressItem {
         token: ProgressToken::String("idx".to_string()),
         title: "Indexing".to_string(),
@@ -994,9 +994,9 @@ fn code_actions_empty_while_indexing_shows_indexing_status() {
     });
 
     app.handle_lsp_code_actions(vec![]);
-    assert!(!app.active_file().code_actions.is_active());
+    assert!(!app.active_document().code_actions.is_active());
     assert_eq!(
-        app.active_file()
+        app.active_document()
             .lsp_status_message
             .as_ref()
             .map(|(m, _)| m.as_str()),
@@ -1016,7 +1016,7 @@ fn completion_resolve_merges_docs_and_caches_result() {
         "src/main.rs".to_string(),
         ui_rx,
     );
-    app.active_file_mut().document_opened = true;
+    app.active_document_mut().document_opened = true;
     app.to_lsp_tx = Some(lsp_tx);
     app.server_capabilities = Some(ServerCapabilities {
         completion_provider: Some(gen_lsp_types::CompletionOptions {
@@ -1025,7 +1025,7 @@ fn completion_resolve_merges_docs_and_caches_result() {
         }),
         ..Default::default()
     });
-    app.active_file_mut()
+    app.active_document_mut()
         .completion
         .open_for_test(vec![CompletionItem {
             label: "println!".to_string(),
@@ -1053,15 +1053,20 @@ fn completion_resolve_merges_docs_and_caches_result() {
         ..Default::default()
     });
 
-    assert!(app.active_file().completion.is_open());
-    assert!(app.active_file().completion.pending_resolve_idx().is_none());
+    assert!(app.active_document().completion.is_open());
     assert!(
-        app.active_file()
+        app.active_document()
+            .completion
+            .pending_resolve_idx()
+            .is_none()
+    );
+    assert!(
+        app.active_document()
             .completion
             .resolved_indices()
             .is_some_and(|r| r.contains(&0))
     );
-    let items = app.active_file().completion.items().unwrap();
+    let items = app.active_document().completion.items().unwrap();
     assert_eq!(items[0].detail.as_deref(), Some("macro_rules! println"));
     assert!(items[0].documentation.is_some());
     let text = ui::documentation_to_read_only(items[0].documentation.as_ref().unwrap());
@@ -1086,8 +1091,8 @@ fn draw_renders_loading_code_actions_and_completion_docs_panes() {
         ui_rx,
     );
     app.active_document_mut().compute_line_starts_with_wrap();
-    let version = app.active_file().document_version;
-    app.active_file_mut().code_actions.begin_fetch(version);
+    let version = app.active_document().document_version;
+    app.active_document_mut().code_actions.begin_fetch(version);
 
     let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
     terminal.draw(|f| app.draw(f)).unwrap();
@@ -1102,9 +1107,9 @@ fn draw_renders_loading_code_actions_and_completion_docs_panes() {
     assert!(buf_text.contains("Press Esc to cancel"));
 
     // Completion list + docs pane
-    app.active_file_mut().code_actions.close();
+    app.active_document_mut().code_actions.close();
     app.active_document_mut().mode = Mode::Insert;
-    app.active_file_mut()
+    app.active_document_mut()
         .completion
         .open_for_test(vec![CompletionItem {
             label: "println!".to_string(),
@@ -1136,7 +1141,7 @@ fn accepting_completion_applies_additional_text_edits_atomically() {
     let read_start = source.find("    read").unwrap() + 4;
     app.active_viewport_mut().set_cursor_index(read_start + 4);
     app.active_document_mut().mode = Mode::Insert;
-    app.active_file_mut()
+    app.active_document_mut()
         .completion
         .open_for_test(vec![CompletionItem {
             label: "read_to_string".to_string(),
@@ -1153,7 +1158,7 @@ fn accepting_completion_applies_additional_text_edits_atomically() {
 
     app.accept_selected_completion();
     let mut text = String::new();
-    app.active_buffer().tree().get_text(&mut text);
+    app.active_document().tree().get_text(&mut text);
     assert_eq!(
         text,
         "use std::io::Read;\nuse std::fs;\n\nfn main() {\n    read_to_string\n}\n"
@@ -1161,7 +1166,7 @@ fn accepting_completion_applies_additional_text_edits_atomically() {
 
     app.undo();
     text.clear();
-    app.active_buffer().tree().get_text(&mut text);
+    app.active_document().tree().get_text(&mut text);
     assert_eq!(text, source);
 }
 
@@ -1185,7 +1190,7 @@ fn selecting_cached_completion_clears_stale_pending_resolve() {
         }),
         ..Default::default()
     });
-    app.active_file_mut().completion.open_for_test(vec![
+    app.active_document_mut().completion.open_for_test(vec![
         CompletionItem {
             label: "unresolved".to_string(),
             ..Default::default()
@@ -1200,17 +1205,24 @@ fn selecting_cached_completion_clears_stale_pending_resolve() {
 
     app.request_resolve_selected_completion();
     let _ = lsp_rx.try_recv().unwrap();
-    app.active_file_mut().completion.set_selected_for_test(1);
+    app.active_document_mut()
+        .completion
+        .set_selected_for_test(1);
     app.request_resolve_selected_completion();
-    assert!(app.active_file().completion.is_open());
-    assert!(app.active_file().completion.pending_resolve_idx().is_none());
+    assert!(app.active_document().completion.is_open());
     assert!(
-        app.active_file()
+        app.active_document()
+            .completion
+            .pending_resolve_idx()
+            .is_none()
+    );
+    assert!(
+        app.active_document()
             .completion
             .resolved_indices()
             .is_some_and(|r| r.contains(&1))
     );
-    assert!(!app.active_file().completion.has_resolve_started_at());
+    assert!(!app.active_document().completion.has_resolve_started_at());
     assert!(matches!(
         lsp_rx.try_recv().unwrap(),
         ToLspMessage::Cancel(LspRequestKind::CompletionResolve)
@@ -1221,7 +1233,7 @@ fn selecting_cached_completion_clears_stale_pending_resolve() {
 fn handle_resize_on_trailing_newline_does_not_loop_or_pad_empty_lines() {
     let (_tx, rx) = mpsc::channel();
     let mut app = App::with_viewport("hello\n", 20, 5, true, "test.txt".to_string(), rx);
-    let len = app.active_buffer().tree().get_tree_len();
+    let len = app.active_document().tree().get_tree_len();
     app.active_viewport_mut().set_cursor_index(len);
     app.handle_resize(15, 30);
     // "hello\n" has exactly 1 content line + 1 trailing empty line.
@@ -1246,7 +1258,7 @@ fn insert_left_from_after_empty_line_does_not_panic() {
 fn zero_width_diagnostic_on_multibyte_char_snaps_to_char_boundary() {
     let (_tx, rx) = mpsc::channel();
     let mut app = App::with_viewport("🦀ok", 20, 10, false, "test.rs".to_string(), rx);
-    let uri = app.active_file().document_uri.clone().unwrap();
+    let uri = app.active_document().document_uri.clone().unwrap();
     app.handle_lsp_diagnostics(
         uri,
         None,
@@ -1257,9 +1269,9 @@ fn zero_width_diagnostic_on_multibyte_char_snaps_to_char_boundary() {
             ..Default::default()
         }],
     );
-    let tree = app.active_buffer().tree();
+    let tree = app.active_document().tree();
     let ranges = app
-        .active_file()
+        .active_document()
         .diagnostics
         .visible_ranges(0, tree.get_tree_len(), tree);
     assert_eq!(ranges.len(), 1);
@@ -1286,8 +1298,8 @@ fn move_down_scrolled_near_eof_does_not_panic() {
     app.active_viewport_mut().set_top_pos_for_test(pos);
     app.active_viewport_mut().set_row_column_for_test(4, 0);
     let doc = app.active_document_mut();
-    doc.viewport
-        .move_down(doc.buffer.tree(), CursorMode::Normal);
+    let (viewport, tree) = doc.viewport_and_tree_mut();
+    viewport.move_down(tree, CursorMode::Normal);
     assert_eq!(app.active_viewport().row_number(), 4);
 }
 
@@ -1295,14 +1307,14 @@ fn move_down_scrolled_near_eof_does_not_panic() {
 fn noop_insert_and_delete_do_not_desync_undo_states() {
     let mut app = test_app();
     app.insert(0, "hello");
-    assert_eq!(app.active_file().undo_states.len(), 1);
+    assert_eq!(app.active_document().undo_len(), 1);
     app.insert(5, "");
     app.delete(5, 3);
     app.delete(0, 0);
-    assert_eq!(app.active_file().undo_states.len(), 1);
+    assert_eq!(app.active_document().undo_len(), 1);
     app.undo();
     let mut text = String::new();
-    app.active_buffer().tree().get_text(&mut text);
+    app.active_document().tree().get_text(&mut text);
     assert_eq!(text, "");
 }
 
@@ -1316,7 +1328,7 @@ fn save_file_empty_path_errors_and_exiting_does_not_quit() {
     app.handle_key_event(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
     assert!(!app.exit);
     assert!(matches!(app.active_document().mode, Mode::Normal));
-    assert!(app.active_file().lsp_status_message.is_some());
+    assert!(app.active_document().lsp_status_message.is_some());
 
     app.active_document_mut().mode = Mode::Exiting;
     app.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
@@ -1351,7 +1363,7 @@ fn stale_lsp_completion_and_failure_events_are_ignored() {
     app.active_document_mut().mode = Mode::Insert;
     app.active_viewport_mut()
         .set_cursor_index("fn main() {\n    p".len());
-    app.active_file_mut()
+    app.active_document_mut()
         .completion
         .begin_fetch(CompletionTriggerSource::Manual);
     app.pending_lsp_requests
@@ -1367,7 +1379,7 @@ fn stale_lsp_completion_and_failure_events_are_ignored() {
         is_incomplete: false,
     }))
     .unwrap();
-    assert!(app.active_file().completion.is_pending());
+    assert!(app.active_document().completion.is_pending());
 
     app.process_ui_event(UIEvent::Lsp(LspEvent::RequestFailed {
         token: 9,
@@ -1375,8 +1387,8 @@ fn stale_lsp_completion_and_failure_events_are_ignored() {
         message: "old failure".to_string(),
     }))
     .unwrap();
-    assert!(app.active_file().completion.is_pending());
-    assert!(app.active_file().lsp_status_message.is_none());
+    assert!(app.active_document().completion.is_pending());
+    assert!(app.active_document().lsp_status_message.is_none());
 
     let fresh_items = vec![
         CompletionItem {
@@ -1394,12 +1406,12 @@ fn stale_lsp_completion_and_failure_events_are_ignored() {
         is_incomplete: false,
     }))
     .unwrap();
-    assert!(app.active_file().completion.is_open());
+    assert!(app.active_document().completion.is_open());
     assert_eq!(
-        app.active_file().completion.items().map(<[_]>::len),
+        app.active_document().completion.items().map(<[_]>::len),
         Some(2)
     );
-    assert_eq!(app.active_file().completion.selected_index(), Some(0));
+    assert_eq!(app.active_document().completion.selected_index(), Some(0));
 }
 
 #[test]
@@ -1434,20 +1446,22 @@ fn completion_refresh_preserves_selection_and_does_not_mix_resolved_items() {
         FloatingPane::new_read_only("Docs", crate::text::ReadOnlyText::new(""), 40, 10, true);
     pane.view.cursor.index = 3;
     pane.view.top_line = 2;
-    app.active_file_mut().completion.open_configured_for_test(
-        vec![
-            CompletionItem {
-                label: "alpha".to_string(),
-                ..Default::default()
-            },
-            resolved_a,
-        ],
-        1,
-        true,
-        false,
-        pane,
-    );
-    app.active_file_mut()
+    app.active_document_mut()
+        .completion
+        .open_configured_for_test(
+            vec![
+                CompletionItem {
+                    label: "alpha".to_string(),
+                    ..Default::default()
+                },
+                resolved_a,
+            ],
+            1,
+            true,
+            false,
+            pane,
+        );
+    app.active_document_mut()
         .completion
         .set_resolved_indices_for_test(HashSet::from([1]));
     app.pending_lsp_requests
@@ -1465,17 +1479,17 @@ fn completion_refresh_preserves_selection_and_does_not_mix_resolved_items() {
         is_incomplete: false,
     }))
     .unwrap();
-    assert!(app.active_file().completion.is_open());
-    assert_eq!(app.active_file().completion.selected_index(), Some(2));
-    let pane = app.active_file().completion.doc_pane().unwrap();
+    assert!(app.active_document().completion.is_open());
+    assert_eq!(app.active_document().completion.selected_index(), Some(2));
+    let pane = app.active_document().completion.doc_pane().unwrap();
     assert_eq!(pane.view.cursor.index, 3);
     assert_eq!(pane.view.top_line, 2);
-    let items = app.active_file().completion.items().unwrap();
+    let items = app.active_document().completion.items().unwrap();
     assert!(
         items[1].detail.is_none(),
         "unresolved item with different data must not inherit another item's docs"
     );
-    let resolved = app.active_file().completion.resolved_indices().unwrap();
+    let resolved = app.active_document().completion.resolved_indices().unwrap();
     assert!(!resolved.contains(&1));
     assert_eq!(items[2].detail.as_deref(), Some("resolved docs"));
     assert!(resolved.contains(&2));
@@ -1546,7 +1560,7 @@ fn syntax_reparse_uses_real_edit_points() {
     let insert_at = "fn main() {\n".len();
     app.insert(insert_at, "    let x = 1;\n");
     assert!(
-        !app.active_file().syntax.as_ref().unwrap().has_parse_error(),
+        !app.active_document().syntax().unwrap().has_parse_error(),
         "tree-sitter edit points should keep the tree valid"
     );
 }
@@ -1559,13 +1573,14 @@ fn grapheme_movement_wide_chars_and_crlf_backspace() {
     app.active_document_mut().mode = Mode::Insert;
     app.active_viewport_mut().set_cursor_index(3); // after "e\u{301}", before "x"
     let doc = app.active_document_mut();
-    doc.viewport
-        .compute_position_from_index_due_to_insertion(doc.buffer.tree());
-    doc.viewport.move_left(doc.buffer.tree());
+    let (viewport, tree) = doc.viewport_and_tree_mut();
+    viewport.compute_position_from_index_due_to_insertion(tree);
+    viewport.move_left(tree);
     assert_eq!(app.active_viewport().cursor_index(), 0);
     assert_eq!(app.active_viewport().line_column(), 0);
     let doc = app.active_document_mut();
-    doc.viewport.move_right(doc.buffer.tree());
+    let (viewport, tree) = doc.viewport_and_tree_mut();
+    viewport.move_right(tree);
     assert_eq!(app.active_viewport().cursor_index(), 3);
     assert_eq!(app.active_viewport().line_column(), 1);
 
@@ -1585,7 +1600,7 @@ fn grapheme_movement_wide_chars_and_crlf_backspace() {
     crlf.active_viewport_mut().set_cursor_index(3); // start of line "b"
     crlf.handle_insert_backspace();
     let mut text = String::new();
-    crlf.active_buffer().tree().get_text(&mut text);
+    crlf.active_document().tree().get_text(&mut text);
     assert_eq!(text, "ab");
     assert_eq!(crlf.active_viewport().cursor_index(), 1);
 }
@@ -1599,7 +1614,7 @@ fn vim_paste_visual_delete_and_repeat_keys() {
     app.active_document_mut().yank_is_linewise = false;
     press_key(&mut app, KeyCode::Char('p'));
     let mut text = String::new();
-    app.active_buffer().tree().get_text(&mut text);
+    app.active_document().tree().get_text(&mut text);
     assert_eq!(text, "aXb");
 
     // Visual delete yanks the selection and leaves Normal cursor on a valid grapheme.
@@ -1613,7 +1628,7 @@ fn vim_paste_visual_delete_and_repeat_keys() {
     visual.active_document_mut().mode = Mode::Visual;
     press_key(&mut visual, KeyCode::Char('d'));
     let mut text = String::new();
-    visual.active_buffer().tree().get_text(&mut text);
+    visual.active_document().tree().get_text(&mut text);
     assert_eq!(text, "a");
     assert_eq!(visual.active_document().yank_buffer, "b");
     assert_eq!(visual.active_viewport().cursor_index(), 0);
@@ -1635,7 +1650,7 @@ fn vim_paste_visual_delete_and_repeat_keys() {
     press_key(&mut linewise, KeyCode::Char('y'));
     press_key(&mut linewise, KeyCode::Char('p'));
     let mut text = String::new();
-    linewise.active_buffer().tree().get_text(&mut text);
+    linewise.active_document().tree().get_text(&mut text);
     assert_eq!(text, "one\none\ntwo\nthree\n");
 
     // dd on the last line removes it and clamps the Normal cursor.
@@ -1646,13 +1661,13 @@ fn vim_paste_visual_delete_and_repeat_keys() {
     last.active_viewport_mut().set_cursor_index(2);
     {
         let doc = last.active_document_mut();
-        doc.viewport
-            .compute_position_from_index_due_to_insertion(doc.buffer.tree());
+        let (viewport, tree) = doc.viewport_and_tree_mut();
+        viewport.compute_position_from_index_due_to_insertion(tree);
     }
     press_key(&mut last, KeyCode::Char('d'));
     press_key(&mut last, KeyCode::Char('d'));
     let mut text = String::new();
-    last.active_buffer().tree().get_text(&mut text);
+    last.active_document().tree().get_text(&mut text);
     assert_eq!(text, "a");
     assert_eq!(last.active_viewport().cursor_index(), 0);
 
@@ -1667,7 +1682,7 @@ fn vim_paste_visual_delete_and_repeat_keys() {
     evt.kind = event::KeyEventKind::Repeat;
     repeat.handle_key_event(evt);
     let mut text = String::new();
-    repeat.active_buffer().tree().get_text(&mut text);
+    repeat.active_document().tree().get_text(&mut text);
     assert_eq!(text, "x");
 }
 
@@ -1743,8 +1758,8 @@ fn wrap_refresh_caps_render_lines_and_resumes_when_scrolling() {
     app.active_viewport_mut().compute_index_from_row_and_col();
     for _ in 0..40 {
         let doc = app.active_document_mut();
-        doc.viewport
-            .move_down(doc.buffer.tree(), CursorMode::Normal);
+        let (viewport, tree) = doc.viewport_and_tree_mut();
+        viewport.move_down(tree, CursorMode::Normal);
         assert!(
             app.active_viewport().render_lines().len()
                 <= app
@@ -1756,7 +1771,7 @@ fn wrap_refresh_caps_render_lines_and_resumes_when_scrolling() {
             "render lines should stay roughly viewport-sized while scrolling"
         );
         let mut text = String::new();
-        app.active_buffer().tree().get_text(&mut text);
+        app.active_document().tree().get_text(&mut text);
         assert!(text.starts_with('X'));
         assert_eq!(text.len(), content.len() + 1);
     }
@@ -1779,19 +1794,15 @@ fn highlight_markdown_and_completion_filter_caches_reuse_and_invalidate() {
         .active_document()
         .query_range(app.active_document().visible_start_byte());
     let first_layer = app
-        .active_file()
-        .syntax
-        .as_ref()
-        .unwrap()
-        .highlight_range(app.active_buffer().text(), query_range.clone());
+        .active_document()
+        .highlight_visible(query_range.clone())
+        .unwrap();
     let buf = app.render_to_buffer();
     assert!(buf.area.width > 0 && buf.area.height > 0);
     let second_layer = app
-        .active_file()
-        .syntax
-        .as_ref()
-        .unwrap()
-        .highlight_range(app.active_buffer().text(), query_range);
+        .active_document()
+        .highlight_visible(query_range)
+        .unwrap();
     assert!(
         std::rc::Rc::ptr_eq(&first_layer, &second_layer),
         "unchanged viewport should reuse cached highlight ranges"
@@ -1803,11 +1814,9 @@ fn highlight_markdown_and_completion_filter_caches_reuse_and_invalidate() {
         .active_document()
         .query_range(app.active_document().visible_start_byte());
     let after_edit_layer = app
-        .active_file()
-        .syntax
-        .as_ref()
-        .unwrap()
-        .highlight_range(app.active_buffer().text(), after_edit_range);
+        .active_document()
+        .highlight_visible(after_edit_range)
+        .unwrap();
     assert!(
         !std::rc::Rc::ptr_eq(&first_layer, &after_edit_layer),
         "edit should invalidate cached highlight ranges"
@@ -1846,27 +1855,6 @@ fn highlight_markdown_and_completion_filter_caches_reuse_and_invalidate() {
 }
 
 #[test]
-fn undo_state_history_is_capped_like_piece_tree() {
-    let mut app = test_app();
-    let edit = SyntaxEdit {
-        start_byte: 0,
-        old_end_byte: 0,
-        new_end_byte: 1,
-        start_position: Point::new(0, 0),
-        old_end_position: Point::new(0, 0),
-        new_end_position: Point::new(0, 1),
-    };
-    for _ in 0..crate::piece_tree::MAX_UNDO_HISTORY + 5 {
-        let state = app.snapshot(edit);
-        app.push_undo_state(state);
-    }
-    assert_eq!(
-        app.active_file().undo_states.len(),
-        crate::piece_tree::MAX_UNDO_HISTORY
-    );
-}
-
-#[test]
 fn save_file_reports_write_failure_and_keeps_dirty_flag() {
     let dir = std::env::temp_dir().join(format!(
         "tuixt_missing_parent_{}_{}",
@@ -1886,9 +1874,9 @@ fn save_file_reports_write_failure_and_keeps_dirty_flag() {
         path.to_string_lossy().to_string(),
         rx,
     );
-    app.active_buffer_mut().mark_dirty();
+    app.active_document_mut().mark_dirty();
     assert!(app.save_file().is_err());
-    assert!(app.active_buffer().is_dirty());
+    assert!(app.active_document().is_dirty());
 }
 
 #[test]
@@ -1901,8 +1889,8 @@ fn insert_right_across_wrapped_lines_reaches_logical_end() {
     app.active_viewport_mut().set_cursor_index(0);
     {
         let doc = app.active_document_mut();
-        doc.viewport
-            .compute_position_from_index_due_to_insertion(doc.buffer.tree());
+        let (viewport, tree) = doc.viewport_and_tree_mut();
+        viewport.compute_position_from_index_due_to_insertion(tree);
     }
     for _ in 0..content.len() + 4 {
         press_key(&mut app, KeyCode::Right);
@@ -1937,9 +1925,9 @@ fn init_screen_creates_and_opens_files() {
     press_key(&mut app, KeyCode::Enter);
     assert_eq!(app.screen, Screen::Editor);
     assert_eq!(app.documents.len(), 1);
-    assert_eq!(app.active_file().file_path, new_path.to_string_lossy());
+    assert_eq!(app.active_document().file_path, new_path.to_string_lossy());
     let mut text = String::new();
-    app.active_buffer().tree().get_text(&mut text);
+    app.active_document().tree().get_text(&mut text);
     assert_eq!(text, "");
 
     // Returning to the init screen and opening an existing file works too.
@@ -1953,7 +1941,7 @@ fn init_screen_creates_and_opens_files() {
     assert_eq!(app2.screen, Screen::Editor);
     assert_eq!(app2.documents.len(), 1);
     let mut text2 = String::new();
-    app2.active_buffer().tree().get_text(&mut text2);
+    app2.active_document().tree().get_text(&mut text2);
     assert_eq!(text2, "existing content\n");
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -2004,13 +1992,13 @@ fn explorer_opens_files_in_tabs_and_tabs_can_switch_and_close() {
     assert!(!app.explorer.open);
     assert_eq!(app.documents.len(), 2);
     assert_eq!(app.active_document, 1);
-    assert_eq!(app.active_file().file_path, second.to_string_lossy());
+    assert_eq!(app.active_document().file_path, second.to_string_lossy());
 
     // g t switches to the next tab, wrapping to the first.
     press_key(&mut app, KeyCode::Char('g'));
     press_key(&mut app, KeyCode::Char('t'));
     assert_eq!(app.active_document, 0);
-    assert_eq!(app.active_file().file_path, first.to_string_lossy());
+    assert_eq!(app.active_document().file_path, first.to_string_lossy());
 
     // Space e opens the explorer, and Space e again closes it.
     press_key(&mut app, KeyCode::Char(' '));
@@ -2024,7 +2012,7 @@ fn explorer_opens_files_in_tabs_and_tabs_can_switch_and_close() {
     press_key(&mut app, KeyCode::Char(' '));
     press_key(&mut app, KeyCode::Char('c'));
     assert_eq!(app.documents.len(), 1);
-    assert_eq!(app.active_file().file_path, second.to_string_lossy());
+    assert_eq!(app.active_document().file_path, second.to_string_lossy());
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -2058,7 +2046,7 @@ fn closing_dirty_tab_prompts_and_can_be_cancelled_or_discarded() {
     app.open_file_in_tab(&second.to_string_lossy(), OpenMode::ExistingOnly)
         .unwrap();
     assert_eq!(app.documents.len(), 2);
-    app.active_buffer_mut().mark_dirty();
+    app.active_document_mut().mark_dirty();
 
     press_key(&mut app, KeyCode::Char(' '));
     press_key(&mut app, KeyCode::Char('c'));
@@ -2072,7 +2060,7 @@ fn closing_dirty_tab_prompts_and_can_be_cancelled_or_discarded() {
     press_key(&mut app, KeyCode::Char('n'));
     assert!(!app.close_tab_confirm);
     assert_eq!(app.documents.len(), 1);
-    assert_eq!(app.active_file().file_path, first.to_string_lossy());
+    assert_eq!(app.active_document().file_path, first.to_string_lossy());
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -2121,7 +2109,7 @@ fn init_screen_space_e_opens_explorer_sidebar_and_can_open_file() {
     assert_eq!(app.documents.len(), 1);
     assert!(!app.explorer.open);
     let mut text = String::new();
-    app.active_buffer().tree().get_text(&mut text);
+    app.active_document().tree().get_text(&mut text);
     assert_eq!(text, "explorer content\n");
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -2143,8 +2131,8 @@ fn goto_definition_and_hover_requests_and_handlers() {
         .set_cursor_index(content.find("foo();").unwrap());
     {
         let doc = app.active_document_mut();
-        doc.viewport
-            .compute_position_from_index_due_to_insertion(doc.buffer.tree());
+        let (viewport, tree) = doc.viewport_and_tree_mut();
+        viewport.compute_position_from_index_due_to_insertion(tree);
     }
 
     // gd sends textDocument/definition at the cursor.
@@ -2171,18 +2159,18 @@ fn goto_definition_and_hover_requests_and_handlers() {
     }
 
     // A same-file definition moves the cursor to the target range start.
-    let doc_uri = app.active_file().document_uri.clone().unwrap();
+    let doc_uri = app.active_document().document_uri.clone().unwrap();
     app.handle_lsp_definition(vec![Location::new(
         doc_uri,
         LspRange::new(LspPosition::new(0, 3), LspPosition::new(0, 6)),
     )]);
     assert_eq!(app.active_viewport().cursor_index(), 3);
-    assert!(app.active_file().lsp_status_message.is_none());
+    assert!(app.active_document().lsp_status_message.is_none());
 
     // An empty result reports that no definition was found.
     app.handle_lsp_definition(Vec::new());
     assert_eq!(
-        app.active_file()
+        app.active_document()
             .lsp_status_message
             .as_ref()
             .map(|(m, _)| m.as_str()),
@@ -2213,7 +2201,7 @@ fn goto_definition_and_hover_requests_and_handlers() {
         None,
     )));
     assert!(app.active_document().hover_popup.is_some());
-    assert!(app.active_file().lsp_status_message.is_none());
+    assert!(app.active_document().lsp_status_message.is_none());
 
     // j/k move the read-only popup cursor and Esc closes it.
     press_key(&mut app, KeyCode::Char('j'));
@@ -2247,7 +2235,7 @@ fn goto_definition_and_hover_requests_and_handlers() {
     app.handle_lsp_hover(None);
     assert!(app.active_document().hover_popup.is_none());
     assert_eq!(
-        app.active_file()
+        app.active_document()
             .lsp_status_message
             .as_ref()
             .map(|(m, _)| m.as_str()),
@@ -2260,11 +2248,11 @@ fn goto_definition_and_hover_requests_and_handlers() {
         hover_provider: Some(HoverProvider::Bool(false)),
         ..Default::default()
     });
-    app.active_file_mut().lsp_status_message = None;
+    app.active_document_mut().lsp_status_message = None;
     press_key(&mut app, KeyCode::Char('g'));
     press_key(&mut app, KeyCode::Char('d'));
     assert_eq!(
-        app.active_file()
+        app.active_document()
             .lsp_status_message
             .as_ref()
             .map(|(m, _)| m.as_str()),
@@ -2272,7 +2260,7 @@ fn goto_definition_and_hover_requests_and_handlers() {
     );
     press_key(&mut app, KeyCode::Char('K'));
     assert_eq!(
-        app.active_file()
+        app.active_document()
             .lsp_status_message
             .as_ref()
             .map(|(m, _)| m.as_str()),
@@ -2315,9 +2303,9 @@ fn goto_definition_opens_other_file_in_tab_and_jumps() {
 
     assert_eq!(app.documents.len(), 2);
     assert_eq!(app.active_document, 1);
-    assert_eq!(app.active_file().file_path, second.to_string_lossy());
+    assert_eq!(app.active_document().file_path, second.to_string_lossy());
     let mut text = String::new();
-    app.active_buffer().tree().get_text(&mut text);
+    app.active_document().tree().get_text(&mut text);
     assert_eq!(text, "fn other() {}\nfn target() {\n    let x = 1;\n}\n");
     // Line 1, character 3 is the `target` identifier in b.rs.
     assert_eq!(
@@ -2491,7 +2479,7 @@ fn opening_large_file_keeps_layout_highlighting_and_line_jumps_consistent() {
         .hard_line_info
         .hard_line_no;
     let mut expected_line = String::new();
-    app.active_buffer()
+    app.active_document()
         .tree()
         .get_line_text(top_line, &mut expected_line);
     let expected_line = expected_line.trim_end_matches(['\r', '\n']);
@@ -2545,21 +2533,21 @@ fn normal_mode_o_opens_line_below_and_enters_insert() {
     app.active_viewport_mut().set_cursor_index(0);
     {
         let doc = app.active_document_mut();
-        doc.viewport
-            .compute_position_from_index_due_to_insertion(doc.buffer.tree());
+        let (viewport, tree) = doc.viewport_and_tree_mut();
+        viewport.compute_position_from_index_due_to_insertion(tree);
     }
 
     press_key(&mut app, KeyCode::Char('o'));
 
     let mut text = String::new();
-    app.active_buffer().tree().get_text(&mut text);
+    app.active_document().tree().get_text(&mut text);
     assert_eq!(text, "fn main() {\n    ");
     assert_eq!(app.active_viewport().cursor_index(), text.len());
     assert!(matches!(app.active_document().mode, Mode::Insert));
 
     press_key(&mut app, KeyCode::Char('x'));
     text.clear();
-    app.active_buffer().tree().get_text(&mut text);
+    app.active_document().tree().get_text(&mut text);
     assert_eq!(text, "fn main() {\n    x");
 }
 
@@ -2569,15 +2557,15 @@ fn normal_mode_o_preserves_crlf_line_endings() {
     app.active_viewport_mut().set_cursor_index(0);
     {
         let doc = app.active_document_mut();
-        doc.viewport
-            .compute_position_from_index_due_to_insertion(doc.buffer.tree());
+        let (viewport, tree) = doc.viewport_and_tree_mut();
+        viewport.compute_position_from_index_due_to_insertion(tree);
     }
 
     press_key(&mut app, KeyCode::Char('o'));
     press_key(&mut app, KeyCode::Char('x'));
 
     let mut text = String::new();
-    app.active_buffer().tree().get_text(&mut text);
+    app.active_document().tree().get_text(&mut text);
     assert_eq!(text, "one\r\nx\r\ntwo");
     assert!(matches!(app.active_document().mode, Mode::Insert));
 }
@@ -2588,8 +2576,8 @@ fn visual_mode_o_swaps_selection_ends() {
     app.active_viewport_mut().set_cursor_index(0);
     {
         let doc = app.active_document_mut();
-        doc.viewport
-            .compute_position_from_index_due_to_insertion(doc.buffer.tree());
+        let (viewport, tree) = doc.viewport_and_tree_mut();
+        viewport.compute_position_from_index_due_to_insertion(tree);
     }
     press_key(&mut app, KeyCode::Char('v'));
     press_key(&mut app, KeyCode::Char('l'));

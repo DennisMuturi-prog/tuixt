@@ -54,7 +54,7 @@ impl App {
             return;
         }
         let (language, root_path) = {
-            let file_path = &self.active_file().file_path;
+            let file_path = &self.active_document().file_path;
             let Some(language) = Language::from_path(file_path) else {
                 return;
             };
@@ -108,17 +108,17 @@ impl App {
         self.lsp_progress.clear();
         self.show_message_request = None;
         for doc in &mut self.documents {
-            doc.file.document_opened = false;
-            doc.file.diagnostics.clear();
+            doc.document_opened = false;
+            doc.diagnostics.clear();
         }
     }
 
     pub(super) fn reset_active_transient_state(&mut self) {
         if let Some(doc) = self.documents.get_mut(self.active_document) {
-            doc.file.completion.clear();
-            doc.file.code_actions.close();
-            doc.file.formatting_pending_version = None;
-            doc.file.lsp_status_message = None;
+            doc.completion.clear();
+            doc.code_actions.close();
+            doc.formatting_pending_version = None;
+            doc.lsp_status_message = None;
             doc.pending_operator = None;
             doc.hover_popup = None;
             doc.help_popup = None;
@@ -195,8 +195,7 @@ impl App {
 
     fn find_tab_by_identity(&self, identity: &std::path::Path) -> Option<usize> {
         self.documents.iter().position(|doc| {
-            !doc.file.file_path.is_empty()
-                && file_identity(&*self.fs, &doc.file.file_path) == *identity
+            !doc.file_path.is_empty() && file_identity(&*self.fs, &doc.file_path) == *identity
         })
     }
 
@@ -259,7 +258,7 @@ impl App {
         if self.documents.is_empty() {
             return;
         }
-        if self.active_buffer().is_dirty() {
+        if self.active_document().is_dirty() {
             self.close_tab_confirm = true;
         } else {
             self.close_current_tab();
@@ -511,7 +510,7 @@ mod tests {
         assert!(app.lsp_session.is_none());
         assert!(app.to_lsp_tx.is_none());
         assert!(app.show_message_request.is_none());
-        assert!(!app.active_file().document_opened);
+        assert!(!app.active_document().document_opened);
     }
 
     #[test]
@@ -542,20 +541,20 @@ mod tests {
         app.active_document_mut().compute_line_starts_with_no_wrap();
         assert_eq!(app.documents.len(), 1);
         let first_id = app.documents[0].id();
-        assert_eq!(app.active_buffer().title(), first.to_string_lossy());
+        assert_eq!(app.active_document().title(), first.to_string_lossy());
 
         app.open_file_in_tab(&second.to_string_lossy(), OpenMode::ExistingOnly)
             .unwrap();
         assert_eq!(app.documents.len(), 2);
         let second_id = app.documents[1].id();
         assert_ne!(first_id, second_id);
-        assert_eq!(app.active_buffer().title(), second.to_string_lossy());
-        assert_eq!(app.active_buffer().text().to_text(), "bbb\n");
+        assert_eq!(app.active_document().title(), second.to_string_lossy());
+        assert_eq!(app.active_document().text().to_text(), "bbb\n");
 
         app.close_current_tab();
         assert_eq!(app.documents.len(), 1);
         assert_eq!(app.documents[0].id(), first_id);
-        assert_eq!(app.active_buffer().text().to_text(), "aaa\n");
+        assert_eq!(app.active_document().text().to_text(), "aaa\n");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -592,7 +591,7 @@ mod tests {
         app.open_file_in_tab(&c_path.to_string_lossy(), OpenMode::ExistingOnly)
             .unwrap();
 
-        assert!(app.active_file().syntax.is_some());
+        assert!(app.active_document().syntax().is_some());
 
         let buf = app.render_to_buffer();
         let (_, text_rect) = app.rendered_editor_rects(buf.area);
@@ -642,7 +641,7 @@ mod tests {
 
         app.open_file_in_tab(&h_path.to_string_lossy(), OpenMode::ExistingOnly)
             .unwrap();
-        assert!(app.active_file().syntax.is_some());
+        assert!(app.active_document().syntax().is_some());
         let header_buf = app.render_to_buffer();
         let (_, header_rect) = app.rendered_editor_rects(header_buf.area);
         let expected_kw = theme::style_for_capture("keyword");
@@ -844,6 +843,6 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         assert_eq!(err.to_string(), "path is a directory");
         assert_eq!(app.documents.len(), 1);
-        assert!(app.active_file().file_path.is_empty());
+        assert!(app.active_document().file_path.is_empty());
     }
 }

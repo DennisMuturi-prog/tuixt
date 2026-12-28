@@ -1,26 +1,89 @@
-use std::ops::Range;
+use std::{collections::VecDeque, ops::Range, rc::Rc};
+
+use gen_lsp_types::{MessageType, Position as LspPosition, Uri};
+use tree_sitter::Point;
+use unicode_truncate::UnicodeTruncateStr;
 
 use crate::{
     buffer::{Buffer, BufferId},
-    piece_tree::PieceTree,
+    piece_tree::{MAX_UNDO_HISTORY, PieceTree},
+    render::IndexedStyleLayer,
     surface::FloatingPane,
-    view::{CursorMode, SearchInput, Viewport},
+    syntax::{SyntaxEdit, SyntaxHighlighter, SyntaxWindow},
+    view::{CursorMode, SearchInput, TopVisibleLine, Viewport},
 };
 
-use super::{EditorKeyParser, Mode, PendingOperator, file_state::FileState};
+use super::{
+    DocLinesCache, EditorKeyParser, Mode, PendingOperator, code_actions::CodeActionMenu,
+    completion::CompletionSession, diagnostics::DiagnosticsStore, file_path_to_uri,
+};
 
-/// Owns all per-tab editor state, including the underlying [`Buffer`] and its
-/// [`Viewport`].
+struct UndoRedoState {
+    top_visible_line: TopVisibleLine,
+    index: usize,
+    edit: SyntaxEdit,
+}
+
+/// Delta describing an edit committed to an [`EditorDocument`] for optional
+/// language-server synchronization.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum DocumentEditDelta {
+    /// Pre-edit UTF-16 range and replacement text (emitted when `document_opened` is true).
+    Incremental {
+        start: LspPosition,
+        end: LspPosition,
+        text: String,
+    },
+    /// Document changed in a way requiring a full-document sync (undo/redo).
+    Full,
+}
+
+/// A single replacement edit expressed in native UTF-8 byte offsets.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ByteEdit {
+    pub(super) start: usize,
+    pub(super) end: usize,
+    pub(super) new_text: String,
+}
+
+/// How to reposition the cursor after applying a batch of edits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CursorPlacement {
+    /// Keep the cursor on the same line and visual column (used for formatting).
+    PreserveLineCol,
+    /// Shift the cursor byte offset along with preceding edits.
+    TrackByteOffset,
+}
+
+/// Outcome of attempting to apply a batch of [`ByteEdit`]s.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ApplyEditsOutcome {
+    Applied,
+    NoOp,
+    OverlappingRejected,
+}
+
+fn byte_offset_to_ts_point(tree: &PieceTree, byte_offset: usize) -> Point {
+    let clamped = byte_offset.min(tree.get_tree_len());
+    let (line, line_start) = tree.get_line_and_offset_at(clamped);
+    Point::new(line, clamped.saturating_sub(line_start))
+}
+
+/// Owns all per-tab editor state, including the private [`Buffer`], undo/redo
+/// metadata stacks, and [`SyntaxHighlighter`].
 ///
-/// Lockstep invariant: `buffer`'s [`PieceTree`] owns node-snapshot undo/redo
-/// stacks while `file` ([`FileState`]) owns the metadata-only `UndoRedoState`
-/// stacks (`undo_states`/`redo_states`). Every edit, undo, and redo must keep
-/// both stacks in lockstep.
+/// Enforced invariant: because `buffer`, `undo_states`, `redo_states`, and
+/// `syntax` are private, every mutation flows through [`EditorDocument::insert`],
+/// [`EditorDocument::delete`], [`EditorDocument::apply_byte_edits`],
+/// [`EditorDocument::undo`], and [`EditorDocument::redo`], keeping the piece
+/// tree, dirty flag, undo/redo stacks, viewport, and syntax tree in lockstep.
 pub(super) struct EditorDocument {
+    buffer: Buffer,
+    undo_states: VecDeque<UndoRedoState>,
+    redo_states: VecDeque<UndoRedoState>,
+    syntax: Option<SyntaxHighlighter>,
     pub(super) mode: Mode,
     pub(super) viewport: Viewport,
-    pub(super) buffer: Buffer,
-    pub(super) file: FileState,
     pub(super) yank_buffer: String,
     pub(super) yank_is_linewise: bool,
     pub(super) pending_operator: Option<PendingOperator>,
@@ -30,6 +93,16 @@ pub(super) struct EditorDocument {
     pub(super) search_query: Option<String>,
     pub(super) search_direction_forward: bool,
     pub(super) search_input: Option<SearchInput>,
+    pub(super) doc_lines_cache: Option<DocLinesCache>,
+    pub(super) file_path: String,
+    pub(super) document_uri: Option<Uri>,
+    pub(super) document_version: i32,
+    pub(super) document_opened: bool,
+    pub(super) completion: CompletionSession,
+    pub(super) code_actions: CodeActionMenu,
+    pub(super) formatting_pending_version: Option<i32>,
+    pub(super) lsp_status_message: Option<(String, MessageType)>,
+    pub(super) diagnostics: DiagnosticsStore,
 }
 
 impl EditorDocument {
@@ -42,12 +115,15 @@ impl EditorDocument {
         file_path: String,
     ) -> Self {
         let viewport = Viewport::new(window_width, window_height, wrap);
-        let file = FileState::new(initial_content, file_path);
+        let syntax = SyntaxHighlighter::for_path(&file_path, initial_content);
+        let document_uri = file_path_to_uri(&file_path);
         let mut doc = Self {
+            buffer,
+            undo_states: VecDeque::with_capacity(100),
+            redo_states: VecDeque::with_capacity(100),
+            syntax,
             mode: Mode::Normal,
             viewport,
-            buffer,
-            file,
             yank_buffer: String::new(),
             yank_is_linewise: false,
             pending_operator: None,
@@ -57,19 +133,44 @@ impl EditorDocument {
             search_query: None,
             search_direction_forward: true,
             search_input: None,
+            doc_lines_cache: None,
+            file_path,
+            document_uri,
+            document_version: 0,
+            document_opened: false,
+            completion: CompletionSession::new(),
+            code_actions: CodeActionMenu::new(),
+            formatting_pending_version: None,
+            lsp_status_message: None,
+            diagnostics: DiagnosticsStore::new(),
         };
         doc.refresh_window();
         doc
     }
 
+    #[must_use]
     pub(super) fn id(&self) -> BufferId {
         self.buffer.id()
     }
 
+    #[must_use]
     pub(super) fn tree(&self) -> &PieceTree {
         self.buffer.tree()
     }
 
+    #[cfg(test)]
+    #[must_use]
+    pub(super) fn text(&self) -> &dyn crate::text::TextSource {
+        self.buffer.text()
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(super) fn title(&self) -> &str {
+        self.buffer.title()
+    }
+
+    #[must_use]
     pub(super) fn is_dirty(&self) -> bool {
         self.buffer.is_dirty()
     }
@@ -78,10 +179,18 @@ impl EditorDocument {
         self.buffer.mark_clean();
     }
 
+    #[cfg(test)]
     pub(super) fn mark_dirty(&mut self) {
         self.buffer.mark_dirty();
     }
 
+    /// Split-borrow accessor giving mutable viewport access alongside a read-only
+    /// view of the underlying [`PieceTree`].
+    pub(super) fn viewport_and_tree_mut(&mut self) -> (&mut Viewport, &PieceTree) {
+        (&mut self.viewport, self.buffer.tree())
+    }
+
+    #[must_use]
     pub(super) fn cursor_mode(&self) -> CursorMode {
         match self.mode {
             Mode::Insert => CursorMode::Insert,
@@ -90,6 +199,7 @@ impl EditorDocument {
         }
     }
 
+    #[must_use]
     pub(super) fn current_hard_line(&self) -> usize {
         self.viewport.current_hard_line()
     }
@@ -110,16 +220,19 @@ impl EditorDocument {
         self.viewport.refresh_window(self.buffer.tree());
     }
 
+    #[must_use]
     pub(super) fn visible_start_byte(&self) -> usize {
         self.viewport.visible_start_byte()
     }
 
+    #[must_use]
     pub(super) fn query_range(&self, start: usize) -> Range<usize> {
         self.viewport
             .query_range(start, self.buffer.tree().get_tree_len())
     }
 
     #[cfg(test)]
+    #[must_use]
     pub(super) fn has_more_hard_lines(&self) -> bool {
         self.viewport.has_more_hard_lines(self.buffer.tree())
     }
@@ -132,12 +245,485 @@ impl EditorDocument {
     pub(super) fn resize_viewport(&mut self, width: usize, height: usize) {
         self.viewport.resize(self.buffer.tree(), width, height);
     }
+
+    fn snapshot(&self, edit: SyntaxEdit) -> UndoRedoState {
+        UndoRedoState {
+            index: self.viewport.cursor_index(),
+            top_visible_line: self.viewport.top_visible_line(),
+            edit,
+        }
+    }
+
+    fn push_undo_state(&mut self, state: UndoRedoState) {
+        if self.undo_states.len() >= MAX_UNDO_HISTORY {
+            self.undo_states.pop_front();
+        }
+        self.undo_states.push_back(state);
+    }
+
+    fn push_redo_state(&mut self, state: UndoRedoState) {
+        if self.redo_states.len() >= MAX_UNDO_HISTORY {
+            self.redo_states.pop_front();
+        }
+        self.redo_states.push_back(state);
+    }
+
+    fn reparse_syntax(&mut self, edit: SyntaxEdit) {
+        if let Some(ref mut syntax) = self.syntax {
+            syntax.apply_edit(self.buffer.text(), edit);
+        }
+    }
+
+    pub(super) fn ensure_syntax_window_for_viewport(&mut self) {
+        if self
+            .syntax
+            .as_ref()
+            .is_none_or(|s| s.window() == SyntaxWindow::FullDocument)
+        {
+            return;
+        }
+        let visible_start = self.visible_start_byte();
+        let query_range = self.query_range(visible_start);
+        if let Some(ref mut syntax) = self.syntax {
+            syntax.ensure_window_for_range(self.buffer.text(), query_range);
+        }
+    }
+
+    pub(super) fn is_cursor_in_comment_or_string(&mut self) -> bool {
+        let Some(ref mut syntax) = self.syntax else {
+            return false;
+        };
+        let cursor_index = self.viewport.cursor_index();
+        syntax.is_in_comment_or_string(self.buffer.text(), cursor_index)
+    }
+
+    #[must_use]
+    pub(super) fn highlight_visible(
+        &self,
+        query_range: Range<usize>,
+    ) -> Option<Rc<IndexedStyleLayer>> {
+        self.syntax
+            .as_ref()
+            .map(|syntax| syntax.highlight_range(self.buffer.text(), query_range))
+    }
+
+    /// Inserts `new_content` at byte `offset` (clamped to the end of the buffer).
+    ///
+    /// Returns an incremental [`DocumentEditDelta`] when `document_opened` is true.
+    pub(super) fn insert(&mut self, offset: usize, new_content: &str) -> Option<DocumentEditDelta> {
+        if new_content.is_empty() {
+            return None;
+        }
+        let lsp_opened = self.document_opened;
+        let (offset, start_pos, start_position) = {
+            let tree = self.buffer.tree();
+            let offset = offset.min(tree.get_tree_len());
+            let (line, line_start) = tree.get_line_and_offset_at(offset);
+            let start_position = Point::new(line, offset.saturating_sub(line_start));
+            let start_pos = if lsp_opened {
+                LspPosition::new(
+                    u32::try_from(line).unwrap_or(u32::MAX),
+                    tree.utf16_len_in_range(line_start, offset),
+                )
+            } else {
+                LspPosition::default()
+            };
+            (offset, start_pos, start_position)
+        };
+        let new_end_position = if let Some(last_nl) = new_content.rfind('\n') {
+            let newlines = new_content.bytes().filter(|&b| b == b'\n').count();
+            Point::new(
+                start_position.row + newlines,
+                new_content.len() - last_nl - 1,
+            )
+        } else {
+            Point::new(
+                start_position.row,
+                start_position.column + new_content.len(),
+            )
+        };
+        let edit = SyntaxEdit {
+            start_byte: offset,
+            old_end_byte: offset,
+            new_end_byte: offset + new_content.len(),
+            start_position,
+            old_end_position: start_position,
+            new_end_position,
+        };
+        let snapshot = self.snapshot(edit);
+        self.push_undo_state(snapshot);
+        self.redo_states.clear();
+        self.buffer.mark_dirty();
+        let previous_lf_count = self.buffer.tree().get_line_feed_count();
+        self.buffer
+            .insert_text(offset, new_content)
+            .expect("editor buffer must be modifiable");
+        let current_lf_count = self.buffer.tree().get_line_feed_count();
+        let new_hard_lines_added = current_lf_count - previous_lf_count;
+        self.viewport.sync_after_insertion(
+            self.buffer.tree(),
+            offset + new_content.len(),
+            new_hard_lines_added,
+        );
+        self.reparse_syntax(edit);
+        lsp_opened.then(|| DocumentEditDelta::Incremental {
+            start: start_pos,
+            end: start_pos,
+            text: new_content.to_string(),
+        })
+    }
+
+    /// Deletes up to `length` bytes starting at byte `offset`.
+    ///
+    /// Returns an incremental [`DocumentEditDelta`] when `document_opened` is true.
+    pub(super) fn delete(&mut self, offset: usize, length: usize) -> Option<DocumentEditDelta> {
+        let tree_len = self.buffer.tree().get_tree_len();
+        if length == 0 || offset >= tree_len {
+            return None;
+        }
+        let length = length.min(tree_len - offset);
+        let lsp_opened = self.document_opened;
+        let (start_pos, end_pos, start_position, old_end_position) = {
+            let tree = self.buffer.tree();
+            let (s_line, s_line_start) = tree.get_line_and_offset_at(offset);
+            let start_position = Point::new(s_line, offset.saturating_sub(s_line_start));
+            let (e_line, e_line_start) =
+                if length == 1 && tree.get_bytes_starting_at(offset).first() != Some(&b'\n') {
+                    (s_line, s_line_start)
+                } else {
+                    tree.get_line_and_offset_at(offset + length)
+                };
+            let old_end_position =
+                Point::new(e_line, (offset + length).saturating_sub(e_line_start));
+            let (start_pos, end_pos) = if lsp_opened {
+                (
+                    LspPosition::new(
+                        u32::try_from(s_line).unwrap_or(u32::MAX),
+                        tree.utf16_len_in_range(s_line_start, offset),
+                    ),
+                    LspPosition::new(
+                        u32::try_from(e_line).unwrap_or(u32::MAX),
+                        tree.utf16_len_in_range(e_line_start, offset + length),
+                    ),
+                )
+            } else {
+                (LspPosition::default(), LspPosition::default())
+            };
+            (start_pos, end_pos, start_position, old_end_position)
+        };
+        let edit = SyntaxEdit {
+            start_byte: offset,
+            old_end_byte: offset + length,
+            new_end_byte: offset,
+            start_position,
+            old_end_position,
+            new_end_position: start_position,
+        };
+        let snapshot = self.snapshot(edit);
+        self.push_undo_state(snapshot);
+        self.redo_states.clear();
+        self.buffer.mark_dirty();
+        let previous_lf_count = self.buffer.tree().get_line_feed_count();
+        self.buffer
+            .delete_range(offset, offset + length)
+            .expect("editor buffer must be modifiable");
+        let current_lf_count = self.buffer.tree().get_line_feed_count();
+        let removed_lines_count = previous_lf_count - current_lf_count;
+        self.viewport
+            .sync_after_deletion(self.buffer.tree(), offset, removed_lines_count);
+        self.reparse_syntax(edit);
+        lsp_opened.then(|| DocumentEditDelta::Incremental {
+            start: start_pos,
+            end: end_pos,
+            text: String::new(),
+        })
+    }
+
+    /// Applies a batch of non-overlapping UTF-8 [`ByteEdit`]s as a single undo step.
+    ///
+    /// Returns [`ApplyEditsOutcome::OverlappingRejected`] without modifying the document
+    /// if any two edit ranges overlap.
+    pub(super) fn apply_byte_edits(
+        &mut self,
+        edits: Vec<ByteEdit>,
+        placement: CursorPlacement,
+    ) -> ApplyEditsOutcome {
+        if edits.is_empty() {
+            return ApplyEditsOutcome::NoOp;
+        }
+        let tree_len = self.buffer.tree().get_tree_len();
+        let mut normalized: Vec<(usize, usize, String, usize)> = edits
+            .into_iter()
+            .enumerate()
+            .map(|(idx, e)| {
+                let mut start = e.start.min(tree_len);
+                let mut end = e.end.min(tree_len);
+                if end < start {
+                    std::mem::swap(&mut start, &mut end);
+                }
+                (start, end, e.new_text, idx)
+            })
+            .collect();
+
+        normalized.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| b.3.cmp(&a.3))
+        });
+
+        // Reject overlapping edits rather than corrupting the buffer.
+        for pair in normalized.windows(2) {
+            if pair[1].1 > pair[0].0 {
+                return ApplyEditsOutcome::OverlappingRejected;
+            }
+        }
+
+        let mut existing = String::new();
+        normalized.retain(|(start, end, new_text, _)| {
+            if start == end && new_text.is_empty() {
+                return false;
+            }
+            if end - start == new_text.len() {
+                existing.clear();
+                self.buffer
+                    .tree()
+                    .get_sub_text(&mut existing, *start, end - start);
+                if existing == *new_text {
+                    return false;
+                }
+            }
+            true
+        });
+
+        if normalized.is_empty() {
+            return ApplyEditsOutcome::NoOp;
+        }
+
+        let orig_cursor = self.viewport.cursor_index();
+        let orig_line = self.current_hard_line();
+        let orig_col = self.viewport.line_column();
+        let orig_top_line = self.viewport.top_visible_line().hard_line_info.hard_line_no;
+
+        let (Some(min_start), Some(max_old_end)) = (
+            normalized.iter().map(|(s, _, _, _)| *s).min(),
+            normalized.iter().map(|(_, e, _, _)| *e).max(),
+        ) else {
+            return ApplyEditsOutcome::NoOp;
+        };
+        let total_delta: i128 = normalized
+            .iter()
+            .map(|(s, e, t, _)| {
+                let inserted = i128::try_from(t.len()).unwrap_or(i128::MAX);
+                let removed = i128::try_from(e.saturating_sub(*s)).unwrap_or(i128::MAX);
+                inserted - removed
+            })
+            .fold(0i128, i128::saturating_add);
+        let max_old_end_i128 = i128::try_from(max_old_end).unwrap_or(i128::MAX);
+        let min_start_i128 = i128::try_from(min_start).unwrap_or(i128::MAX);
+        let max_new_end = usize::try_from(
+            max_old_end_i128
+                .saturating_add(total_delta)
+                .max(min_start_i128),
+        )
+        .unwrap_or(usize::MAX);
+        let mut batch_byte_edit = SyntaxEdit {
+            start_byte: min_start,
+            old_end_byte: max_old_end,
+            new_end_byte: max_new_end,
+            start_position: byte_offset_to_ts_point(self.buffer.tree(), min_start),
+            old_end_position: byte_offset_to_ts_point(self.buffer.tree(), max_old_end),
+            new_end_position: Point::new(0, 0),
+        };
+
+        let mut snapshot = self.snapshot(batch_byte_edit);
+        if self
+            .buffer
+            .batch_edit(|tree| {
+                for (start, end, new_text, _) in &normalized {
+                    if end > start {
+                        tree.delete(*start, end - start);
+                    }
+                    if !new_text.is_empty() {
+                        tree.insert(new_text, *start);
+                    }
+                }
+            })
+            .is_err()
+        {
+            return ApplyEditsOutcome::NoOp;
+        }
+        batch_byte_edit.new_end_position = byte_offset_to_ts_point(self.buffer.tree(), max_new_end);
+        snapshot.edit.new_end_position = batch_byte_edit.new_end_position;
+        self.push_undo_state(snapshot);
+        self.redo_states.clear();
+
+        let new_total_lines = self.buffer.tree().get_line_feed_count() + 1;
+        let new_tree_len = self.buffer.tree().get_tree_len();
+
+        let (new_cursor, target_line) = match placement {
+            CursorPlacement::PreserveLineCol => {
+                let line = orig_line.min(new_total_lines.saturating_sub(1));
+                let line_start = self.buffer.tree().get_start_offset_of_a_line(line);
+                let mut line_text = String::new();
+                self.buffer.tree().get_line_text(line, &mut line_text);
+                let trimmed = line_text.trim_end_matches(&['\r', '\n'][..]);
+                let (prefix, _) = trimmed.unicode_truncate(orig_col);
+                let mut cursor = line_start + prefix.len();
+                if !matches!(self.mode, Mode::Insert)
+                    && cursor == line_start + trimmed.len()
+                    && !trimmed.is_empty()
+                {
+                    cursor =
+                        line_start + trimmed.floor_char_boundary(trimmed.len().saturating_sub(1));
+                }
+                (cursor.min(new_tree_len), line)
+            }
+            CursorPlacement::TrackByteOffset => {
+                let mut shift: i128 = 0;
+                let orig_cursor_i128 = i128::try_from(orig_cursor).unwrap_or(i128::MAX);
+                let mut cursor = orig_cursor;
+                for (start, end, new_text, _) in normalized.iter().rev() {
+                    if *end <= orig_cursor {
+                        let inserted = i128::try_from(new_text.len()).unwrap_or(i128::MAX);
+                        let removed =
+                            i128::try_from(end.saturating_sub(*start)).unwrap_or(i128::MAX);
+                        shift = shift.saturating_add(inserted - removed);
+                        cursor = usize::try_from(orig_cursor_i128.saturating_add(shift).max(0))
+                            .unwrap_or(usize::MAX);
+                    } else if *start < orig_cursor {
+                        let after_insert = i128::try_from(start.saturating_add(new_text.len()))
+                            .unwrap_or(i128::MAX);
+                        cursor = usize::try_from(after_insert.saturating_add(shift).max(0))
+                            .unwrap_or(usize::MAX);
+                        break;
+                    } else {
+                        break;
+                    }
+                }
+                let cursor = cursor.min(new_tree_len);
+                let (line, _) = self.buffer.tree().get_line_and_offset_at(cursor);
+                (cursor, line)
+            }
+        };
+
+        self.viewport.reanchor_preserving_top(
+            self.buffer.tree(),
+            orig_top_line,
+            target_line,
+            new_cursor,
+        );
+        self.reparse_syntax(batch_byte_edit);
+        ApplyEditsOutcome::Applied
+    }
+
+    /// Reverts the most recent edit, keeping undo/redo metadata, viewport, and
+    /// syntax tree in lockstep.
+    pub(super) fn undo(&mut self) -> Option<DocumentEditDelta> {
+        let previous = self.undo_states.pop_back()?;
+        let redo_snapshot = self.snapshot(previous.edit);
+        let undone = self
+            .buffer
+            .undo()
+            .expect("editor buffer must be modifiable");
+        self.push_redo_state(redo_snapshot);
+        if !undone {
+            // Preserve dirty state if UI undo history ever outlived tree history.
+            self.buffer.mark_dirty();
+        }
+        self.viewport.restore_top_and_cursor(
+            self.buffer.tree(),
+            previous.top_visible_line,
+            previous.index,
+        );
+        let inverse_edit = SyntaxEdit {
+            start_byte: previous.edit.start_byte,
+            old_end_byte: previous.edit.new_end_byte,
+            new_end_byte: previous.edit.old_end_byte,
+            start_position: previous.edit.start_position,
+            old_end_position: previous.edit.new_end_position,
+            new_end_position: previous.edit.old_end_position,
+        };
+        self.reparse_syntax(inverse_edit);
+        self.document_opened.then_some(DocumentEditDelta::Full)
+    }
+
+    /// Reapplies the most recently undone edit, keeping undo/redo metadata,
+    /// viewport, and syntax tree in lockstep.
+    pub(super) fn redo(&mut self) -> Option<DocumentEditDelta> {
+        let next = self.redo_states.pop_back()?;
+        let undo_snapshot = self.snapshot(next.edit);
+        let redone = self
+            .buffer
+            .redo()
+            .expect("editor buffer must be modifiable");
+        self.push_undo_state(undo_snapshot);
+        if !redone {
+            // Preserve dirty state if UI redo history ever outlived tree history.
+            self.buffer.mark_dirty();
+        }
+        self.viewport
+            .restore_top_and_cursor(self.buffer.tree(), next.top_visible_line, next.index);
+        self.reparse_syntax(next.edit);
+        self.document_opened.then_some(DocumentEditDelta::Full)
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(super) fn byte_offset_to_ts_point(&self, byte_offset: usize) -> Point {
+        byte_offset_to_ts_point(self.buffer.tree(), byte_offset)
+    }
+
+    #[cfg(test)]
+    pub(super) fn disable_syntax(&mut self) {
+        self.syntax = None;
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(super) fn syntax(&self) -> Option<&SyntaxHighlighter> {
+        self.syntax.as_ref()
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(super) fn undo_len(&self) -> usize {
+        self.undo_states.len()
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(super) fn redo_len(&self) -> usize {
+        self.redo_states.len()
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(super) fn last_undo_edit(&self) -> Option<SyntaxEdit> {
+        self.undo_states.back().map(|s| s.edit)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::view::LineType;
+
+    fn make_doc(path: &str, content: &str) -> EditorDocument {
+        EditorDocument::new(
+            Buffer::editable(path, content),
+            content,
+            40,
+            10,
+            false,
+            path.to_string(),
+        )
+    }
+
+    fn doc_text(doc: &EditorDocument) -> String {
+        let mut s = String::new();
+        doc.tree().get_text(&mut s);
+        s
+    }
 
     #[test]
     fn new_populates_render_lines_and_queried_count_immediately() {
@@ -179,5 +765,213 @@ mod tests {
         );
         assert!(!wrapped.viewport.render_lines().is_empty());
         assert_eq!(wrapped.viewport.no_of_hard_lines_queried(), 1);
+    }
+
+    #[test]
+    fn insert_delete_undo_redo_maintain_lockstep_and_deltas() {
+        let mut doc = make_doc("main.rs", "fn main() {}\n");
+        assert!(!doc.is_dirty());
+        assert_eq!(doc.undo_len(), 0);
+        assert_eq!(doc.redo_len(), 0);
+
+        // Closed document emits no LSP delta.
+        assert_eq!(doc.insert(0, "// hi\n"), None);
+        assert!(doc.is_dirty());
+        assert_eq!(doc.undo_len(), 1);
+        assert_eq!(doc.redo_len(), 0);
+        assert_eq!(doc_text(&doc), "// hi\nfn main() {}\n");
+        assert_eq!(doc.viewport.cursor_index(), 6);
+
+        // No-op insert/delete do not push undo entries.
+        assert_eq!(doc.insert(0, ""), None);
+        assert_eq!(doc.delete(0, 0), None);
+        assert_eq!(doc.delete(999, 5), None);
+        assert_eq!(doc.undo_len(), 1);
+
+        // Open document emits Incremental/Full deltas with UTF-16 positions.
+        doc.document_opened = true;
+        assert_eq!(
+            doc.insert(3, "🦀 "),
+            Some(DocumentEditDelta::Incremental {
+                start: LspPosition::new(0, 3),
+                end: LspPosition::new(0, 3),
+                text: "🦀 ".to_string(),
+            })
+        );
+        assert_eq!(doc_text(&doc), "// 🦀 hi\nfn main() {}\n");
+        assert_eq!(doc.undo_len(), 2);
+
+        // Deleting after surrogate pair computes UTF-16 end accurately.
+        let hi_offset = doc_text(&doc).find("hi").unwrap();
+        assert_eq!(
+            doc.delete(hi_offset, 2),
+            Some(DocumentEditDelta::Incremental {
+                start: LspPosition::new(0, 6),
+                end: LspPosition::new(0, 8),
+                text: String::new(),
+            })
+        );
+        assert_eq!(doc_text(&doc), "// 🦀 \nfn main() {}\n");
+        assert_eq!(doc.undo_len(), 3);
+
+        // Undo emits Full delta and pushes onto redo stack.
+        assert_eq!(doc.undo(), Some(DocumentEditDelta::Full));
+        assert_eq!(doc_text(&doc), "// 🦀 hi\nfn main() {}\n");
+        assert_eq!(doc.undo_len(), 2);
+        assert_eq!(doc.redo_len(), 1);
+
+        // Redo replays the delete and emits Full delta.
+        assert_eq!(doc.redo(), Some(DocumentEditDelta::Full));
+        assert_eq!(doc_text(&doc), "// 🦀 \nfn main() {}\n");
+        assert_eq!(doc.undo_len(), 3);
+        assert_eq!(doc.redo_len(), 0);
+
+        // New edit clears redo stack.
+        assert_eq!(doc.undo(), Some(DocumentEditDelta::Full));
+        assert_eq!(doc.redo_len(), 1);
+        doc.document_opened = false;
+        assert_eq!(doc.insert(0, "/*ok*/"), None);
+        assert_eq!(doc.redo_len(), 0);
+
+        // Undoing past empty stack returns None cleanly; undo keeps document dirty.
+        doc.mark_clean();
+        assert!(!doc.is_dirty());
+        assert_eq!(doc.undo(), None);
+        assert!(doc.is_dirty());
+        while doc.undo_len() > 0 {
+            doc.undo();
+        }
+        assert_eq!(doc.undo(), None);
+        assert_eq!(doc_text(&doc), "fn main() {}\n");
+        assert!(doc.is_dirty());
+    }
+
+    #[test]
+    fn apply_byte_edits_handles_overlap_noop_and_cursor_modes() {
+        let mut doc = make_doc("edit.rs", "alpha beta gamma\n");
+        doc.mode = Mode::Insert;
+        doc.viewport.set_cursor_index(10); // right after "beta"
+
+        // Empty and identical edits are NoOp.
+        assert_eq!(
+            doc.apply_byte_edits(vec![], CursorPlacement::TrackByteOffset),
+            ApplyEditsOutcome::NoOp
+        );
+        assert_eq!(
+            doc.apply_byte_edits(
+                vec![ByteEdit {
+                    start: 0,
+                    end: 5,
+                    new_text: "alpha".to_string(),
+                }],
+                CursorPlacement::TrackByteOffset,
+            ),
+            ApplyEditsOutcome::NoOp
+        );
+        assert_eq!(doc.undo_len(), 0);
+
+        // Overlapping edits are rejected without mutating text or undo history.
+        assert_eq!(
+            doc.apply_byte_edits(
+                vec![
+                    ByteEdit {
+                        start: 0,
+                        end: 5,
+                        new_text: "AAA".to_string(),
+                    },
+                    ByteEdit {
+                        start: 3,
+                        end: 8,
+                        new_text: "BBB".to_string(),
+                    },
+                ],
+                CursorPlacement::TrackByteOffset,
+            ),
+            ApplyEditsOutcome::OverlappingRejected
+        );
+        assert_eq!(doc_text(&doc), "alpha beta gamma\n");
+        assert_eq!(doc.undo_len(), 0);
+
+        // Same-position inserts preserve original input order and track cursor.
+        assert_eq!(
+            doc.apply_byte_edits(
+                vec![
+                    ByteEdit {
+                        start: 10,
+                        end: 10,
+                        new_text: "1".to_string(),
+                    },
+                    ByteEdit {
+                        start: 10,
+                        end: 10,
+                        new_text: "2".to_string(),
+                    },
+                ],
+                CursorPlacement::TrackByteOffset,
+            ),
+            ApplyEditsOutcome::Applied
+        );
+        assert_eq!(doc_text(&doc), "alpha beta12 gamma\n");
+        assert_eq!(doc.viewport.cursor_index(), 12);
+        assert_eq!(doc.undo_len(), 1);
+
+        // PreserveLineCol keeps line/column after earlier edit shifts byte offset.
+        doc.viewport.set_cursor_index(2);
+        let (vp, tree) = doc.viewport_and_tree_mut();
+        vp.compute_position_from_index_due_to_insertion(tree);
+        assert_eq!(doc.viewport.line_column(), 2);
+        assert_eq!(
+            doc.apply_byte_edits(
+                vec![ByteEdit {
+                    start: 0,
+                    end: 5,
+                    new_text: "ALPHABET".to_string(),
+                }],
+                CursorPlacement::PreserveLineCol,
+            ),
+            ApplyEditsOutcome::Applied
+        );
+        assert_eq!(doc_text(&doc), "ALPHABET beta12 gamma\n");
+        assert_eq!(doc.viewport.line_column(), 2);
+        assert_eq!(doc.viewport.cursor_index(), 2);
+    }
+
+    #[test]
+    fn syntax_reparse_and_highlight_cache_update_on_edit() {
+        let mut doc = make_doc("highlight.rs", "fn main() { let x = 1; }\n");
+        let range = doc.query_range(doc.visible_start_byte());
+        let first = doc.highlight_visible(range.clone()).expect("rust syntax");
+        let second = doc.highlight_visible(range).expect("rust syntax");
+        assert!(Rc::ptr_eq(&first, &second));
+
+        doc.insert(0, "// comment\n");
+        let after_range = doc.query_range(doc.visible_start_byte());
+        let after = doc.highlight_visible(after_range).expect("rust syntax");
+        assert!(!Rc::ptr_eq(&first, &after));
+
+        // Cursor inside comment is detected accurately after incremental reparse.
+        doc.viewport.set_cursor_index(5);
+        assert!(doc.is_cursor_in_comment_or_string());
+        let fn_pos = doc_text(&doc).find("main").unwrap();
+        doc.viewport.set_cursor_index(fn_pos);
+        assert!(!doc.is_cursor_in_comment_or_string());
+    }
+
+    #[test]
+    fn undo_history_is_capped_at_max_undo_history() {
+        let mut doc = make_doc("cap.txt", "");
+        let edit = SyntaxEdit {
+            start_byte: 0,
+            old_end_byte: 0,
+            new_end_byte: 1,
+            start_position: Point::new(0, 0),
+            old_end_position: Point::new(0, 0),
+            new_end_position: Point::new(0, 1),
+        };
+        for _ in 0..MAX_UNDO_HISTORY + 5 {
+            let state = doc.snapshot(edit);
+            doc.push_undo_state(state);
+        }
+        assert_eq!(doc.undo_len(), MAX_UNDO_HISTORY);
     }
 }

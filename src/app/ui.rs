@@ -341,7 +341,7 @@ impl App {
         if self.documents.is_empty() {
             return Self::gutter_width_for_line_count(1);
         }
-        let line_count = self.active_buffer().tree().get_line_feed_count() + 1;
+        let line_count = self.active_document().tree().get_line_feed_count() + 1;
         Self::gutter_width_for_line_count(line_count)
     }
 
@@ -504,7 +504,7 @@ impl App {
 
         let completion_doc_rect = if self.completion_popup_visible() {
             let anchor = self.completion_anchor(layout.text);
-            let file = &mut self.documents[self.active_document].file;
+            let file = &mut self.documents[self.active_document];
             file.completion
                 .prepare_frame(&mut file.doc_lines_cache, area, anchor)
         } else {
@@ -615,7 +615,7 @@ impl App {
             };
             let prefix = self.identifier_prefix_at_cursor();
             let anchor = self.completion_anchor(layout.text);
-            self.active_file().completion.draw(
+            self.active_document().completion.draw(
                 frame,
                 area,
                 anchor,
@@ -626,14 +626,14 @@ impl App {
         }
 
         if matches!(self.active_document().mode, Mode::Normal | Mode::Visual)
-            && self.active_file().code_actions.is_active()
+            && self.active_document().code_actions.is_active()
         {
             let progress_summary = self
-                .active_file()
+                .active_document()
                 .code_actions
                 .pending_kind()
                 .and_then(|_| self.lsp_progress.first().map(Self::format_progress_item));
-            self.active_file()
+            self.active_document()
                 .code_actions
                 .draw(frame, area, progress_summary.as_deref());
         }
@@ -724,7 +724,7 @@ impl App {
         let show_active = !self.explorer.open;
         let number_width = (gutter_rect.width as usize).saturating_sub(1);
         let mut line_number_display = viewport.top_visible_line().hard_line_info.hard_line_no + 1;
-        let has_diagnostics = !self.active_file().diagnostics.is_empty();
+        let has_diagnostics = !self.active_document().diagnostics.is_empty();
 
         let base_text_style = Style::default().fg(theme::TEXT).bg(theme::BG);
         let gutter_bg_style = Style::default().bg(theme::BG_GUTTER);
@@ -766,7 +766,7 @@ impl App {
                 };
                 let diag_style = if has_diagnostics {
                     let line_u32 = u32::try_from(line_number_display - 1).unwrap_or(u32::MAX);
-                    self.active_file()
+                    self.active_document()
                         .diagnostics
                         .line_severity(line_u32)
                         .map(|sev| {
@@ -975,7 +975,7 @@ impl App {
         spans.extend(self.tab_bar_spans());
         let left_width: usize = spans.iter().map(|s| fast_str_width(&s.content)).sum();
 
-        let lang = Self::language_label(&self.active_file().file_path);
+        let lang = Self::language_label(&self.active_document().file_path);
         let tab_count = self.documents.len();
         let right = vec![
             Span::styled(
@@ -1012,7 +1012,7 @@ impl App {
             "  ",
             Style::default().bg(theme::BG_BREADCRUMB),
         )];
-        let file_path = &self.active_file().file_path;
+        let file_path = &self.active_document().file_path;
         if file_path.is_empty() {
             crumbs.push(Span::styled(
                 "untitled",
@@ -1158,13 +1158,13 @@ impl App {
             ),
             Span::styled("  ", Style::default().bg(theme::BG_HEADER)),
         ];
-        let file_name: &str = if self.active_file().file_path.is_empty() {
+        let file_name: &str = if self.active_document().file_path.is_empty() {
             "untitled"
         } else {
-            Path::new(&self.active_file().file_path)
+            Path::new(&self.active_document().file_path)
                 .file_name()
                 .and_then(|n| n.to_str())
-                .unwrap_or(&self.active_file().file_path)
+                .unwrap_or(&self.active_document().file_path)
         };
         left.push(Span::styled(
             file_name,
@@ -1183,7 +1183,7 @@ impl App {
             ));
         }
 
-        let (errors, warnings) = self.active_file().diagnostics.counts();
+        let (errors, warnings) = self.active_document().diagnostics.counts();
         let mut right = Vec::new();
         if errors > 0 {
             right.push(Span::styled(
@@ -1225,7 +1225,10 @@ impl App {
             Style::default().fg(theme::BORDER).bg(theme::BG_HEADER),
         ));
         right.push(Span::styled(
-            format!("{}  ", Self::language_label(&self.active_file().file_path)),
+            format!(
+                "{}  ",
+                Self::language_label(&self.active_document().file_path)
+            ),
             Style::default().fg(theme::CYAN).bg(theme::BG_HEADER),
         ));
 
@@ -1333,9 +1336,9 @@ impl App {
                 "(h/j/k/l/w/b) move / (gg/G) ends / (v/y) visual-yank / (/) search / (f/t/{/}) / (q/Esc) close",
                 theme::CYAN,
             ),
-            FocusTarget::CodeActions => self.active_file().code_actions.footer_hint(),
+            FocusTarget::CodeActions => self.active_document().code_actions.footer_hint(),
             FocusTarget::CompletionDocs | FocusTarget::CompletionList => {
-                self.active_file().completion.footer_hint()
+                self.active_document().completion.footer_hint()
             }
             FocusTarget::ModeExiting => ("(y) save & quit / (n/q) quit", theme::RED),
             FocusTarget::Editor => match self.active_document().mode {
@@ -1503,7 +1506,7 @@ impl App {
     fn completion_popup_visible(&self) -> bool {
         matches!(self.active_document().mode, Mode::Insert)
             && !self.explorer.open
-            && self.active_file().completion.popup_visible()
+            && self.active_document().completion.popup_visible()
     }
 
     pub(super) fn draw_hover_popup(&self, frame: &mut Frame, area: Rect, cursor: CursorVisibility) {
@@ -1586,14 +1589,14 @@ impl App {
     pub(super) fn tab_bar_spans(&self) -> Vec<Span<'static>> {
         let mut spans = Vec::new();
         for (idx, doc) in self.documents.iter().enumerate() {
-            let name = if doc.file.file_path.is_empty() {
+            let name = if doc.file_path.is_empty() {
                 "untitled".to_string()
             } else {
-                Path::new(&doc.file.file_path)
+                Path::new(&doc.file_path)
                     .file_name()
                     .and_then(|n| n.to_str())
                     .map(|s| s.to_string())
-                    .unwrap_or_else(|| doc.file.file_path.clone())
+                    .unwrap_or_else(|| doc.file_path.clone())
             };
             let (truncated, _) = name.unicode_truncate(22);
             let name = if truncated.len() < name.len() {
@@ -1647,7 +1650,7 @@ impl App {
         &mut self,
         doc: &Documentation,
     ) -> Rc<crate::text::ReadOnlyText> {
-        formatted_doc_text_cached_in(&mut self.active_file_mut().doc_lines_cache, doc)
+        formatted_doc_text_cached_in(&mut self.active_document_mut().doc_lines_cache, doc)
     }
     pub(super) fn draw_show_message_popup(
         &self,
@@ -1769,7 +1772,7 @@ impl App {
     }
     pub(super) fn diagnostic_at_cursor_or_line(&self) -> Option<&Diagnostic> {
         let cursor_pos = self.byte_offset_to_lsp_position(self.active_viewport().cursor_index());
-        self.active_file().diagnostics.at_position(cursor_pos)
+        self.active_document().diagnostics.at_position(cursor_pos)
     }
     pub(super) fn sanitize_single_line(text: &str) -> String {
         let first = text
@@ -1815,7 +1818,7 @@ impl App {
         if self.documents.is_empty() {
             return false;
         }
-        self.active_file().lsp_status_message.is_none()
+        self.active_document().lsp_status_message.is_none()
             && self.lsp_progress.is_empty()
             && self.diagnostic_at_cursor_or_line().is_none()
     }
@@ -1837,7 +1840,7 @@ impl App {
     }
     pub(super) fn build_logs_footer(&self) -> Line<'_> {
         let mut spans = Vec::with_capacity(6);
-        let (errors, warnings) = self.active_file().diagnostics.counts();
+        let (errors, warnings) = self.active_document().diagnostics.counts();
         if errors > 0 || warnings > 0 {
             if errors > 0 {
                 spans.push(Span::styled(
@@ -1858,7 +1861,7 @@ impl App {
             }
         }
 
-        if let Some((ref msg, severity)) = self.active_file().lsp_status_message {
+        if let Some((ref msg, severity)) = self.active_document().lsp_status_message {
             if !spans.is_empty() {
                 spans.push(Span::raw(" | "));
             }
@@ -1930,7 +1933,9 @@ impl App {
             };
             let single_line_log = Self::sanitize_single_line(&log.message);
             spans.push(Span::styled(single_line_log, Style::default().fg(color)));
-        } else if spans.is_empty() && Language::from_path(&self.active_file().file_path).is_some() {
+        } else if spans.is_empty()
+            && Language::from_path(&self.active_document().file_path).is_some()
+        {
             spans.push(Span::styled(
                 "LSP starting...",
                 Style::default().fg(theme::YELLOW),
@@ -1955,14 +1960,14 @@ impl App {
             }
         }
         let query_range = self.active_document().query_range(visible_start);
-        if let Some(ref syntax) = self.active_file().syntax {
-            layers.push_shared(syntax.highlight_range(self.active_buffer().text(), query_range));
+        if let Some(layer) = self.active_document().highlight_visible(query_range) {
+            layers.push_shared(layer);
         }
-        if !self.active_file().diagnostics.is_empty() {
+        if !self.active_document().diagnostics.is_empty() {
             let diagnostics: Vec<(Color, Range<usize>)> = self
-                .active_file()
+                .active_document()
                 .diagnostics
-                .visible_ranges(visible_start, visible_end, self.active_buffer().tree())
+                .visible_ranges(visible_start, visible_end, self.active_document().tree())
                 .into_iter()
                 .map(|(severity, range)| (diagnostics::severity_color(severity), range))
                 .collect();
@@ -2017,7 +2022,7 @@ mod tests {
     fn draw_confirm_dialog_small_terminal_does_not_overflow_and_pluralizes_multi_dirty_tabs() {
         let mut app = ui_test_app("first\n", 80, 24);
         // Dirty tab 1
-        app.active_buffer_mut().insert_text(0, "x").unwrap();
+        app.active_document_mut().insert(0, "x");
         // Add a second dirty tab
         let mut buf2 = crate::buffer::Buffer::editable("src/other.rs".to_string(), "second\n");
         buf2.insert_text(0, "y").unwrap();
@@ -2113,7 +2118,7 @@ mod tests {
 
         // 1. Top bar server info + completion popup items
         app.active_document_mut().mode = Mode::Insert;
-        app.active_file_mut()
+        app.active_document_mut()
             .completion
             .open_for_test(vec![CompletionItem {
                 label: "foo\x1b[31m_bar\x1b[0m\nbad".to_string(),
@@ -2136,10 +2141,10 @@ mod tests {
         assert!(!comp_text.contains("bad"));
 
         // 2. Code actions popup
-        app.active_file_mut().completion.clear();
+        app.active_document_mut().completion.clear();
         app.active_document_mut().mode = Mode::Normal;
-        app.active_file_mut().code_actions.begin_fetch(0);
-        app.active_file_mut().code_actions.on_actions_received(
+        app.active_document_mut().code_actions.begin_fetch(0);
+        app.active_document_mut().code_actions.on_actions_received(
             vec![CodeActionResponse::CodeAction(CodeAction {
                 title: "Import\t\x1b[33mfoo\x1b[0m\nsecond".to_string(),
                 kind: Some(gen_lsp_types::CodeActionKind::Custom(
@@ -2164,7 +2169,7 @@ mod tests {
         assert!(!ca_text.contains("line2"));
 
         // 3. Show message request action titles
-        app.active_file_mut().code_actions.close();
+        app.active_document_mut().code_actions.close();
         app.show_message_request = Some(ShowMessageRequestState {
             id: RequestId::from(2),
             message: "Choose\x1b[31m action\x1b[0m".to_string(),
@@ -2318,7 +2323,7 @@ mod tests {
         let mut app = ui_test_app("fn main() {\n    println!();\n}\n", 80, 24);
         app.active_document_mut().mode = Mode::Insert;
         app.active_viewport_mut().set_row_column_for_test(50, 200);
-        app.active_file_mut()
+        app.active_document_mut()
             .completion
             .open_for_test(vec![CompletionItem {
                 label: "println!".to_string(),
@@ -2336,7 +2341,7 @@ mod tests {
         small
             .draw(|frame| {
                 let area = frame.area();
-                app.active_file().completion.draw(
+                app.active_document().completion.draw(
                     frame,
                     area,
                     CompletionAnchor {
@@ -2447,16 +2452,18 @@ mod tests {
     fn zero_width_diagnostic_spans_full_multibyte_utf8_character() {
         for (content, expected_len) in [("漢abc\n", "漢".len()), ("😀x\n", "😀".len())] {
             let mut app = ui_test_app(content, 40, 10);
-            app.active_file_mut().diagnostics.replace(vec![Diagnostic {
-                range: LspRange::new(LspPosition::new(0, 0), LspPosition::new(0, 0)),
-                severity: Some(DiagnosticSeverity::Error),
-                message: gen_lsp_types::Message::String("zero-width".to_string()),
-                ..Default::default()
-            }]);
-            let ranges = app.active_file().diagnostics.visible_ranges(
+            app.active_document_mut()
+                .diagnostics
+                .replace(vec![Diagnostic {
+                    range: LspRange::new(LspPosition::new(0, 0), LspPosition::new(0, 0)),
+                    severity: Some(DiagnosticSeverity::Error),
+                    message: gen_lsp_types::Message::String("zero-width".to_string()),
+                    ..Default::default()
+                }]);
+            let ranges = app.active_document().diagnostics.visible_ranges(
                 0,
                 content.len(),
-                app.active_buffer().tree(),
+                app.active_document().tree(),
             );
             assert_eq!(
                 ranges,
@@ -2565,7 +2572,7 @@ mod tests {
         assert!(hint_row(&app).contains("/ hidden"));
 
         // Overlays with higher precedence MUST NOT be overridden by hidden search_input.
-        app.active_file_mut().code_actions.begin_fetch(0);
+        app.active_document_mut().code_actions.begin_fetch(0);
         let ca_hint = hint_row(&app);
         assert!(ca_hint.contains("(Esc) cancel"), "got: {ca_hint}");
         assert!(!ca_hint.contains("hidden"), "got: {ca_hint}");
@@ -2609,19 +2616,21 @@ mod tests {
         app.show_message_request = None;
         app.active_document_mut().help_popup = None;
         app.active_document_mut().hover_popup = None;
-        app.active_file_mut().code_actions.close();
+        app.active_document_mut().code_actions.close();
         app.active_document_mut().search_input = None;
         app.active_document_mut().mode = Mode::Insert;
-        app.active_file_mut().completion.open_configured_for_test(
-            vec![CompletionItem {
-                label: "foo".to_string(),
-                ..Default::default()
-            }],
-            0,
-            false,
-            true,
-            dummy_pane(),
-        );
+        app.active_document_mut()
+            .completion
+            .open_configured_for_test(
+                vec![CompletionItem {
+                    label: "foo".to_string(),
+                    ..Default::default()
+                }],
+                0,
+                false,
+                true,
+                dummy_pane(),
+            );
         let docs_hint = hint_row(&app);
         assert!(docs_hint.contains("(F2/Esc) list"), "got: {docs_hint}");
     }
