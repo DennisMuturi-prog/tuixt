@@ -565,6 +565,7 @@ pub fn help_read_only_text() -> ReadOnlyText {
         ("0 ^ $", "line start / first non-blank / line end"),
         ("gg / G", "document start / end"),
         ("{ }", "previous / next paragraph"),
+        ("C-o / C-i (Tab)", "jump back / forward in jump list"),
         ("f c / t c", "find / till character on the line"),
         ("/ ? n N", "search, then repeat forward / backward"),
         ("PgUp/PgDn, C-d/C-u", "page and half-page motions"),

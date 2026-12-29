@@ -3,7 +3,7 @@ use std::{io, ops::Range, path::Path};
 use gen_lsp_types::{CompletionItemTextEdit, CompletionTriggerKind};
 
 use super::{input::has_ctrl_or_alt, *};
-use crate::text::SearchDirection;
+use crate::{piece_tree::PieceTree, text::SearchDirection};
 
 /// Maximum visible rows in completion and code-action popups.
 pub(super) const POPUP_MAX_VISIBLE: usize = 10;
@@ -43,6 +43,39 @@ const fn matching_pair_str(ch: char) -> Option<&'static str> {
         '{' => Some("{}"),
         '"' => Some("\"\""),
         _ => None,
+    }
+}
+
+fn is_jump_motion(motion: Motion) -> bool {
+    matches!(
+        motion,
+        Motion::DocumentStart(_)
+            | Motion::DocumentEnd(_)
+            | Motion::ParagraphForward
+            | Motion::ParagraphBackward
+    )
+}
+
+fn resolve_jump_offset(tree: &PieceTree, line: usize, byte_col: usize) -> usize {
+    if tree.get_tree_len() == 0 {
+        return 0;
+    }
+    let clamped_line = line.min(tree.get_line_feed_count());
+    let line_start = tree.get_start_offset_of_a_line(clamped_line);
+    let mut line_text = String::new();
+    tree.get_line_text(clamped_line, &mut line_text);
+    let content = line_text.trim_end_matches(['\r', '\n']);
+    if content.is_empty() {
+        return line_start;
+    }
+    if byte_col >= content.len() {
+        line_start
+            + content
+                .graphemes(true)
+                .next_back()
+                .map_or(0, |g| content.len() - g.len())
+    } else {
+        line_start + content.floor_char_boundary(byte_col)
     }
 }
 
@@ -178,11 +211,84 @@ impl App {
         }
     }
 
+    pub(super) fn current_jump_entry(&self) -> JumpEntry {
+        let doc = self.active_document();
+        let offset = doc.viewport.cursor_index().min(doc.tree().get_tree_len());
+        let (line, line_start) = doc.tree().get_line_and_offset_at(offset);
+        JumpEntry {
+            buffer_id: doc.id(),
+            file_path: doc.file_path.clone(),
+            line,
+            byte_col: offset.saturating_sub(line_start),
+        }
+    }
+
+    pub(super) fn record_jump_origin(&mut self, entry: JumpEntry) {
+        if let Some(ws) = self.editor_mut() {
+            ws.jumplist_mut().record(entry);
+        }
+    }
+
+    pub(super) fn step_jumplist(&mut self, direction: JumpDirection, count: usize) {
+        if self.editor().is_none() {
+            return;
+        }
+        let current = self.current_jump_entry();
+        let Some(mut step) = self
+            .editor_mut()
+            .and_then(|ws| ws.jumplist_mut().begin_step(direction, count, current))
+        else {
+            return;
+        };
+        loop {
+            let Some(entry) = self
+                .editor_mut()
+                .and_then(|ws| ws.jumplist_mut().entry(step.target_idx()).cloned())
+            else {
+                if let Some(ws) = self.editor_mut() {
+                    ws.jumplist_mut().abort_step(step);
+                }
+                return;
+            };
+            let open_idx = self.editor().and_then(|ws| {
+                ws.documents()
+                    .iter()
+                    .position(|doc| doc.id() == entry.buffer_id)
+            });
+            if let Some(idx) = open_idx {
+                self.switch_tab(idx);
+                let doc = self.active_document_mut();
+                let (viewport, tree) = doc.viewport_and_tree_mut();
+                let offset = resolve_jump_offset(tree, entry.line, entry.byte_col);
+                viewport.jump_to_byte_offset(tree, offset);
+                viewport.clamp_normal_cursor(tree);
+                if let Some(ws) = self.editor_mut() {
+                    ws.jumplist_mut().commit_step(step);
+                }
+                return;
+            }
+            let Some(ws) = self.editor_mut() else {
+                return;
+            };
+            if !ws.jumplist_mut().discard_dead_and_advance(&mut step) {
+                ws.jumplist_mut().abort_step(step);
+                return;
+            }
+        }
+    }
+
     pub(super) fn apply_editor_motion(&mut self, motion: Motion, count: usize) {
+        let origin = is_jump_motion(motion).then(|| self.current_jump_entry());
+        let before = self.active_viewport().cursor_index();
         let doc = self.active_document_mut();
         let mode = doc.cursor_mode();
         let (viewport, tree) = doc.viewport_and_tree_mut();
         viewport.apply_motion(tree, motion, count, mode);
+        if let Some(origin) = origin
+            && self.active_viewport().cursor_index() != before
+        {
+            self.record_jump_origin(origin);
+        }
     }
 
     #[cfg(test)]
@@ -621,6 +727,14 @@ impl App {
             }
             EditorInputAction::GotoLine { count } => {
                 self.apply_editor_motion(Motion::DocumentStart(count), 1);
+                None
+            }
+            EditorInputAction::JumpBack(count) => {
+                self.step_jumplist(JumpDirection::Backward, count);
+                None
+            }
+            EditorInputAction::JumpForward(count) => {
+                self.step_jumplist(JumpDirection::Forward, count);
                 None
             }
             EditorInputAction::Normal(action) => Some(action),

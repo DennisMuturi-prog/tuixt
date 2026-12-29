@@ -41,6 +41,7 @@ use document::{ApplyEditsOutcome, ByteEdit, CursorPlacement, DocumentEditDelta, 
 use explorer::FileExplorer;
 use init_screen::InitScreenState;
 use input::{EditorInputAction, EditorInputParser, OperatorContext};
+use jumplist::{JumpDirection, JumpEntry, JumpList};
 pub use layout::{EDITOR_CHROME_ROWS, MIN_TERMINAL_SIZE};
 use layout::{EditorLayout, ExplorerVisibility, INIT_MIN_CONTENT_WIDTH, explorer_width_for};
 use lsp_coordinator::{LspCoordinator, LspEventOutcome, SessionTransition};
@@ -104,6 +105,7 @@ struct EditorWorkspace {
     documents: Vec<EditorDocument>, // invariant: !documents.is_empty()
     active: usize,                  // invariant: active < documents.len()
     close_tab_confirm: bool,
+    jumplist: JumpList,
 }
 
 impl fmt::Debug for EditorWorkspace {
@@ -122,6 +124,7 @@ impl EditorWorkspace {
             documents: vec![doc],
             active: 0,
             close_tab_confirm: false,
+            jumplist: JumpList::new(),
         }
     }
 
@@ -155,6 +158,10 @@ impl EditorWorkspace {
 
     fn set_close_tab_confirm(&mut self, value: bool) {
         self.close_tab_confirm = value;
+    }
+
+    fn jumplist_mut(&mut self) -> &mut JumpList {
+        &mut self.jumplist
     }
 
     fn push_and_activate(&mut self, doc: EditorDocument) {
@@ -892,6 +899,7 @@ mod editing;
 mod explorer;
 mod init_screen;
 mod input;
+mod jumplist;
 mod layout;
 mod lsp_client;
 mod lsp_coordinator;

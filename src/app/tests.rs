@@ -2895,3 +2895,384 @@ fn visual_mode_o_swaps_selection_ends() {
     assert_eq!(app.active_viewport().visual_anchor(), Some(2));
     assert_eq!(app.visual_selection_range(), Some(1..3));
 }
+
+fn press_key_mod(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
+    app.handle_key_event(KeyEvent::new(code, modifiers));
+}
+
+fn press_ctrl_o(app: &mut App) {
+    press_key_mod(app, KeyCode::Char('o'), KeyModifiers::CONTROL);
+}
+
+fn press_ctrl_i(app: &mut App) {
+    press_key_mod(app, KeyCode::Char('i'), KeyModifiers::CONTROL);
+}
+
+fn press_digits(app: &mut App, n: usize) {
+    for ch in n.to_string().chars() {
+        press_key(app, KeyCode::Char(ch));
+    }
+}
+
+fn make_numbered_lines(count: usize) -> String {
+    (0..count)
+        .map(|i| format!("line_{i:03} content"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn jumplist_line_and_paragraph_motions_round_trip_with_head_save_and_tab() {
+    let text = [
+        "para one line 0",
+        "para one line 1",
+        "",
+        "para two line 3",
+        "para two line 4",
+        "",
+        "para three line 6",
+        "para three line 7",
+    ]
+    .join("\n");
+    let mut app = make_test_app(&text);
+
+    // Jump to line 5 (4 + 1 -> 5gg -> hard line 4) from line 0 col 3.
+    press_digits(&mut app, 3);
+    press_key(&mut app, KeyCode::Char('l'));
+    assert_eq!(app.active_document().current_hard_line(), 0);
+    let start_offset = app.active_viewport().cursor_index();
+    assert_eq!(start_offset, 3);
+
+    press_digits(&mut app, 5);
+    press_key(&mut app, KeyCode::Char('g'));
+    press_key(&mut app, KeyCode::Char('g'));
+    assert_eq!(app.active_document().current_hard_line(), 4);
+
+    // Paragraph forward (`}`) -> blank line 5, then `G` -> line 7.
+    press_key(&mut app, KeyCode::Char('}'));
+    assert_eq!(app.active_document().current_hard_line(), 5);
+    press_key(&mut app, KeyCode::Char('G'));
+    assert_eq!(app.active_document().current_hard_line(), 7);
+
+    // Move locally right before first Ctrl-o; head position must be preserved.
+    press_digits(&mut app, 4);
+    press_key(&mut app, KeyCode::Char('l'));
+    let head_offset = app.active_viewport().cursor_index();
+    assert_eq!(app.active_document().current_hard_line(), 7);
+
+    // Walk backward with Ctrl-o.
+    press_ctrl_o(&mut app);
+    assert_eq!(app.active_document().current_hard_line(), 5);
+    press_ctrl_o(&mut app);
+    assert_eq!(app.active_document().current_hard_line(), 4);
+    press_ctrl_o(&mut app);
+    assert_eq!(app.active_viewport().cursor_index(), start_offset);
+
+    // Walk forward alternating Ctrl-i and plain Tab back to saved head.
+    press_ctrl_i(&mut app);
+    assert_eq!(app.active_document().current_hard_line(), 4);
+    press_key(&mut app, KeyCode::Tab);
+    assert_eq!(app.active_document().current_hard_line(), 5);
+    press_ctrl_i(&mut app);
+    assert_eq!(app.active_viewport().cursor_index(), head_offset);
+
+    // Also verify `{` and `{n}G` and `gg` record origins.
+    press_digits(&mut app, 2);
+    press_key(&mut app, KeyCode::Char('G'));
+    assert_eq!(app.active_document().current_hard_line(), 1);
+    press_key(&mut app, KeyCode::Char('{'));
+    assert_eq!(app.active_document().current_hard_line(), 0);
+    press_ctrl_o(&mut app);
+    assert_eq!(app.active_document().current_hard_line(), 1);
+    press_ctrl_o(&mut app);
+    assert_eq!(app.active_viewport().cursor_index(), head_offset);
+}
+
+#[test]
+fn jumplist_stack_truncates_forward_history_and_supports_counts_and_boundaries() {
+    let mut app = make_test_app(&make_numbered_lines(30));
+
+    // Empty jumplist: Ctrl-o and Ctrl-i / Tab are clean no-ops.
+    let initial = app.active_viewport().cursor_index();
+    press_ctrl_o(&mut app);
+    assert_eq!(app.active_viewport().cursor_index(), initial);
+    press_ctrl_i(&mut app);
+    assert_eq!(app.active_viewport().cursor_index(), initial);
+    press_key(&mut app, KeyCode::Tab);
+    assert_eq!(app.active_viewport().cursor_index(), initial);
+
+    // Build history: 0 -> 4 -> 9 -> 14 -> 19 -> 24.
+    for one_based in [5, 10, 15, 20, 25] {
+        press_digits(&mut app, one_based);
+        press_key(&mut app, KeyCode::Char('g'));
+        press_key(&mut app, KeyCode::Char('g'));
+    }
+    assert_eq!(app.active_document().current_hard_line(), 24);
+
+    // 3<C-o> lands on line 9 (24 -> 19 -> 14 -> 9).
+    press_digits(&mut app, 3);
+    press_ctrl_o(&mut app);
+    assert_eq!(app.active_document().current_hard_line(), 9);
+
+    // 2<C-i> lands on line 19 (9 -> 14 -> 19).
+    press_digits(&mut app, 2);
+    press_ctrl_i(&mut app);
+    assert_eq!(app.active_document().current_hard_line(), 19);
+
+    // 2<Tab> clamps at newest (24).
+    press_digits(&mut app, 2);
+    press_key(&mut app, KeyCode::Tab);
+    assert_eq!(app.active_document().current_hard_line(), 24);
+
+    // Ctrl-i at newest is a no-op.
+    press_ctrl_i(&mut app);
+    assert_eq!(app.active_document().current_hard_line(), 24);
+
+    // Large count clamps at oldest (0).
+    press_digits(&mut app, 99);
+    press_ctrl_o(&mut app);
+    assert_eq!(app.active_document().current_hard_line(), 0);
+    press_ctrl_o(&mut app);
+    assert_eq!(app.active_document().current_hard_line(), 0);
+
+    // Step forward twice (line 9), then make a new jump (line 28) -> truncates forward history.
+    press_digits(&mut app, 2);
+    press_ctrl_i(&mut app);
+    assert_eq!(app.active_document().current_hard_line(), 9);
+
+    press_digits(&mut app, 29);
+    press_key(&mut app, KeyCode::Char('G'));
+    assert_eq!(app.active_document().current_hard_line(), 28);
+
+    // Forward is now empty.
+    press_ctrl_i(&mut app);
+    assert_eq!(app.active_document().current_hard_line(), 28);
+
+    // Stepping back returns to 9 -> 4 -> 0.
+    press_ctrl_o(&mut app);
+    assert_eq!(app.active_document().current_hard_line(), 9);
+    press_ctrl_o(&mut app);
+    assert_eq!(app.active_document().current_hard_line(), 4);
+    press_ctrl_o(&mut app);
+    assert_eq!(app.active_document().current_hard_line(), 0);
+}
+
+#[test]
+fn jumplist_deduplicates_consecutive_same_line_and_caps_at_100_entries() {
+    let mut app = make_test_app(&make_numbered_lines(120));
+
+    // Jump from line 0 -> 5, move locally to col 4 on line 5, jump -> 10,
+    // move locally back to line 5 col 7, wait: that's non-consecutive.
+    // Test consecutive same-line dedupe: line 0 -> 5 (move to col 4) -> 10.
+    // Then press Ctrl-o to line 5, Ctrl-o to line 0.
+    press_digits(&mut app, 6);
+    press_key(&mut app, KeyCode::Char('g'));
+    press_key(&mut app, KeyCode::Char('g'));
+    press_digits(&mut app, 4);
+    press_key(&mut app, KeyCode::Char('l'));
+    press_digits(&mut app, 11);
+    press_key(&mut app, KeyCode::Char('g'));
+    press_key(&mut app, KeyCode::Char('g'));
+    // Go back to line 5 (still col 4), step back to 0 (no duplicate on line 5).
+    press_ctrl_o(&mut app);
+    assert_eq!(app.active_document().current_hard_line(), 5);
+    assert_eq!(app.active_viewport().line_column(), 4);
+    // While at line 5, move to col 2 and jump to line 15 -> updates line 5 in place.
+    press_key(&mut app, KeyCode::Char('0'));
+    press_digits(&mut app, 2);
+    press_key(&mut app, KeyCode::Char('l'));
+    press_digits(&mut app, 16);
+    press_key(&mut app, KeyCode::Char('g'));
+    press_key(&mut app, KeyCode::Char('g'));
+    press_ctrl_o(&mut app);
+    assert_eq!(app.active_document().current_hard_line(), 5);
+    assert_eq!(app.active_viewport().line_column(), 2);
+    press_ctrl_o(&mut app);
+    assert_eq!(app.active_document().current_hard_line(), 0);
+
+    // Capacity cap: 105 distinct line jumps keep the 100 most recent entries.
+    let mut cap_app = make_test_app(&make_numbered_lines(120));
+    for one_based in 2..=106 {
+        press_digits(&mut cap_app, one_based);
+        press_key(&mut cap_app, KeyCode::Char('g'));
+        press_key(&mut cap_app, KeyCode::Char('g'));
+    }
+    assert_eq!(cap_app.active_document().current_hard_line(), 105);
+
+    // Pressing Ctrl-o saves head (line 105) — evicting line 0 — so max backward depth is 99 steps.
+    press_digits(&mut cap_app, 200);
+    press_ctrl_o(&mut cap_app);
+    // Recorded origins were lines 0..=104 (105 entries); saving head 105 drops oldest entries
+    // so only 100 entries exist total (lines 6..=105).
+    assert_eq!(cap_app.active_document().current_hard_line(), 6);
+}
+
+#[test]
+fn jumplist_excludes_local_motions_and_noop_jumps() {
+    let text = "alpha beta gamma delta\nsecond line here\nthird line here\nfourth line";
+    let mut app = make_test_app(text);
+
+    // No-op `gg` at line 0 col 0 does not record anything.
+    press_key(&mut app, KeyCode::Char('g'));
+    press_key(&mut app, KeyCode::Char('g'));
+
+    // Local motions do not record anything.
+    for code in [
+        KeyCode::Char('l'),
+        KeyCode::Char('h'),
+        KeyCode::Char('w'),
+        KeyCode::Char('b'),
+        KeyCode::Char('e'),
+        KeyCode::Char('W'),
+        KeyCode::Char('B'),
+        KeyCode::Char('E'),
+        KeyCode::Char('$'),
+        KeyCode::Char('^'),
+        KeyCode::Char('0'),
+        KeyCode::Char('j'),
+        KeyCode::Char('k'),
+    ] {
+        press_key(&mut app, code);
+    }
+    // f/t find motions.
+    press_key(&mut app, KeyCode::Char('f'));
+    press_key(&mut app, KeyCode::Char('b'));
+    press_key(&mut app, KeyCode::Char('t'));
+    press_key(&mut app, KeyCode::Char('d'));
+    // Half/full-page scrolling.
+    press_key_mod(&mut app, KeyCode::Char('d'), KeyModifiers::CONTROL);
+    press_key_mod(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
+    press_key_mod(&mut app, KeyCode::Char('f'), KeyModifiers::CONTROL);
+    press_key_mod(&mut app, KeyCode::Char('b'), KeyModifiers::CONTROL);
+
+    let after_local = app.active_viewport().cursor_index();
+    press_ctrl_o(&mut app);
+    assert_eq!(app.active_viewport().cursor_index(), after_local);
+
+    // Jump to last line, then no-op `G` does not push duplicate/extra entry.
+    press_key(&mut app, KeyCode::Char('G'));
+    let last_line = app.active_document().current_hard_line();
+    assert_eq!(last_line, 3);
+    press_key(&mut app, KeyCode::Char('G'));
+    press_ctrl_o(&mut app);
+    assert_eq!(app.active_viewport().cursor_index(), after_local);
+    press_ctrl_i(&mut app);
+    assert_eq!(app.active_document().current_hard_line(), last_line);
+}
+
+#[test]
+fn jumplist_scrolls_offscreen_and_clamps_utf8_for_wrapped_and_unwrapped_viewports() {
+    let mut lines: Vec<String> = (0..80).map(|i| format!("row {i:02} filler text")).collect();
+    lines[2] = "café 🦀 naïve".to_string();
+    let content = lines.join("\n");
+
+    for wrap in [false, true] {
+        let (_ui_tx, ui_rx) = mpsc::channel();
+        let mut app = App::with_viewport(&content, 16, 6, wrap, "utf8.rs".to_string(), ui_rx);
+        if wrap {
+            app.active_document_mut().compute_line_starts_with_wrap();
+        } else {
+            app.active_document_mut().compute_line_starts_with_no_wrap();
+        }
+
+        // Jump to line 2 ("café 🦀 naïve"), move right onto multi-byte char `🦀`.
+        press_digits(&mut app, 3);
+        press_key(&mut app, KeyCode::Char('g'));
+        press_key(&mut app, KeyCode::Char('g'));
+        press_digits(&mut app, 5);
+        press_key(&mut app, KeyCode::Char('l'));
+        let utf8_offset = app.active_viewport().cursor_index();
+        assert_eq!(app.active_document().current_hard_line(), 2);
+
+        // Jump far off-screen to bottom.
+        press_key(&mut app, KeyCode::Char('G'));
+        assert_eq!(app.active_document().current_hard_line(), 79);
+
+        // Ctrl-o scrolls back so line 2 is visible and cursor is on valid UTF-8 boundary.
+        press_ctrl_o(&mut app);
+        assert_eq!(app.active_document().current_hard_line(), 2);
+        assert_eq!(app.active_viewport().cursor_index(), utf8_offset);
+        assert!(
+            app.active_viewport().row_number() < app.active_viewport().height(),
+            "cursor row must be visible (wrap={wrap})"
+        );
+        let mut full = String::new();
+        app.active_document().tree().get_text(&mut full);
+        assert!(full.is_char_boundary(app.active_viewport().cursor_index()));
+    }
+}
+
+#[test]
+fn jumplist_respects_insert_completion_and_overlay_focus_isolation() {
+    let mut app = make_test_app("hello\nworld");
+    press_key(&mut app, KeyCode::Char('G'));
+    assert_eq!(app.active_document().current_hard_line(), 1);
+
+    // Search prompt ignores Ctrl-o / Ctrl-i / Tab without navigating jump list.
+    press_key(&mut app, KeyCode::Char('/'));
+    assert_eq!(app.focus_target(), FocusTarget::EditorSearch);
+    press_ctrl_o(&mut app);
+    press_ctrl_i(&mut app);
+    press_key(&mut app, KeyCode::Tab);
+    assert_eq!(app.focus_target(), FocusTarget::EditorSearch);
+    assert_eq!(app.active_document().current_hard_line(), 1);
+    press_key(&mut app, KeyCode::Esc);
+
+    // Help popup ignores Ctrl-o / Ctrl-i / Tab.
+    press_key(&mut app, KeyCode::F(1));
+    assert_eq!(app.focus_target(), FocusTarget::HelpPopup);
+    press_ctrl_o(&mut app);
+    assert_eq!(app.focus_target(), FocusTarget::HelpPopup);
+    assert_eq!(app.active_document().current_hard_line(), 1);
+    press_key(&mut app, KeyCode::Esc);
+
+    // Hover popup ignores Ctrl-o / Ctrl-i / Tab.
+    app.handle_lsp_hover(Some(Hover::new(
+        Contents::MarkupContent(MarkupContent::new(
+            MarkupKind::PlainText,
+            "doc text".to_string(),
+        )),
+        None,
+    )));
+    assert_eq!(app.focus_target(), FocusTarget::HoverPopup);
+    press_ctrl_o(&mut app);
+    assert_eq!(app.focus_target(), FocusTarget::HoverPopup);
+    assert_eq!(app.active_document().current_hard_line(), 1);
+    press_key(&mut app, KeyCode::Esc);
+
+    // Insert mode Tab still inserts indentation instead of jumping forward.
+    press_ctrl_o(&mut app);
+    assert_eq!(app.active_document().current_hard_line(), 0);
+    press_key(&mut app, KeyCode::Char('i'));
+    press_key(&mut app, KeyCode::Tab);
+    assert_eq!(app.active_document().current_hard_line(), 0);
+    let mut text = String::new();
+    app.active_document().tree().get_text(&mut text);
+    assert!(
+        text.starts_with("    hello"),
+        "expected Insert Tab to indent, got {text:?}"
+    );
+
+    // Completion list Tab still accepts the selected completion.
+    app.active_document_mut()
+        .completion
+        .open_for_test(vec![CompletionItem {
+            label: "foobar".to_string(),
+            ..Default::default()
+        }]);
+    assert_eq!(app.focus_target(), FocusTarget::CompletionList);
+    press_key(&mut app, KeyCode::Tab);
+    assert_eq!(app.active_document().current_hard_line(), 0);
+    text.clear();
+    app.active_document().tree().get_text(&mut text);
+    assert!(
+        text.contains("foobar"),
+        "expected Completion Tab to accept item, got {text:?}"
+    );
+
+    // Help text documents C-o and C-i / Tab.
+    let help = crate::render::decorations::help_read_only_text();
+    assert!(help.text().contains("C-o"));
+    assert!(help.text().contains("C-i"));
+    assert!(help.text().contains("Tab"));
+}

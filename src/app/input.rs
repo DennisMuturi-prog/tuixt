@@ -41,6 +41,8 @@ pub(super) enum EditorInputAction {
     NextError,
     PrevError,
     GotoLine { count: Option<usize> },
+    JumpBack(usize),
+    JumpForward(usize),
     Normal(NormalAction),
 }
 
@@ -131,6 +133,25 @@ impl EditorInputParser {
         if ctx == OperatorContext::Normal && !pending_find && is_hover_key(key) {
             self.inner.clear();
             return EditorInputAction::RequestHover;
+        }
+        if !pending_find {
+            let is_jump_back =
+                key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Char('o');
+            let is_jump_forward = (key.modifiers == KeyModifiers::CONTROL
+                && key.code == KeyCode::Char('i'))
+                || (key.modifiers.is_empty() && key.code == KeyCode::Tab);
+            if is_jump_back || is_jump_forward {
+                let count = self.inner.take_pending_count().unwrap_or(1).max(1);
+                return if ctx == OperatorContext::Normal {
+                    if is_jump_back {
+                        EditorInputAction::JumpBack(count)
+                    } else {
+                        EditorInputAction::JumpForward(count)
+                    }
+                } else {
+                    EditorInputAction::Normal(NormalAction::Unhandled)
+                };
+            }
         }
 
         match self.inner.feed(key) {
@@ -727,5 +748,150 @@ mod tests {
         let (text, color) = parser.pending_hint().expect("expected LeaderLsp hint");
         assert!(text.starts_with("<Space>l"));
         assert_eq!(color, theme::YELLOW);
+    }
+
+    #[test]
+    fn jumplist_keys_parse_counts_and_respect_context_and_modifiers() {
+        let mut parser = EditorInputParser::new();
+
+        // Plain Ctrl-o, Ctrl-i, and Tab in Normal mode.
+        assert_eq!(
+            parser.feed(
+                &key_mod(KeyCode::Char('o'), KeyModifiers::CONTROL),
+                OperatorContext::Normal
+            ),
+            EditorInputAction::JumpBack(1)
+        );
+        assert_eq!(
+            parser.feed(
+                &key_mod(KeyCode::Char('i'), KeyModifiers::CONTROL),
+                OperatorContext::Normal
+            ),
+            EditorInputAction::JumpForward(1)
+        );
+        assert_eq!(
+            parser.feed(&key(KeyCode::Tab), OperatorContext::Normal),
+            EditorInputAction::JumpForward(1)
+        );
+
+        // Numeric counts are consumed.
+        assert_eq!(
+            parser.feed(&key(KeyCode::Char('3')), OperatorContext::Normal),
+            EditorInputAction::Normal(NormalAction::Pending)
+        );
+        assert_eq!(
+            parser.feed(
+                &key_mod(KeyCode::Char('o'), KeyModifiers::CONTROL),
+                OperatorContext::Normal
+            ),
+            EditorInputAction::JumpBack(3)
+        );
+        assert_eq!(
+            parser.feed(&key(KeyCode::Char('2')), OperatorContext::Normal),
+            EditorInputAction::Normal(NormalAction::Pending)
+        );
+        assert_eq!(
+            parser.feed(
+                &key_mod(KeyCode::Char('i'), KeyModifiers::CONTROL),
+                OperatorContext::Normal
+            ),
+            EditorInputAction::JumpForward(2)
+        );
+        assert_eq!(
+            parser.feed(&key(KeyCode::Char('2')), OperatorContext::Normal),
+            EditorInputAction::Normal(NormalAction::Pending)
+        );
+        assert_eq!(
+            parser.feed(&key(KeyCode::Tab), OperatorContext::Normal),
+            EditorInputAction::JumpForward(2)
+        );
+
+        // Visual mode ignores Ctrl-o, Ctrl-i, and Tab (and clears any pending count).
+        for ev in [
+            key_mod(KeyCode::Char('o'), KeyModifiers::CONTROL),
+            key_mod(KeyCode::Char('i'), KeyModifiers::CONTROL),
+            key(KeyCode::Tab),
+        ] {
+            parser.clear();
+            let _ = parser.feed(&key(KeyCode::Char('2')), OperatorContext::Visual);
+            assert_eq!(
+                parser.feed(&ev, OperatorContext::Visual),
+                EditorInputAction::Normal(NormalAction::Unhandled),
+                "visual mode should ignore {ev:?}"
+            );
+            assert_eq!(
+                parser.feed(&key(KeyCode::Char('l')), OperatorContext::Visual),
+                EditorInputAction::Normal(NormalAction::Motion(Motion::Right, 1)),
+                "pending count should be cleared after visual {ev:?}"
+            );
+        }
+
+        // Pending find does not trigger jumps.
+        for ev in [
+            key_mod(KeyCode::Char('o'), KeyModifiers::CONTROL),
+            key_mod(KeyCode::Char('i'), KeyModifiers::CONTROL),
+            key(KeyCode::Tab),
+        ] {
+            parser.clear();
+            assert_eq!(
+                parser.feed(&key(KeyCode::Char('f')), OperatorContext::Normal),
+                EditorInputAction::Normal(NormalAction::Pending)
+            );
+            let action = parser.feed(&ev, OperatorContext::Normal);
+            assert!(
+                !matches!(
+                    action,
+                    EditorInputAction::JumpBack(_) | EditorInputAction::JumpForward(_)
+                ),
+                "pending find should not trigger jump for {ev:?}, got {action:?}"
+            );
+        }
+
+        // Pending operators do not trigger jumps.
+        for (prefix, ev) in [
+            (
+                KeyCode::Char('g'),
+                key_mod(KeyCode::Char('o'), KeyModifiers::CONTROL),
+            ),
+            (KeyCode::Char('d'), key(KeyCode::Tab)),
+            (
+                KeyCode::Char(' '),
+                key_mod(KeyCode::Char('i'), KeyModifiers::CONTROL),
+            ),
+        ] {
+            parser.clear();
+            assert_eq!(
+                parser.feed(&key(prefix), OperatorContext::Normal),
+                EditorInputAction::None
+            );
+            assert_eq!(
+                parser.feed(&ev, OperatorContext::Normal),
+                EditorInputAction::None,
+                "pending operator {prefix:?} should cancel on {ev:?}"
+            );
+            assert_eq!(parser.pending_operator(), None);
+        }
+
+        // Modified variants do not trigger jumps.
+        for ev in [
+            key_mod(KeyCode::Tab, KeyModifiers::ALT),
+            key_mod(KeyCode::Tab, KeyModifiers::CONTROL),
+            key_mod(KeyCode::BackTab, KeyModifiers::SHIFT),
+            key_mod(KeyCode::Char('o'), KeyModifiers::CONTROL | KeyModifiers::ALT),
+            key_mod(
+                KeyCode::Char('O'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            ),
+        ] {
+            parser.clear();
+            let action = parser.feed(&ev, OperatorContext::Normal);
+            assert!(
+                !matches!(
+                    action,
+                    EditorInputAction::JumpBack(_) | EditorInputAction::JumpForward(_)
+                ),
+                "modified key {ev:?} should not trigger jump, got {action:?}"
+            );
+        }
     }
 }
