@@ -877,7 +877,10 @@ mod tests {
             key_mod(KeyCode::Tab, KeyModifiers::ALT),
             key_mod(KeyCode::Tab, KeyModifiers::CONTROL),
             key_mod(KeyCode::BackTab, KeyModifiers::SHIFT),
-            key_mod(KeyCode::Char('o'), KeyModifiers::CONTROL | KeyModifiers::ALT),
+            key_mod(
+                KeyCode::Char('o'),
+                KeyModifiers::CONTROL | KeyModifiers::ALT,
+            ),
             key_mod(
                 KeyCode::Char('O'),
                 KeyModifiers::CONTROL | KeyModifiers::SHIFT,

@@ -3451,9 +3451,16 @@ fn jumplist_ignores_noop_search_and_diagnostic_jumps_and_dedupes_same_line() {
 
     // Single diagnostic at current cursor offset is a no-op.
     let mut diag_app = make_test_app("err line\nother line\n");
-    diag_app.active_document_mut().diagnostics.replace(vec![
-        make_diag(0, 0, 1, DiagnosticSeverity::Error, "only error"),
-    ]);
+    diag_app
+        .active_document_mut()
+        .diagnostics
+        .replace(vec![make_diag(
+            0,
+            0,
+            1,
+            DiagnosticSeverity::Error,
+            "only error",
+        )]);
     press_key(&mut diag_app, KeyCode::Char(']'));
     press_key(&mut diag_app, KeyCode::Char('d'));
     assert_eq!(diag_app.active_viewport().cursor_index(), 0);
@@ -3564,7 +3571,7 @@ fn jumplist_records_same_and_cross_file_lsp_definition_and_ignores_invalid_respo
     deliver_definition(
         &mut app,
         vec![Location::new(
-            uri_b.clone(),
+            uri_b,
             LspRange::new(LspPosition::new(1, 3), LspPosition::new(1, 12)),
         )],
     );
@@ -3785,7 +3792,9 @@ fn jumplist_skips_deleted_and_closed_unnamed_entries_and_resets_when_all_tabs_cl
     let mem_dead = crate::fs::MemoryFs::with_cwd("/ws");
     mem_dead.add_file(file_a, "a0\na1\na2\n");
     dead_app.set_fs(mem_dead);
-    dead_app.active_document_mut().compute_line_starts_with_no_wrap();
+    dead_app
+        .active_document_mut()
+        .compute_line_starts_with_no_wrap();
     deliver_definition(
         &mut dead_app,
         vec![Location::new(
@@ -3891,12 +3900,18 @@ fn jumplist_shifts_marks_on_insert_delete_undo_redo_and_isolates_other_tabs() {
 
 #[test]
 fn jumplist_shifts_marks_across_multi_edit_batches_without_diagnostics_and_undo_redo() {
+    let mem = crate::fs::MemoryFs::with_cwd("/ws");
+    let file_path = "/ws/batch.rs";
     let content = (0..15)
         .map(|i| format!("row_{i:02}"))
         .collect::<Vec<_>>()
         .join("\n");
-    let mut app = make_test_app(&content);
-    let doc_uri = file_path_to_uri("/tmp/batch.rs").unwrap();
+    mem.add_file(file_path, &content);
+    let (_ui_tx, ui_rx) = mpsc::channel();
+    let mut app = App::with_viewport(&content, 80, 24, false, file_path.to_string(), ui_rx);
+    app.set_fs(mem);
+    app.active_document_mut().compute_line_starts_with_no_wrap();
+    let doc_uri = file_path_to_uri(file_path).unwrap();
     app.active_document_mut()
         .lsp
         .set_open_for_test(doc_uri.clone(), 1);
@@ -3988,8 +4003,14 @@ fn jumplist_shifts_marks_across_multi_edit_batches_without_diagnostics_and_undo_
 
 #[test]
 fn jumplist_clamps_deleted_target_line_and_shortened_utf8_line() {
+    let mem = crate::fs::MemoryFs::with_cwd("/ws");
+    let file_path = "/ws/utf8_clamp.rs";
     let text = "l0\nl1\nl2\ncafé 🦀 naïve end\nl4\nl5\nl6\n";
-    let mut app = make_test_app(text);
+    mem.add_file(file_path, text);
+    let (_ui_tx, ui_rx) = mpsc::channel();
+    let mut app = App::with_viewport(text, 80, 24, false, file_path.to_string(), ui_rx);
+    app.set_fs(mem);
+    app.active_document_mut().compute_line_starts_with_no_wrap();
 
     // Jump to line 3 ("café 🦀 naïve end") and move to near the end of the line.
     press_digits(&mut app, 4);

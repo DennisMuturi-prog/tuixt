@@ -118,7 +118,10 @@ impl JumpList {
                 if self.cursor.saturating_add(1) >= self.entries.len() {
                     return None;
                 }
-                let target_idx = self.cursor.saturating_add(count).min(self.entries.len() - 1);
+                let target_idx = self
+                    .cursor
+                    .saturating_add(count)
+                    .min(self.entries.len() - 1);
                 Some(JumpStep {
                     direction,
                     origin_idx: self.cursor,
