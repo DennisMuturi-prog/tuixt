@@ -453,6 +453,12 @@ impl LspProgressItem {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ActiveSessionRoot<'a> {
+    pub(super) server_command: &'static str,
+    pub(super) root_path: Option<&'a Path>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SessionTransition {
     Reused,
     Started,
@@ -569,6 +575,14 @@ impl LspCoordinator {
         self.session
             .meta()
             .is_none_or(|session| session.language.server_command() == language.server_command())
+    }
+
+    #[must_use]
+    pub(super) fn active_session_root(&self) -> Option<ActiveSessionRoot<'_>> {
+        self.session.meta().map(|session| ActiveSessionRoot {
+            server_command: session.language.server_command(),
+            root_path: session.root_path.as_deref(),
+        })
     }
 
     pub(super) fn ensure_session(

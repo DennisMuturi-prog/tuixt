@@ -39,7 +39,7 @@ use completion::{
 use diagnostics::{DiagnosticDirection, DiagnosticFilter};
 use document::{
     ApplyByteEditsResult, ApplyEditsOutcome, ByteEdit, CursorPlacement, DocumentEditDelta,
-    DocumentMutation, EditorDocument, LineEdits,
+    DocumentMutation, EditorDocument, LineEdits, LspRootPolicy,
 };
 use explorer::FileExplorer;
 use init_screen::InitScreenState;

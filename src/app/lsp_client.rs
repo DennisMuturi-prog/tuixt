@@ -1044,7 +1044,11 @@ impl App {
                 return;
             };
             let path = path.to_string_lossy().to_string();
-            if let Err(err) = self.open_file_in_tab(&path, OpenMode::ExistingOnly) {
+            let root_policy =
+                LspRootPolicy::for_definition_target(&path, self.lsp.active_session_root());
+            if let Err(err) =
+                self.open_file_in_tab_with_root_policy(&path, OpenMode::ExistingOnly, root_policy)
+            {
                 self.set_lsp_status(
                     format!("Could not open definition: {err}"),
                     MessageType::Error,

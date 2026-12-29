@@ -61,16 +61,13 @@ impl App {
             return;
         };
         let (language, root_path) = {
-            let file_path = &ws.active().file_path;
-            let Some(language) = Language::from_path(file_path) else {
+            let doc = ws.active();
+            let Some(language) = Language::from_path(&doc.file_path) else {
                 return;
             };
-            let start = if file_path.is_empty() {
-                self.fs.current_dir().unwrap_or_else(|_| PathBuf::from("."))
-            } else {
-                PathBuf::from(file_path)
-            };
-            let root_path = language.find_project_root(&start, self.fs.as_ref());
+            let root_path =
+                doc.lsp_root_policy()
+                    .resolve_root(language, &doc.file_path, self.fs.as_ref());
             (language, root_path)
         };
         match self.lsp.ensure_session(language, root_path) {
@@ -193,6 +190,15 @@ impl App {
     }
 
     pub(super) fn open_file_in_tab(&mut self, path: &str, mode: OpenMode) -> io::Result<()> {
+        self.open_file_in_tab_with_root_policy(path, mode, LspRootPolicy::DetectFromPath)
+    }
+
+    pub(super) fn open_file_in_tab_with_root_policy(
+        &mut self,
+        path: &str,
+        mode: OpenMode,
+        root_policy: LspRootPolicy,
+    ) -> io::Result<()> {
         if path.trim().is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -236,7 +242,8 @@ impl App {
             layout.content_height(),
             wrap,
             path.to_string(),
-        );
+        )
+        .with_lsp_root_policy(root_policy);
 
         match &mut self.screen {
             AppScreen::Init(_) => {

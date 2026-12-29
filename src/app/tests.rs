@@ -1,4 +1,7 @@
-use std::{collections::HashSet, sync::mpsc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::mpsc,
+};
 
 use gen_lsp_types::{
     CodeAction, CodeActionProvider, CodeActionResponse, Command, CompletionItem,
@@ -4318,4 +4321,611 @@ fn jumplist_eagerly_rebinds_closed_file_on_manual_reopen_before_edits() {
     press_ctrl_o(&mut app);
     assert_eq!(app.active_document().file_path, file_a);
     assert_eq!(app.active_document().current_hard_line(), 4);
+}
+
+type StartedSessionRecord = (Language, Option<std::path::PathBuf>, u64);
+type StartedSessionLog = std::sync::Arc<std::sync::Mutex<Vec<StartedSessionRecord>>>;
+
+struct LspSessionHarness {
+    app: App,
+    started: StartedSessionLog,
+    outgoing: HashMap<u64, mpsc::Receiver<ToLspMessage>>,
+}
+
+impl LspSessionHarness {
+    fn new(cwd: &str, files: &[(&str, &str)]) -> Self {
+        let mem = crate::fs::MemoryFs::with_cwd(cwd);
+        for &(path, content) in files {
+            mem.add_file(path, content);
+        }
+        let (_ui_tx, ui_rx) = mpsc::channel();
+        let mut app = App::new_init(80, 24, ui_rx);
+        app.set_fs(mem);
+        let started: StartedSessionLog = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let started_for_starter = std::sync::Arc::clone(&started);
+        app.set_lsp_starter(move |language, root_path, session_id| {
+            started_for_starter.lock().unwrap().push((
+                language,
+                root_path.map(Path::to_path_buf),
+                session_id,
+            ));
+            LspHandle::noop(session_id)
+        });
+        Self {
+            app,
+            started,
+            outgoing: HashMap::new(),
+        }
+    }
+
+    fn started_sessions(&self) -> Vec<StartedSessionRecord> {
+        self.started.lock().unwrap().clone()
+    }
+
+    fn init_latest_session(&mut self) -> u64 {
+        let session_id = self
+            .started
+            .lock()
+            .unwrap()
+            .last()
+            .expect("expected at least one started LSP session")
+            .2;
+        let (tx, rx) = mpsc::channel();
+        let caps = ServerCapabilities {
+            definition_provider: Some(DefinitionProvider::Bool(true)),
+            hover_provider: Some(HoverProvider::Bool(true)),
+            text_document_sync: Some(gen_lsp_types::TextDocumentSync::Kind(
+                gen_lsp_types::TextDocumentSyncKind::Incremental,
+            )),
+            ..Default::default()
+        };
+        self.app
+            .process_ui_event(UIEvent::Lsp(Box::new(LspEvent::Initialized {
+                session_id,
+                sender: tx,
+                server_capabilities: Box::new(caps),
+                server_info: None,
+            })))
+            .unwrap();
+        self.outgoing.insert(session_id, rx);
+        session_id
+    }
+
+    fn drain_messages(&self, session_id: u64) -> Vec<ToLspMessage> {
+        let rx = self
+            .outgoing
+            .get(&session_id)
+            .expect("session channel initialized");
+        let mut msgs = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            msgs.push(msg);
+        }
+        msgs
+    }
+
+    fn publish_diagnostic(&mut self, session_id: u64, file_path: &str, line: u32, message: &str) {
+        let uri = file_path_to_uri(file_path).unwrap();
+        let diag = Diagnostic::new(
+            LspRange::new(LspPosition::new(line, 0), LspPosition::new(line, 4)),
+            Some(DiagnosticSeverity::Error),
+            None,
+            None,
+            None,
+            gen_lsp_types::Message::String(message.to_string()),
+            None,
+            None,
+            None,
+        );
+        self.app
+            .process_ui_event(UIEvent::Lsp(Box::new(LspEvent::Diagnostics {
+                session_id,
+                uri,
+                version: None,
+                diagnostics: vec![diag],
+            })))
+            .unwrap();
+    }
+
+    fn trigger_gd_and_reply(
+        &mut self,
+        session_id: u64,
+        target_path: &str,
+        line: u32,
+        character: u32,
+    ) -> Vec<ToLspMessage> {
+        press_key(&mut self.app, KeyCode::Char('g'));
+        press_key(&mut self.app, KeyCode::Char('d'));
+        let msgs = self.drain_messages(session_id);
+        let token = msgs
+            .iter()
+            .find_map(|msg| match msg {
+                ToLspMessage::Request {
+                    method,
+                    kind: LspRequestKind::Definition,
+                    token,
+                    ..
+                } if method == "textDocument/definition" => Some(*token),
+                _ => None,
+            })
+            .expect("expected textDocument/definition request on active session");
+        let target_uri = file_path_to_uri(target_path).unwrap();
+        let pos = LspPosition::new(line, character);
+        self.app
+            .process_ui_event(UIEvent::Lsp(Box::new(LspEvent::Definition {
+                token,
+                locations: vec![Location::new(target_uri, LspRange::new(pos, pos))],
+            })))
+            .unwrap();
+        self.drain_messages(session_id)
+    }
+
+    fn assert_did_open_sent(msgs: &[ToLspMessage], path: &str) {
+        let expected_uri = file_path_to_uri(path).unwrap().to_string();
+        assert!(
+            msgs.iter().any(|msg| match msg {
+                ToLspMessage::Notification(notif) if notif.method == "textDocument/didOpen" => {
+                    notif.params["textDocument"]["uri"].as_str() == Some(expected_uri.as_str())
+                }
+                _ => false,
+            }),
+            "expected textDocument/didOpen for {path} ({expected_uri}), got {msgs:?}"
+        );
+    }
+
+    fn assert_no_did_open(msgs: &[ToLspMessage], path: &str) {
+        let expected_uri = file_path_to_uri(path).unwrap().to_string();
+        assert!(
+            !msgs.iter().any(|msg| match msg {
+                ToLspMessage::Notification(notif) if notif.method == "textDocument/didOpen" => {
+                    notif.params["textDocument"]["uri"].as_str() == Some(expected_uri.as_str())
+                }
+                _ => false,
+            }),
+            "unexpected textDocument/didOpen for {path} ({expected_uri}) in {msgs:?}"
+        );
+    }
+
+    fn assert_did_close_sent(msgs: &[ToLspMessage], path: &str) {
+        let expected_uri = file_path_to_uri(path).unwrap().to_string();
+        assert!(
+            msgs.iter().any(|msg| match msg {
+                ToLspMessage::Notification(notif) if notif.method == "textDocument/didClose" => {
+                    notif.params["textDocument"]["uri"].as_str() == Some(expected_uri.as_str())
+                }
+                _ => false,
+            }),
+            "expected textDocument/didClose for {path} ({expected_uri}), got {msgs:?}"
+        );
+    }
+
+    fn assert_hover_sent(msgs: &[ToLspMessage], path: &str) {
+        let expected_uri = file_path_to_uri(path).unwrap().to_string();
+        assert!(
+            msgs.iter().any(|msg| match msg {
+                ToLspMessage::Request {
+                    method,
+                    kind: LspRequestKind::Hover,
+                    params,
+                    ..
+                } if method == "textDocument/hover" => {
+                    params["textDocument"]["uri"].as_str() == Some(expected_uri.as_str())
+                }
+                _ => false,
+            }),
+            "expected textDocument/hover for {path} ({expected_uri}), got {msgs:?}"
+        );
+    }
+
+    fn diagnostic_count_for(&self, path: &str) -> usize {
+        self.app
+            .editor()
+            .expect("editor screen active")
+            .documents()
+            .iter()
+            .find(|doc| doc.file_path == path)
+            .map_or(0, |doc| doc.diagnostics.len())
+    }
+}
+
+#[test]
+fn gd_into_rust_dep_and_stdlib_reuses_session_preserves_diagnostics_and_supports_hover() {
+    let app_main = "/ws/my_app/src/main.rs";
+    let dep_lib = "/cargo/registry/dep_a/src/lib.rs";
+    let std_option = "/rustlib/src/rust/library/core/src/option.rs";
+    let mut harness = LspSessionHarness::new(
+        "/ws/my_app",
+        &[
+            ("/ws/my_app/Cargo.toml", "[package]\nname = \"my_app\"\n"),
+            (app_main, "fn main() { dep_a::helper(); }\n"),
+            (
+                "/cargo/registry/dep_a/Cargo.toml",
+                "[package]\nname = \"dep_a\"\n",
+            ),
+            (dep_lib, "pub fn helper() { Option::Some(1); }\n"),
+            (std_option, "pub enum Option<T> { Some(T), None }\n"),
+        ],
+    );
+
+    harness
+        .app
+        .open_file_in_tab(app_main, OpenMode::ExistingOnly)
+        .unwrap();
+    let session_id = harness.init_latest_session();
+    let init_msgs = harness.drain_messages(session_id);
+    LspSessionHarness::assert_did_open_sent(&init_msgs, app_main);
+    assert_eq!(
+        harness.started_sessions(),
+        vec![(
+            Language::Rust,
+            Some(std::path::PathBuf::from("/ws/my_app")),
+            session_id
+        )]
+    );
+
+    harness.publish_diagnostic(session_id, app_main, 0, "unused warning");
+    assert_eq!(harness.diagnostic_count_for(app_main), 1);
+
+    // Jump from project -> external Cargo registry dep.
+    let gd_dep_msgs = harness.trigger_gd_and_reply(session_id, dep_lib, 0, 7);
+    assert_eq!(harness.app.active_document().file_path, dep_lib);
+    assert_eq!(harness.started_sessions().len(), 1);
+    LspSessionHarness::assert_did_open_sent(&gd_dep_msgs, dep_lib);
+    assert_eq!(harness.diagnostic_count_for(app_main), 1);
+
+    // Immediate hover on the opened library tab uses the same warm session.
+    press_key(&mut harness.app, KeyCode::Char('K'));
+    let hover_msgs = harness.drain_messages(session_id);
+    LspSessionHarness::assert_hover_sent(&hover_msgs, dep_lib);
+
+    // Chained gd from external dep -> Rust stdlib (no Cargo.toml) keeps reusing session 1.
+    let gd_std_msgs = harness.trigger_gd_and_reply(session_id, std_option, 0, 9);
+    assert_eq!(harness.app.active_document().file_path, std_option);
+    assert_eq!(harness.started_sessions().len(), 1);
+    LspSessionHarness::assert_did_open_sent(&gd_std_msgs, std_option);
+    assert_eq!(harness.diagnostic_count_for(app_main), 1);
+}
+
+#[test]
+fn gd_into_c_system_header_reuses_clangd_session() {
+    let c_main = "/ws/c_proj/main.c";
+    let stdio_h = "/usr/include/stdio.h";
+    let mut harness = LspSessionHarness::new(
+        "/ws/c_proj",
+        &[
+            ("/ws/c_proj/compile_commands.json", "[]\n"),
+            (
+                c_main,
+                "#include <stdio.h>\nint main(void) { printf(\"hi\"); }\n",
+            ),
+            (stdio_h, "int printf(const char *fmt, ...);\n"),
+        ],
+    );
+
+    harness
+        .app
+        .open_file_in_tab(c_main, OpenMode::ExistingOnly)
+        .unwrap();
+    let session_id = harness.init_latest_session();
+    let init_msgs = harness.drain_messages(session_id);
+    LspSessionHarness::assert_did_open_sent(&init_msgs, c_main);
+    assert_eq!(
+        harness.started_sessions(),
+        vec![(
+            Language::C,
+            Some(std::path::PathBuf::from("/ws/c_proj")),
+            session_id
+        )]
+    );
+
+    let gd_msgs = harness.trigger_gd_and_reply(session_id, stdio_h, 0, 4);
+    assert_eq!(harness.app.active_document().file_path, stdio_h);
+    assert_eq!(harness.started_sessions().len(), 1);
+    LspSessionHarness::assert_did_open_sent(&gd_msgs, stdio_h);
+
+    press_key(&mut harness.app, KeyCode::Char('K'));
+    let hover_msgs = harness.drain_messages(session_id);
+    LspSessionHarness::assert_hover_sent(&hover_msgs, stdio_h);
+
+    press_ctrl_o(&mut harness.app);
+    assert_eq!(harness.app.active_document().file_path, c_main);
+    assert_eq!(harness.started_sessions().len(), 1);
+    LspSessionHarness::assert_no_did_open(&harness.drain_messages(session_id), c_main);
+}
+
+#[test]
+fn tab_switching_and_closing_external_tab_never_restarts_lsp_session() {
+    let app_main = "/ws/proj/src/main.rs";
+    let dep_lib = "/cargo/registry/dep_a/src/lib.rs";
+    let mut harness = LspSessionHarness::new(
+        "/ws/proj",
+        &[
+            ("/ws/proj/Cargo.toml", "[package]\nname = \"proj\"\n"),
+            (app_main, "fn main() { dep_a::go(); }\n"),
+            (
+                "/cargo/registry/dep_a/Cargo.toml",
+                "[package]\nname = \"dep_a\"\n",
+            ),
+            (dep_lib, "pub fn go() {}\n"),
+        ],
+    );
+
+    harness
+        .app
+        .open_file_in_tab(app_main, OpenMode::ExistingOnly)
+        .unwrap();
+    let session_id = harness.init_latest_session();
+    let _ = harness.drain_messages(session_id);
+    harness.publish_diagnostic(session_id, app_main, 0, "check me");
+
+    let gd_msgs = harness.trigger_gd_and_reply(session_id, dep_lib, 0, 7);
+    assert_eq!(harness.app.active_document().file_path, dep_lib);
+    LspSessionHarness::assert_did_open_sent(&gd_msgs, dep_lib);
+
+    // Ctrl-o / Ctrl-i
+    press_ctrl_o(&mut harness.app);
+    assert_eq!(harness.app.active_document().file_path, app_main);
+    press_ctrl_i(&mut harness.app);
+    assert_eq!(harness.app.active_document().file_path, dep_lib);
+
+    // gt / gT
+    press_key(&mut harness.app, KeyCode::Char('g'));
+    press_key(&mut harness.app, KeyCode::Char('t'));
+    assert_eq!(harness.app.active_document().file_path, app_main);
+    press_key(&mut harness.app, KeyCode::Char('g'));
+    press_key(&mut harness.app, KeyCode::Char('T'));
+    assert_eq!(harness.app.active_document().file_path, dep_lib);
+
+    // Direct tab switching
+    harness.app.switch_tab(0);
+    assert_eq!(harness.app.active_document().file_path, app_main);
+    harness.app.switch_tab(1);
+    assert_eq!(harness.app.active_document().file_path, dep_lib);
+
+    let switch_msgs = harness.drain_messages(session_id);
+    assert_eq!(harness.started_sessions().len(), 1);
+    LspSessionHarness::assert_no_did_open(&switch_msgs, app_main);
+    LspSessionHarness::assert_no_did_open(&switch_msgs, dep_lib);
+    assert_eq!(harness.diagnostic_count_for(app_main), 1);
+
+    // Close external library tab via <Space>c
+    press_key(&mut harness.app, KeyCode::Char(' '));
+    press_key(&mut harness.app, KeyCode::Char('c'));
+    assert_eq!(harness.app.active_document().file_path, app_main);
+    assert_eq!(harness.started_sessions().len(), 1);
+    let close_msgs = harness.drain_messages(session_id);
+    LspSessionHarness::assert_did_close_sent(&close_msgs, dep_lib);
+    LspSessionHarness::assert_no_did_open(&close_msgs, app_main);
+    assert_eq!(harness.diagnostic_count_for(app_main), 1);
+}
+
+#[test]
+fn gd_from_rootless_single_file_reuses_active_session() {
+    let solo = "/scratch/solo.rs";
+    let dep_lib = "/cargo/registry/dep_a/src/lib.rs";
+    let mut harness = LspSessionHarness::new(
+        "/scratch",
+        &[
+            (solo, "fn main() { dep_a::go(); }\n"),
+            (
+                "/cargo/registry/dep_a/Cargo.toml",
+                "[package]\nname = \"dep_a\"\n",
+            ),
+            (dep_lib, "pub fn go() {}\n"),
+        ],
+    );
+
+    harness
+        .app
+        .open_file_in_tab(solo, OpenMode::ExistingOnly)
+        .unwrap();
+    let session_id = harness.init_latest_session();
+    let _ = harness.drain_messages(session_id);
+    assert_eq!(
+        harness.started_sessions(),
+        vec![(Language::Rust, None, session_id)]
+    );
+
+    let gd_msgs = harness.trigger_gd_and_reply(session_id, dep_lib, 0, 7);
+    assert_eq!(harness.app.active_document().file_path, dep_lib);
+    assert_eq!(harness.started_sessions().len(), 1);
+    LspSessionHarness::assert_did_open_sent(&gd_msgs, dep_lib);
+
+    press_ctrl_o(&mut harness.app);
+    assert_eq!(harness.app.active_document().file_path, solo);
+    press_ctrl_i(&mut harness.app);
+    assert_eq!(harness.app.active_document().file_path, dep_lib);
+    assert_eq!(harness.started_sessions().len(), 1);
+}
+
+#[test]
+fn gd_to_already_open_tab_preserves_existing_root_policy() {
+    let ws_a_lib = "/ws/ws_a/src/lib.rs";
+    let ws_b_lib = "/ws/ws_b/src/lib.rs";
+    let dep_lib = "/cargo/registry/dep_a/src/lib.rs";
+    let mut harness = LspSessionHarness::new(
+        "/ws",
+        &[
+            ("/ws/ws_a/Cargo.toml", "[package]\nname = \"ws_a\"\n"),
+            (ws_a_lib, "pub fn a() {}\n"),
+            ("/ws/ws_b/Cargo.toml", "[package]\nname = \"ws_b\"\n"),
+            (ws_b_lib, "pub fn b() {}\n"),
+            (
+                "/cargo/registry/dep_a/Cargo.toml",
+                "[package]\nname = \"dep_a\"\n",
+            ),
+            (dep_lib, "pub fn dep() {}\n"),
+        ],
+    );
+
+    // Open ws_a and directly open ws_b (DetectFromPath).
+    harness
+        .app
+        .open_file_in_tab(ws_a_lib, OpenMode::ExistingOnly)
+        .unwrap();
+    let _ = harness.init_latest_session();
+    harness
+        .app
+        .open_file_in_tab(ws_b_lib, OpenMode::ExistingOnly)
+        .unwrap();
+    let _ = harness.init_latest_session();
+
+    // Switch back to ws_a (restarts for ws_a).
+    harness.app.switch_tab(0);
+    let session_a2 = harness.init_latest_session();
+    let _ = harness.drain_messages(session_a2);
+
+    // gd targeting already-open ws_b must preserve ws_b's DetectFromPath policy.
+    let _ = harness.trigger_gd_and_reply(session_a2, ws_b_lib, 0, 7);
+    assert_eq!(harness.app.active_document().file_path, ws_b_lib);
+    assert_eq!(
+        harness.started_sessions().last().cloned(),
+        Some((
+            Language::Rust,
+            Some(std::path::PathBuf::from("/ws/ws_b")),
+            4
+        ))
+    );
+
+    // Switch back to ws_a, open dep_a via gd (Inherited ws_a), return to ws_a,
+    // and gd to already-open dep_a again: zero restarts.
+    harness.app.switch_tab(0);
+    let session_a3 = harness.init_latest_session();
+    let _ = harness.drain_messages(session_a3);
+    let _ = harness.trigger_gd_and_reply(session_a3, dep_lib, 0, 7);
+    assert_eq!(harness.app.active_document().file_path, dep_lib);
+    let count_after_dep = harness.started_sessions().len();
+    assert_eq!(count_after_dep, 5);
+
+    harness.app.switch_tab(0);
+    let _ = harness.trigger_gd_and_reply(session_a3, dep_lib, 0, 7);
+    assert_eq!(harness.app.active_document().file_path, dep_lib);
+    assert_eq!(harness.started_sessions().len(), count_after_dep);
+}
+
+#[test]
+fn switching_from_external_rust_lib_to_c_and_back_restarts_at_originating_project_root() {
+    let proj_main = "/ws/proj/src/main.rs";
+    let dep_lib = "/cargo/registry/dep_a/src/lib.rs";
+    let c_main = "/ws/c_proj/main.c";
+    let mut harness = LspSessionHarness::new(
+        "/ws",
+        &[
+            ("/ws/proj/Cargo.toml", "[package]\nname = \"proj\"\n"),
+            (proj_main, "fn main() { dep_a::go(); }\n"),
+            (
+                "/cargo/registry/dep_a/Cargo.toml",
+                "[package]\nname = \"dep_a\"\n",
+            ),
+            (dep_lib, "pub fn go() {}\n"),
+            ("/ws/c_proj/Makefile", "all:\n"),
+            (c_main, "int main(void) { return 0; }\n"),
+        ],
+    );
+
+    harness
+        .app
+        .open_file_in_tab(proj_main, OpenMode::ExistingOnly)
+        .unwrap();
+    let session_1 = harness.init_latest_session();
+    let _ = harness.drain_messages(session_1);
+
+    let _ = harness.trigger_gd_and_reply(session_1, dep_lib, 0, 7);
+    assert_eq!(harness.app.active_document().file_path, dep_lib);
+    assert_eq!(harness.started_sessions().len(), 1);
+
+    // Switch to a C file (clangd replaces rust-analyzer).
+    harness
+        .app
+        .open_file_in_tab(c_main, OpenMode::ExistingOnly)
+        .unwrap();
+    let session_2 = harness.init_latest_session();
+    let _ = harness.drain_messages(session_2);
+
+    // Switch back to the external Rust library tab: rust-analyzer must restart at /ws/proj.
+    harness.app.switch_tab(1);
+    assert_eq!(harness.app.active_document().file_path, dep_lib);
+    let session_3 = harness.init_latest_session();
+    let restart_msgs = harness.drain_messages(session_3);
+    LspSessionHarness::assert_did_open_sent(&restart_msgs, dep_lib);
+
+    assert_eq!(
+        harness.started_sessions(),
+        vec![
+            (
+                Language::Rust,
+                Some(std::path::PathBuf::from("/ws/proj")),
+                session_1
+            ),
+            (
+                Language::C,
+                Some(std::path::PathBuf::from("/ws/c_proj")),
+                session_2
+            ),
+            (
+                Language::Rust,
+                Some(std::path::PathBuf::from("/ws/proj")),
+                session_3
+            ),
+        ]
+    );
+}
+
+#[test]
+fn non_lsp_gd_target_keeps_session_and_direct_second_workspace_open_restarts() {
+    let ws_a_main = "/ws/ws_a/src/main.rs";
+    let readme = "/ws/ws_a/README.md";
+    let ws_b_lib = "/ws/ws_b/src/lib.rs";
+    let mut harness = LspSessionHarness::new(
+        "/ws",
+        &[
+            ("/ws/ws_a/Cargo.toml", "[package]\nname = \"ws_a\"\n"),
+            (ws_a_main, "fn main() {}\n"),
+            (readme, "# Docs\n"),
+            ("/ws/ws_b/Cargo.toml", "[package]\nname = \"ws_b\"\n"),
+            (ws_b_lib, "pub fn b() {}\n"),
+        ],
+    );
+
+    harness
+        .app
+        .open_file_in_tab(ws_a_main, OpenMode::ExistingOnly)
+        .unwrap();
+    let session_1 = harness.init_latest_session();
+    let _ = harness.drain_messages(session_1);
+    harness.publish_diagnostic(session_1, ws_a_main, 0, "keep me");
+
+    // gd into a non-LSP file leaves active session running and sends no didOpen for README.md.
+    let gd_md_msgs = harness.trigger_gd_and_reply(session_1, readme, 0, 0);
+    assert_eq!(harness.app.active_document().file_path, readme);
+    assert_eq!(harness.started_sessions().len(), 1);
+    LspSessionHarness::assert_no_did_open(&gd_md_msgs, readme);
+    assert_eq!(harness.diagnostic_count_for(ws_a_main), 1);
+
+    // Returning to ws_a keeps session and diagnostics intact without duplicate didOpen.
+    press_ctrl_o(&mut harness.app);
+    assert_eq!(harness.app.active_document().file_path, ws_a_main);
+    assert_eq!(harness.started_sessions().len(), 1);
+    assert_eq!(harness.diagnostic_count_for(ws_a_main), 1);
+    LspSessionHarness::assert_no_did_open(&harness.drain_messages(session_1), ws_a_main);
+
+    // Explicitly opening a second same-language workspace directly still restarts LSP.
+    harness
+        .app
+        .open_file_in_tab(ws_b_lib, OpenMode::ExistingOnly)
+        .unwrap();
+    assert_eq!(
+        harness.started_sessions(),
+        vec![
+            (
+                Language::Rust,
+                Some(std::path::PathBuf::from("/ws/ws_a")),
+                1
+            ),
+            (
+                Language::Rust,
+                Some(std::path::PathBuf::from("/ws/ws_b")),
+                2
+            ),
+        ]
+    );
 }
