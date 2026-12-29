@@ -452,10 +452,11 @@ impl LspProgressItem {
     }
 }
 
+/// Borrowed server command and root path of the currently active LSP session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct ActiveSessionRoot<'a> {
+pub(super) struct ActiveSessionRoot<'session> {
     pub(super) server_command: &'static str,
-    pub(super) root_path: Option<&'a Path>,
+    pub(super) root_path: Option<&'session Path>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -577,6 +578,7 @@ impl LspCoordinator {
             .is_none_or(|session| session.language.server_command() == language.server_command())
     }
 
+    /// Returns the active session's server command and root path, if a session exists.
     #[must_use]
     pub(super) fn active_session_root(&self) -> Option<ActiveSessionRoot<'_>> {
         self.session.meta().map(|session| ActiveSessionRoot {

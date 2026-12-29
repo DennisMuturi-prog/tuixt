@@ -193,6 +193,10 @@ impl App {
         self.open_file_in_tab_with_root_policy(path, mode, LspRootPolicy::DetectFromPath)
     }
 
+    /// Opens `path` in a tab, attaching `root_policy` only when creating a new tab.
+    ///
+    /// If a tab matching `path`'s canonical identity is already open, this switches
+    /// to that tab and preserves its existing root policy.
     pub(super) fn open_file_in_tab_with_root_policy(
         &mut self,
         path: &str,

@@ -527,12 +527,14 @@ impl EditorDocument {
         self.buffer.id()
     }
 
+    /// Attaches the [`LspRootPolicy`] used when starting or reusing an LSP session.
     #[must_use]
     pub(super) fn with_lsp_root_policy(mut self, policy: LspRootPolicy) -> Self {
         self.lsp_root_policy = policy;
         self
     }
 
+    /// Returns this document's [`LspRootPolicy`].
     #[must_use]
     pub(super) fn lsp_root_policy(&self) -> &LspRootPolicy {
         &self.lsp_root_policy
