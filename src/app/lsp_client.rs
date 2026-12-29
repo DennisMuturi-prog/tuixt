@@ -952,17 +952,21 @@ impl App {
         edits: Vec<ByteEdit>,
         placement: CursorPlacement,
     ) -> ApplyEditsOutcome {
-        let outcome = self
+        let buffer_id = self.active_document().id();
+        let result = self
             .active_document_mut()
             .apply_byte_edits(edits, placement);
-        match outcome {
-            ApplyEditsOutcome::Applied => self.lsp_did_change_full(),
+        match result.outcome {
+            ApplyEditsOutcome::Applied => {
+                self.apply_jumplist_line_edits(buffer_id, &result.line_edits);
+                self.lsp_did_change_full();
+            }
             ApplyEditsOutcome::OverlappingRejected => {
                 self.set_lsp_status("Overlapping LSP edits rejected", MessageType::Error);
             }
             ApplyEditsOutcome::NoOp => {}
         }
-        outcome
+        result.outcome
     }
     pub(super) fn cancel_code_action_request(&mut self, cancel_kind: LspRequestKind) {
         self.lsp.cancel_unconditionally(cancel_kind);

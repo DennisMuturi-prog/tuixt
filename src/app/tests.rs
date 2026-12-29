@@ -3803,3 +3803,237 @@ fn jumplist_skips_deleted_and_closed_unnamed_entries_and_resets_when_all_tabs_cl
     assert_eq!(dead_app.active_document().current_hard_line(), 2);
     assert!(dead_app.active_document().lsp_status_message.is_none());
 }
+
+#[test]
+fn jumplist_shifts_marks_on_insert_delete_undo_redo_and_isolates_other_tabs() {
+    let mem = crate::fs::MemoryFs::with_cwd("/ws");
+    let file_a = "/ws/a.rs";
+    let file_b = "/ws/b.rs";
+    let content_a = (0..12)
+        .map(|i| format!("line_{i:02}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let content_b = "b0\nb1\nb2\nb3\nb4\n";
+    mem.add_file(file_a, &content_a);
+    mem.add_file(file_b, content_b);
+
+    let (_ui_tx, ui_rx) = mpsc::channel();
+    let mut app = App::with_viewport(&content_a, 80, 24, false, file_a.to_string(), ui_rx);
+    app.set_fs(mem);
+    app.active_document_mut().compute_line_starts_with_no_wrap();
+    let uri_b = file_path_to_uri(file_b).unwrap();
+
+    // Record marks: a.rs line 2, a.rs line 8, b.rs line 3, then jump back to a.rs line 0.
+    press_digits(&mut app, 3);
+    press_key(&mut app, KeyCode::Char('g'));
+    press_key(&mut app, KeyCode::Char('g'));
+    press_digits(&mut app, 9);
+    press_key(&mut app, KeyCode::Char('g'));
+    press_key(&mut app, KeyCode::Char('g'));
+    deliver_definition(
+        &mut app,
+        vec![Location::new(
+            uri_b,
+            LspRange::new(LspPosition::new(3, 0), LspPosition::new(3, 0)),
+        )],
+    );
+    assert_eq!(app.active_document().file_path, file_b);
+    assert_eq!(app.active_document().current_hard_line(), 3);
+    press_ctrl_o(&mut app); // a.rs line 8 (saves b.rs line 3 as forward head)
+    assert_eq!(app.active_document().file_path, file_a);
+    assert_eq!(app.active_document().current_hard_line(), 8);
+
+    // Insert 2 new lines at line 5 (between mark 2 and mark 8):
+    // a.rs line 2 stays at 2; a.rs line 8 shifts to 10; b.rs line 3 stays at 3.
+    let line5_off = app.active_document().tree().get_start_offset_of_a_line(5);
+    app.insert(line5_off, "ins1\nins2\n");
+    press_ctrl_i(&mut app);
+    assert_eq!(app.active_document().file_path, file_b);
+    assert_eq!(app.active_document().current_hard_line(), 3);
+    press_ctrl_o(&mut app);
+    assert_eq!(app.active_document().file_path, file_a);
+    assert_eq!(app.active_document().current_hard_line(), 10);
+    press_ctrl_o(&mut app);
+    assert_eq!(app.active_document().file_path, file_a);
+    assert_eq!(app.active_document().current_hard_line(), 2);
+
+    // Undo insert: a.rs line 10 shifts back to 8, line 2 stays at 2.
+    press_key(&mut app, KeyCode::Char('u'));
+    press_ctrl_i(&mut app);
+    assert_eq!(app.active_document().file_path, file_a);
+    assert_eq!(app.active_document().current_hard_line(), 8);
+
+    // Redo insert: a.rs line 8 shifts back to 10.
+    press_key_mod(&mut app, KeyCode::Char('r'), KeyModifiers::CONTROL);
+    // Currently at line 8's cursor; jump to line 0 via local `gg`? No, check via b.rs round-trip.
+    press_ctrl_i(&mut app);
+    assert_eq!(app.active_document().file_path, file_b);
+    press_ctrl_o(&mut app);
+    assert_eq!(app.active_document().file_path, file_a);
+    assert_eq!(app.active_document().current_hard_line(), 10);
+
+    // Delete 1 line above mark 10 using `dd` at line 5 -> shifts 10 -> 9.
+    let ins_off = app.active_document().tree().get_start_offset_of_a_line(5);
+    app.active_viewport_mut().set_cursor_index(ins_off);
+    {
+        let doc = app.active_document_mut();
+        let (vp, tree) = doc.viewport_and_tree_mut();
+        vp.compute_position_from_index_due_to_deletion(tree);
+    }
+    press_key(&mut app, KeyCode::Char('d'));
+    press_key(&mut app, KeyCode::Char('d'));
+    press_ctrl_i(&mut app);
+    assert_eq!(app.active_document().file_path, file_b);
+    press_ctrl_o(&mut app);
+    assert_eq!(app.active_document().file_path, file_a);
+    assert_eq!(app.active_document().current_hard_line(), 9);
+}
+
+#[test]
+fn jumplist_shifts_marks_across_multi_edit_batches_without_diagnostics_and_undo_redo() {
+    let content = (0..15)
+        .map(|i| format!("row_{i:02}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut app = make_test_app(&content);
+    let doc_uri = file_path_to_uri("/tmp/batch.rs").unwrap();
+    app.active_document_mut()
+        .lsp
+        .set_open_for_test(doc_uri.clone(), 1);
+    assert!(app.active_document().diagnostics.is_empty());
+
+    // Record origins: line 4 and line 10, ending at line 14.
+    press_digits(&mut app, 5);
+    press_key(&mut app, KeyCode::Char('g'));
+    press_key(&mut app, KeyCode::Char('g'));
+    press_digits(&mut app, 11);
+    press_key(&mut app, KeyCode::Char('g'));
+    press_key(&mut app, KeyCode::Char('g'));
+    press_key(&mut app, KeyCode::Char('G'));
+    assert_eq!(app.active_document().current_hard_line(), 14);
+
+    // Apply a multi-edit formatting batch with NO active diagnostics:
+    // - Insert 2 lines at line 1 (delta +2 -> line 4 becomes 6, line 10 becomes 12, line 14 becomes 16)
+    // - Insert 1 line at line 7 (delta +1 -> line 10 becomes 13, line 14 becomes 17; line 4 stays 6)
+    let fmt_token = app.lsp.track_request_for_test(LspRequestKind::Formatting);
+    app.active_document_mut()
+        .lsp
+        .as_open_mut()
+        .unwrap()
+        .set_formatting_pending(1);
+    app.process_ui_event(UIEvent::Lsp(Box::new(LspEvent::FormattingEdits {
+        token: fmt_token,
+        edits: vec![
+            TextEdit::new(
+                LspRange::new(LspPosition::new(1, 0), LspPosition::new(1, 0)),
+                "add_a\nadd_b\n".to_string(),
+            ),
+            TextEdit::new(
+                LspRange::new(LspPosition::new(7, 0), LspPosition::new(7, 0)),
+                "add_c\n".to_string(),
+            ),
+        ],
+    })))
+    .unwrap();
+
+    // Formatting uses PreserveLineCol, so the live cursor stays at line 14 (which becomes the saved head on first Ctrl-o).
+    press_ctrl_o(&mut app);
+    assert_eq!(app.active_document().current_hard_line(), 13);
+    press_ctrl_o(&mut app);
+    assert_eq!(app.active_document().current_hard_line(), 6);
+    press_ctrl_i(&mut app);
+    assert_eq!(app.active_document().current_hard_line(), 13);
+    press_ctrl_i(&mut app);
+    assert_eq!(app.active_document().current_hard_line(), 14);
+
+    // Undo the formatting batch: recorded marks revert to 4, 10; saved head 14 shifts to 11.
+    press_key(&mut app, KeyCode::Char('u'));
+    press_ctrl_o(&mut app);
+    assert_eq!(app.active_document().current_hard_line(), 10);
+    press_ctrl_o(&mut app);
+    assert_eq!(app.active_document().current_hard_line(), 4);
+    press_ctrl_i(&mut app);
+    press_ctrl_i(&mut app);
+    assert_eq!(app.active_document().current_hard_line(), 11);
+
+    // Redo the formatting batch: marks shift back to 6, 13, 14.
+    press_key_mod(&mut app, KeyCode::Char('r'), KeyModifiers::CONTROL);
+    press_ctrl_o(&mut app);
+    assert_eq!(app.active_document().current_hard_line(), 13);
+    press_ctrl_o(&mut app);
+    assert_eq!(app.active_document().current_hard_line(), 6);
+    press_ctrl_i(&mut app);
+    press_ctrl_i(&mut app);
+    assert_eq!(app.active_document().current_hard_line(), 14);
+
+    // Code-action WorkspaceEdit with no diagnostics also shifts marks:
+    // delete line 2 (delta -1 -> line 6->5, line 13->12, line 17->16).
+    let mut changes = std::collections::HashMap::new();
+    changes.insert(
+        doc_uri,
+        vec![TextEdit::new(
+            LspRange::new(LspPosition::new(2, 0), LspPosition::new(3, 0)),
+            String::new(),
+        )],
+    );
+    app.apply_workspace_edit(&WorkspaceEdit {
+        changes: Some(changes),
+        ..Default::default()
+    });
+    press_ctrl_o(&mut app);
+    assert_eq!(app.active_document().current_hard_line(), 12);
+    press_ctrl_o(&mut app);
+    assert_eq!(app.active_document().current_hard_line(), 5);
+}
+
+#[test]
+fn jumplist_clamps_deleted_target_line_and_shortened_utf8_line() {
+    let text = "l0\nl1\nl2\ncafé 🦀 naïve end\nl4\nl5\nl6\n";
+    let mut app = make_test_app(text);
+
+    // Jump to line 3 ("café 🦀 naïve end") and move to near the end of the line.
+    press_digits(&mut app, 4);
+    press_key(&mut app, KeyCode::Char('g'));
+    press_key(&mut app, KeyCode::Char('g'));
+    press_key(&mut app, KeyCode::Char('$'));
+    assert_eq!(app.active_document().current_hard_line(), 3);
+    // Jump to line 6 (recording line 3 near end).
+    press_digits(&mut app, 7);
+    press_key(&mut app, KeyCode::Char('g'));
+    press_key(&mut app, KeyCode::Char('g'));
+    assert_eq!(app.active_document().current_hard_line(), 6);
+
+    // Shorten line 3 to "café 🦀" (multi-byte UTF-8) while preserving line count.
+    let line3_start = app.active_document().tree().get_start_offset_of_a_line(3);
+    let line4_start = app.active_document().tree().get_start_offset_of_a_line(4);
+    app.apply_byte_edits(
+        vec![ByteEdit {
+            start: line3_start,
+            end: line4_start - 1,
+            new_text: "café 🦀".to_string(),
+        }],
+        CursorPlacement::TrackByteOffset,
+    );
+
+    // Jumping back clamps cursor to the last grapheme of "café 🦀" on a valid UTF-8 boundary.
+    press_ctrl_o(&mut app);
+    assert_eq!(app.active_document().current_hard_line(), 3);
+    let mut full = String::new();
+    app.active_document().tree().get_text(&mut full);
+    let cursor = app.active_viewport().cursor_index();
+    assert!(full.is_char_boundary(cursor));
+    assert_eq!(&full[cursor..cursor + "🦀".len()], "🦀");
+
+    // Record line 3 again, jump to line 6, then delete lines 2..=4 (containing mark at line 3).
+    press_key(&mut app, KeyCode::Char('G'));
+    let line2_start = app.active_document().tree().get_start_offset_of_a_line(2);
+    let line5_start = app.active_document().tree().get_start_offset_of_a_line(5);
+    app.delete(line2_start, line5_start - line2_start);
+    // `delete` leaves the cursor at line 2; step locally to line 3 so Ctrl-o jumps to the clamped mark at line 2.
+    press_key(&mut app, KeyCode::Char('j'));
+    assert_eq!(app.active_document().current_hard_line(), 3);
+
+    // Jumping back clamps the deleted mark cleanly to edit start line 2.
+    press_ctrl_o(&mut app);
+    assert_eq!(app.active_document().current_hard_line(), 2);
+}

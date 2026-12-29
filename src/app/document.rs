@@ -31,10 +31,10 @@ struct UndoRedoState {
     index: usize,
     edit: SyntaxEdit,
     removed_diagnostics: Vec<Diagnostic>,
-    /// Exact per-edit `(start_line, old_end_line, new_end_line)` triples in
-    /// descending byte order for multi-edit batches. Empty for single-range
-    /// edits, which derive their line span from `edit`.
-    diag_line_edits: Vec<(u32, u32, u32)>,
+    /// Exact per-edit line ranges in descending byte order for multi-edit
+    /// batches. Empty for single-range edits, which derive their line span
+    /// from `edit`.
+    batch_line_edits: Vec<LineEdit>,
 }
 
 #[derive(Debug)]
@@ -210,6 +210,70 @@ impl DocumentLspState {
             Self::NoUri => panic!("cannot set version on NoUri document"),
         }
     }
+}
+
+/// Line-range delta of a single buffer edit in 0-based hard-line coordinates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct LineEdit {
+    pub(super) start_line: usize,
+    pub(super) old_end_line: usize,
+    pub(super) new_end_line: usize,
+}
+
+impl LineEdit {
+    #[must_use]
+    pub(super) const fn new(start_line: usize, old_end_line: usize, new_end_line: usize) -> Self {
+        Self {
+            start_line,
+            old_end_line,
+            new_end_line,
+        }
+    }
+
+    #[must_use]
+    pub(super) const fn inverted(self) -> Self {
+        Self {
+            start_line: self.start_line,
+            old_end_line: self.new_end_line,
+            new_end_line: self.old_end_line,
+        }
+    }
+
+    #[must_use]
+    pub(super) const fn is_line_count_unchanged(self) -> bool {
+        self.old_end_line == self.new_end_line
+    }
+
+    fn as_u32_triple(self) -> (u32, u32, u32) {
+        (
+            u32::try_from(self.start_line).unwrap_or(u32::MAX),
+            u32::try_from(self.old_end_line).unwrap_or(u32::MAX),
+            u32::try_from(self.new_end_line).unwrap_or(u32::MAX),
+        )
+    }
+}
+
+/// Zero-allocation line-edit payload emitted by committed document mutations.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum LineEdits {
+    None,
+    Single(LineEdit),
+    Batch(Vec<LineEdit>),
+}
+
+/// Outcome of a committed [`EditorDocument`] mutation carrying both optional
+/// LSP sync information and exact line-edit deltas for jump-list maintenance.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct DocumentMutation {
+    pub(super) lsp_delta: Option<DocumentEditDelta>,
+    pub(super) line_edits: LineEdits,
+}
+
+/// Result of attempting to apply a batch of [`ByteEdit`]s.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ApplyByteEditsResult {
+    pub(super) outcome: ApplyEditsOutcome,
+    pub(super) line_edits: LineEdits,
 }
 
 /// Delta describing an edit committed to an [`EditorDocument`] for optional
@@ -432,7 +496,7 @@ impl EditorDocument {
             top_visible_line: self.viewport.top_visible_line(),
             edit,
             removed_diagnostics: Vec::new(),
-            diag_line_edits: Vec::new(),
+            batch_line_edits: Vec::new(),
         }
     }
 
@@ -476,8 +540,9 @@ impl EditorDocument {
 
     /// Inserts `new_content` at byte `offset` (clamped to the end of the buffer).
     ///
-    /// Returns an incremental [`DocumentEditDelta`] when `lsp.is_open()` is true.
-    pub(super) fn insert(&mut self, offset: usize, new_content: &str) -> Option<DocumentEditDelta> {
+    /// Returns a [`DocumentMutation`] carrying line-edit deltas and an optional
+    /// incremental [`DocumentEditDelta`] when `lsp.is_open()` is true.
+    pub(super) fn insert(&mut self, offset: usize, new_content: &str) -> Option<DocumentMutation> {
         if new_content.is_empty() {
             return None;
         }
@@ -532,23 +597,31 @@ impl EditorDocument {
             new_hard_lines_added,
         );
         self.reparse_syntax(edit);
-        snapshot.removed_diagnostics = self.diagnostics.apply_line_edit(
-            u32::try_from(edit.start_position.row).unwrap_or(u32::MAX),
-            u32::try_from(edit.old_end_position.row).unwrap_or(u32::MAX),
-            u32::try_from(edit.new_end_position.row).unwrap_or(u32::MAX),
+        let line_edit = LineEdit::new(
+            edit.start_position.row,
+            edit.old_end_position.row,
+            edit.new_end_position.row,
         );
+        let (start_l, old_end_l, new_end_l) = line_edit.as_u32_triple();
+        snapshot.removed_diagnostics = self
+            .diagnostics
+            .apply_line_edit(start_l, old_end_l, new_end_l);
         self.push_undo_state(snapshot);
-        lsp_opened.then(|| DocumentEditDelta::Incremental {
-            start: start_pos,
-            end: start_pos,
-            text: new_content.to_string(),
+        Some(DocumentMutation {
+            lsp_delta: lsp_opened.then(|| DocumentEditDelta::Incremental {
+                start: start_pos,
+                end: start_pos,
+                text: new_content.to_string(),
+            }),
+            line_edits: LineEdits::Single(line_edit),
         })
     }
 
     /// Deletes up to `length` bytes starting at byte `offset`.
     ///
-    /// Returns an incremental [`DocumentEditDelta`] when `lsp.is_open()` is true.
-    pub(super) fn delete(&mut self, offset: usize, length: usize) -> Option<DocumentEditDelta> {
+    /// Returns a [`DocumentMutation`] carrying line-edit deltas and an optional
+    /// incremental [`DocumentEditDelta`] when `lsp.is_open()` is true.
+    pub(super) fn delete(&mut self, offset: usize, length: usize) -> Option<DocumentMutation> {
         let tree_len = self.buffer.tree().get_tree_len();
         if length == 0 || offset >= tree_len {
             return None;
@@ -603,16 +676,23 @@ impl EditorDocument {
         self.viewport
             .sync_after_deletion(self.buffer.tree(), offset, removed_lines_count);
         self.reparse_syntax(edit);
-        snapshot.removed_diagnostics = self.diagnostics.apply_line_edit(
-            u32::try_from(edit.start_position.row).unwrap_or(u32::MAX),
-            u32::try_from(edit.old_end_position.row).unwrap_or(u32::MAX),
-            u32::try_from(edit.new_end_position.row).unwrap_or(u32::MAX),
+        let line_edit = LineEdit::new(
+            edit.start_position.row,
+            edit.old_end_position.row,
+            edit.new_end_position.row,
         );
+        let (start_l, old_end_l, new_end_l) = line_edit.as_u32_triple();
+        snapshot.removed_diagnostics = self
+            .diagnostics
+            .apply_line_edit(start_l, old_end_l, new_end_l);
         self.push_undo_state(snapshot);
-        lsp_opened.then(|| DocumentEditDelta::Incremental {
-            start: start_pos,
-            end: end_pos,
-            text: String::new(),
+        Some(DocumentMutation {
+            lsp_delta: lsp_opened.then(|| DocumentEditDelta::Incremental {
+                start: start_pos,
+                end: end_pos,
+                text: String::new(),
+            }),
+            line_edits: LineEdits::Single(line_edit),
         })
     }
 
@@ -624,9 +704,12 @@ impl EditorDocument {
         &mut self,
         edits: Vec<ByteEdit>,
         placement: CursorPlacement,
-    ) -> ApplyEditsOutcome {
+    ) -> ApplyByteEditsResult {
         if edits.is_empty() {
-            return ApplyEditsOutcome::NoOp;
+            return ApplyByteEditsResult {
+                outcome: ApplyEditsOutcome::NoOp,
+                line_edits: LineEdits::None,
+            };
         }
         let tree_len = self.buffer.tree().get_tree_len();
         let mut normalized: Vec<(usize, usize, String, usize)> = edits
@@ -651,7 +734,10 @@ impl EditorDocument {
         // Reject overlapping edits rather than corrupting the buffer.
         for pair in normalized.windows(2) {
             if pair[1].1 > pair[0].0 {
-                return ApplyEditsOutcome::OverlappingRejected;
+                return ApplyByteEditsResult {
+                    outcome: ApplyEditsOutcome::OverlappingRejected,
+                    line_edits: LineEdits::None,
+                };
             }
         }
 
@@ -673,7 +759,10 @@ impl EditorDocument {
         });
 
         if normalized.is_empty() {
-            return ApplyEditsOutcome::NoOp;
+            return ApplyByteEditsResult {
+                outcome: ApplyEditsOutcome::NoOp,
+                line_edits: LineEdits::None,
+            };
         }
 
         let orig_cursor = self.viewport.cursor_index();
@@ -685,7 +774,10 @@ impl EditorDocument {
             normalized.iter().map(|(s, _, _, _)| *s).min(),
             normalized.iter().map(|(_, e, _, _)| *e).max(),
         ) else {
-            return ApplyEditsOutcome::NoOp;
+            return ApplyByteEditsResult {
+                outcome: ApplyEditsOutcome::NoOp,
+                line_edits: LineEdits::None,
+            };
         };
         let total_delta: i128 = normalized
             .iter()
@@ -712,22 +804,16 @@ impl EditorDocument {
             new_end_position: Point::new(0, 0),
         };
 
-        let diag_line_edits: Vec<(u32, u32, u32)> = if self.diagnostics.is_empty() {
-            Vec::new()
-        } else {
+        let batch_line_edits: Vec<LineEdit> = {
             let tree = self.buffer.tree();
             normalized
                 .iter()
                 .map(|(start, end, new_text, _)| {
-                    let start_line =
-                        u32::try_from(tree.get_line_and_offset_at(*start).0).unwrap_or(u32::MAX);
-                    let old_end_line =
-                        u32::try_from(tree.get_line_and_offset_at(*end).0).unwrap_or(u32::MAX);
-                    let added_lines =
-                        u32::try_from(new_text.bytes().filter(|&b| b == b'\n').count())
-                            .unwrap_or(u32::MAX);
+                    let start_line = tree.get_line_and_offset_at(*start).0;
+                    let old_end_line = tree.get_line_and_offset_at(*end).0;
+                    let added_lines = new_text.bytes().filter(|&b| b == b'\n').count();
                     let new_end_line = start_line.saturating_add(added_lines);
-                    (start_line, old_end_line, new_end_line)
+                    LineEdit::new(start_line, old_end_line, new_end_line)
                 })
                 .collect()
         };
@@ -804,22 +890,28 @@ impl EditorDocument {
         );
         self.reparse_syntax(batch_byte_edit);
         let mut removed_diagnostics = Vec::new();
-        for &(start_line, old_end_line, new_end_line) in &diag_line_edits {
-            removed_diagnostics.extend(self.diagnostics.apply_line_edit(
-                start_line,
-                old_end_line,
-                new_end_line,
-            ));
+        if !self.diagnostics.is_empty() {
+            for &line_edit in &batch_line_edits {
+                let (start_line, old_end_line, new_end_line) = line_edit.as_u32_triple();
+                removed_diagnostics.extend(self.diagnostics.apply_line_edit(
+                    start_line,
+                    old_end_line,
+                    new_end_line,
+                ));
+            }
         }
         snapshot.removed_diagnostics = removed_diagnostics;
-        snapshot.diag_line_edits = diag_line_edits;
+        snapshot.batch_line_edits.clone_from(&batch_line_edits);
         self.push_undo_state(snapshot);
-        ApplyEditsOutcome::Applied
+        ApplyByteEditsResult {
+            outcome: ApplyEditsOutcome::Applied,
+            line_edits: LineEdits::Batch(batch_line_edits),
+        }
     }
 
     /// Reverts the most recent edit, keeping undo/redo metadata, viewport,
     /// syntax tree, and diagnostics in lockstep.
-    pub(super) fn undo(&mut self) -> Option<DocumentEditDelta> {
+    pub(super) fn undo(&mut self) -> Option<DocumentMutation> {
         let previous = self.undo_states.pop_back()?;
         let mut redo_snapshot = self.snapshot(previous.edit);
         let undone = self.buffer.undo();
@@ -841,33 +933,49 @@ impl EditorDocument {
             new_end_position: previous.edit.old_end_position,
         };
         self.reparse_syntax(inverse_edit);
-        let redo_removed = if previous.diag_line_edits.is_empty() {
-            self.diagnostics.apply_line_edit(
-                u32::try_from(inverse_edit.start_position.row).unwrap_or(u32::MAX),
-                u32::try_from(inverse_edit.old_end_position.row).unwrap_or(u32::MAX),
-                u32::try_from(inverse_edit.new_end_position.row).unwrap_or(u32::MAX),
-            )
+        let (line_edits, redo_removed) = if previous.batch_line_edits.is_empty() {
+            let line_edit = LineEdit::new(
+                inverse_edit.start_position.row,
+                inverse_edit.old_end_position.row,
+                inverse_edit.new_end_position.row,
+            );
+            let (start_l, old_end_l, new_end_l) = line_edit.as_u32_triple();
+            let removed = self
+                .diagnostics
+                .apply_line_edit(start_l, old_end_l, new_end_l);
+            (LineEdits::Single(line_edit), removed)
         } else {
+            let inverted: Vec<LineEdit> = previous
+                .batch_line_edits
+                .iter()
+                .rev()
+                .map(|e| e.inverted())
+                .collect();
             let mut removed = Vec::new();
-            for &(start_line, old_end_line, new_end_line) in previous.diag_line_edits.iter().rev() {
-                removed.extend(self.diagnostics.apply_line_edit(
-                    start_line,
-                    new_end_line,
-                    old_end_line,
-                ));
+            if !self.diagnostics.is_empty() {
+                for &line_edit in &inverted {
+                    let (start_l, old_end_l, new_end_l) = line_edit.as_u32_triple();
+                    removed.extend(
+                        self.diagnostics
+                            .apply_line_edit(start_l, old_end_l, new_end_l),
+                    );
+                }
             }
-            removed
+            (LineEdits::Batch(inverted), removed)
         };
         self.diagnostics.restore(previous.removed_diagnostics);
         redo_snapshot.removed_diagnostics = redo_removed;
-        redo_snapshot.diag_line_edits = previous.diag_line_edits;
+        redo_snapshot.batch_line_edits = previous.batch_line_edits;
         self.push_redo_state(redo_snapshot);
-        self.lsp.is_open().then_some(DocumentEditDelta::Full)
+        Some(DocumentMutation {
+            lsp_delta: self.lsp.is_open().then_some(DocumentEditDelta::Full),
+            line_edits,
+        })
     }
 
     /// Reapplies the most recently undone edit, keeping undo/redo metadata,
     /// viewport, syntax tree, and diagnostics in lockstep.
-    pub(super) fn redo(&mut self) -> Option<DocumentEditDelta> {
+    pub(super) fn redo(&mut self) -> Option<DocumentMutation> {
         let next = self.redo_states.pop_back()?;
         let mut undo_snapshot = self.snapshot(next.edit);
         let redone = self.buffer.redo();
@@ -878,28 +986,38 @@ impl EditorDocument {
         self.viewport
             .restore_top_and_cursor(self.buffer.tree(), next.top_visible_line, next.index);
         self.reparse_syntax(next.edit);
-        let undo_removed = if next.diag_line_edits.is_empty() {
-            self.diagnostics.apply_line_edit(
-                u32::try_from(next.edit.start_position.row).unwrap_or(u32::MAX),
-                u32::try_from(next.edit.old_end_position.row).unwrap_or(u32::MAX),
-                u32::try_from(next.edit.new_end_position.row).unwrap_or(u32::MAX),
-            )
+        let (line_edits, undo_removed) = if next.batch_line_edits.is_empty() {
+            let line_edit = LineEdit::new(
+                next.edit.start_position.row,
+                next.edit.old_end_position.row,
+                next.edit.new_end_position.row,
+            );
+            let (start_l, old_end_l, new_end_l) = line_edit.as_u32_triple();
+            let removed = self
+                .diagnostics
+                .apply_line_edit(start_l, old_end_l, new_end_l);
+            (LineEdits::Single(line_edit), removed)
         } else {
             let mut removed = Vec::new();
-            for &(start_line, old_end_line, new_end_line) in &next.diag_line_edits {
-                removed.extend(self.diagnostics.apply_line_edit(
-                    start_line,
-                    old_end_line,
-                    new_end_line,
-                ));
+            if !self.diagnostics.is_empty() {
+                for &line_edit in &next.batch_line_edits {
+                    let (start_l, old_end_l, new_end_l) = line_edit.as_u32_triple();
+                    removed.extend(
+                        self.diagnostics
+                            .apply_line_edit(start_l, old_end_l, new_end_l),
+                    );
+                }
             }
-            removed
+            (LineEdits::Batch(next.batch_line_edits.clone()), removed)
         };
         self.diagnostics.restore(next.removed_diagnostics);
         undo_snapshot.removed_diagnostics = undo_removed;
-        undo_snapshot.diag_line_edits = next.diag_line_edits;
+        undo_snapshot.batch_line_edits = next.batch_line_edits;
         self.push_undo_state(undo_snapshot);
-        self.lsp.is_open().then_some(DocumentEditDelta::Full)
+        Some(DocumentMutation {
+            lsp_delta: self.lsp.is_open().then_some(DocumentEditDelta::Full),
+            line_edits,
+        })
     }
 
     #[cfg(test)]
@@ -1009,8 +1127,8 @@ mod tests {
         assert_eq!(doc.undo_len(), 0);
         assert_eq!(doc.redo_len(), 0);
 
-        // Closed document emits no LSP delta.
-        assert_eq!(doc.insert(0, "// hi\n"), None);
+        // Closed document emits no LSP delta, but still reports line edits.
+        assert_eq!(doc.insert(0, "// hi\n").unwrap().lsp_delta, None);
         assert!(doc.is_dirty());
         assert_eq!(doc.undo_len(), 1);
         assert_eq!(doc.redo_len(), 0);
@@ -1026,7 +1144,7 @@ mod tests {
         // Open document emits Incremental/Full deltas with UTF-16 positions.
         doc.lsp.mark_opened();
         assert_eq!(
-            doc.insert(3, "🦀 "),
+            doc.insert(3, "🦀 ").unwrap().lsp_delta,
             Some(DocumentEditDelta::Incremental {
                 start: LspPosition::new(0, 3),
                 end: LspPosition::new(0, 3),
@@ -1039,7 +1157,7 @@ mod tests {
         // Deleting after surrogate pair computes UTF-16 end accurately.
         let hi_offset = doc_text(&doc).find("hi").unwrap();
         assert_eq!(
-            doc.delete(hi_offset, 2),
+            doc.delete(hi_offset, 2).unwrap().lsp_delta,
             Some(DocumentEditDelta::Incremental {
                 start: LspPosition::new(0, 6),
                 end: LspPosition::new(0, 8),
@@ -1050,28 +1168,28 @@ mod tests {
         assert_eq!(doc.undo_len(), 3);
 
         // Undo emits Full delta and pushes onto redo stack.
-        assert_eq!(doc.undo(), Some(DocumentEditDelta::Full));
+        assert_eq!(doc.undo().unwrap().lsp_delta, Some(DocumentEditDelta::Full));
         assert_eq!(doc_text(&doc), "// 🦀 hi\nfn main() {}\n");
         assert_eq!(doc.undo_len(), 2);
         assert_eq!(doc.redo_len(), 1);
 
         // Redo replays the delete and emits Full delta.
-        assert_eq!(doc.redo(), Some(DocumentEditDelta::Full));
+        assert_eq!(doc.redo().unwrap().lsp_delta, Some(DocumentEditDelta::Full));
         assert_eq!(doc_text(&doc), "// 🦀 \nfn main() {}\n");
         assert_eq!(doc.undo_len(), 3);
         assert_eq!(doc.redo_len(), 0);
 
         // New edit clears redo stack.
-        assert_eq!(doc.undo(), Some(DocumentEditDelta::Full));
+        assert_eq!(doc.undo().unwrap().lsp_delta, Some(DocumentEditDelta::Full));
         assert_eq!(doc.redo_len(), 1);
         doc.lsp.mark_closed();
-        assert_eq!(doc.insert(0, "/*ok*/"), None);
+        assert_eq!(doc.insert(0, "/*ok*/").unwrap().lsp_delta, None);
         assert_eq!(doc.redo_len(), 0);
 
-        // Undoing past empty stack returns None cleanly; undo keeps document dirty.
+        // Undoing with LSP closed emits no LSP delta; undoing past empty stack returns None cleanly; undo keeps document dirty.
         doc.mark_clean();
         assert!(!doc.is_dirty());
-        assert_eq!(doc.undo(), None);
+        assert_eq!(doc.undo().unwrap().lsp_delta, None);
         assert!(doc.is_dirty());
         while doc.undo_len() > 0 {
             doc.undo();
@@ -1089,7 +1207,8 @@ mod tests {
 
         // Empty and identical edits are NoOp.
         assert_eq!(
-            doc.apply_byte_edits(vec![], CursorPlacement::TrackByteOffset),
+            doc.apply_byte_edits(vec![], CursorPlacement::TrackByteOffset)
+                .outcome,
             ApplyEditsOutcome::NoOp
         );
         assert_eq!(
@@ -1100,7 +1219,8 @@ mod tests {
                     new_text: "alpha".to_string(),
                 }],
                 CursorPlacement::TrackByteOffset,
-            ),
+            )
+            .outcome,
             ApplyEditsOutcome::NoOp
         );
         assert_eq!(doc.undo_len(), 0);
@@ -1121,7 +1241,8 @@ mod tests {
                     },
                 ],
                 CursorPlacement::TrackByteOffset,
-            ),
+            )
+            .outcome,
             ApplyEditsOutcome::OverlappingRejected
         );
         assert_eq!(doc_text(&doc), "alpha beta gamma\n");
@@ -1143,7 +1264,8 @@ mod tests {
                     },
                 ],
                 CursorPlacement::TrackByteOffset,
-            ),
+            )
+            .outcome,
             ApplyEditsOutcome::Applied
         );
         assert_eq!(doc_text(&doc), "alpha beta12 gamma\n");
@@ -1163,7 +1285,8 @@ mod tests {
                     new_text: "ALPHABET".to_string(),
                 }],
                 CursorPlacement::PreserveLineCol,
-            ),
+            )
+            .outcome,
             ApplyEditsOutcome::Applied
         );
         assert_eq!(doc_text(&doc), "ALPHABET beta12 gamma\n");

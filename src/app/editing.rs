@@ -1065,9 +1065,38 @@ impl App {
         doc.viewport.selection_range(doc.tree(), doc.cursor_mode())
     }
 
-    /// Forwards a committed document edit to the language server, if any.
-    fn dispatch_document_edit_delta(&mut self, delta: Option<DocumentEditDelta>) {
-        match delta {
+    pub(super) fn apply_jumplist_line_edits(
+        &mut self,
+        buffer_id: crate::buffer::BufferId,
+        line_edits: &LineEdits,
+    ) {
+        let Some(ws) = self.editor_mut() else {
+            return;
+        };
+        let jumplist = ws.jumplist_mut();
+        match line_edits {
+            LineEdits::None => {}
+            LineEdits::Single(edit) => jumplist.apply_line_edit(buffer_id, *edit),
+            LineEdits::Batch(edits) => {
+                for &edit in edits {
+                    jumplist.apply_line_edit(buffer_id, edit);
+                }
+            }
+        }
+    }
+
+    /// Propagates a committed document mutation's line edits to the workspace
+    /// jump list and forwards any LSP sync delta to the language server.
+    fn dispatch_document_mutation(
+        &mut self,
+        buffer_id: crate::buffer::BufferId,
+        mutation: Option<DocumentMutation>,
+    ) {
+        let Some(mutation) = mutation else {
+            return;
+        };
+        self.apply_jumplist_line_edits(buffer_id, &mutation.line_edits);
+        match mutation.lsp_delta {
             Some(DocumentEditDelta::Incremental { start, end, text }) => {
                 self.lsp_did_change_incremental(start, end, text);
             }
@@ -1077,23 +1106,27 @@ impl App {
     }
 
     pub(super) fn undo(&mut self) {
-        let delta = self.active_document_mut().undo();
-        self.dispatch_document_edit_delta(delta);
+        let buffer_id = self.active_document().id();
+        let mutation = self.active_document_mut().undo();
+        self.dispatch_document_mutation(buffer_id, mutation);
     }
 
     pub(super) fn redo(&mut self) {
-        let delta = self.active_document_mut().redo();
-        self.dispatch_document_edit_delta(delta);
+        let buffer_id = self.active_document().id();
+        let mutation = self.active_document_mut().redo();
+        self.dispatch_document_mutation(buffer_id, mutation);
     }
 
     pub(super) fn delete(&mut self, offset: usize, length: usize) {
-        let delta = self.active_document_mut().delete(offset, length);
-        self.dispatch_document_edit_delta(delta);
+        let buffer_id = self.active_document().id();
+        let mutation = self.active_document_mut().delete(offset, length);
+        self.dispatch_document_mutation(buffer_id, mutation);
     }
 
     pub(super) fn insert(&mut self, offset: usize, new_content: &str) {
-        let delta = self.active_document_mut().insert(offset, new_content);
-        self.dispatch_document_edit_delta(delta);
+        let buffer_id = self.active_document().id();
+        let mutation = self.active_document_mut().insert(offset, new_content);
+        self.dispatch_document_mutation(buffer_id, mutation);
     }
     pub(super) fn matching_closing_pair(ch: char) -> Option<char> {
         match ch {

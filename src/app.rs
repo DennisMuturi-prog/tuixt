@@ -37,7 +37,10 @@ use completion::{
     CompletionResolvePlan, CompletionTriggerSource,
 };
 use diagnostics::{DiagnosticDirection, DiagnosticFilter};
-use document::{ApplyEditsOutcome, ByteEdit, CursorPlacement, DocumentEditDelta, EditorDocument};
+use document::{
+    ApplyEditsOutcome, ByteEdit, CursorPlacement, DocumentEditDelta, DocumentMutation,
+    EditorDocument, LineEdits,
+};
 use explorer::FileExplorer;
 use init_screen::InitScreenState;
 use input::{EditorInputAction, EditorInputParser, OperatorContext};

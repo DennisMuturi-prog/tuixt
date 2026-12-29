@@ -1,3 +1,4 @@
+use super::document::LineEdit;
 use crate::buffer::BufferId;
 
 /// Maximum number of entries retained in the workspace jump list.
@@ -181,6 +182,30 @@ impl JumpList {
         for entry in &mut self.entries {
             if entry.buffer_id == old_id {
                 entry.buffer_id = new_id;
+            }
+        }
+    }
+
+    pub(super) fn apply_line_edit(&mut self, buffer_id: BufferId, edit: LineEdit) {
+        if edit.is_line_count_unchanged() {
+            return;
+        }
+        for entry in &mut self.entries {
+            if entry.buffer_id != buffer_id {
+                continue;
+            }
+            if entry.line > edit.old_end_line {
+                if edit.new_end_line >= edit.old_end_line {
+                    entry.line = entry
+                        .line
+                        .saturating_add(edit.new_end_line - edit.old_end_line);
+                } else {
+                    entry.line = entry
+                        .line
+                        .saturating_sub(edit.old_end_line - edit.new_end_line);
+                }
+            } else if entry.line >= edit.start_line {
+                entry.line = edit.start_line;
             }
         }
     }
