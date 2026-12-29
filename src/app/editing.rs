@@ -3,7 +3,7 @@ use std::{io, ops::Range, path::Path};
 use gen_lsp_types::{CompletionItemTextEdit, CompletionTriggerKind};
 
 use super::{input::has_ctrl_or_alt, *};
-use crate::{piece_tree::PieceTree, text::SearchDirection};
+use crate::{buffer::BufferId, piece_tree::PieceTree, text::SearchDirection};
 
 /// Maximum visible rows in completion and code-action popups.
 pub(super) const POPUP_MAX_VISIBLE: usize = 10;
@@ -273,8 +273,8 @@ impl App {
         };
         loop {
             let Some(entry) = self
-                .editor_mut()
-                .and_then(|ws| ws.jumplist_mut().entry(step.target_idx()).cloned())
+                .editor()
+                .and_then(|ws| ws.jumplist().entry(step.target_idx()).cloned())
             else {
                 if let Some(ws) = self.editor_mut() {
                     ws.jumplist_mut().abort_step(step);
@@ -1067,7 +1067,7 @@ impl App {
 
     pub(super) fn apply_jumplist_line_edits(
         &mut self,
-        buffer_id: crate::buffer::BufferId,
+        buffer_id: BufferId,
         line_edits: &LineEdits,
     ) {
         let Some(ws) = self.editor_mut() else {
@@ -1075,7 +1075,6 @@ impl App {
         };
         let jumplist = ws.jumplist_mut();
         match line_edits {
-            LineEdits::None => {}
             LineEdits::Single(edit) => jumplist.apply_line_edit(buffer_id, *edit),
             LineEdits::Batch(edits) => {
                 for &edit in edits {
@@ -1089,7 +1088,7 @@ impl App {
     /// jump list and forwards any LSP sync delta to the language server.
     fn dispatch_document_mutation(
         &mut self,
-        buffer_id: crate::buffer::BufferId,
+        buffer_id: BufferId,
         mutation: Option<DocumentMutation>,
     ) {
         let Some(mutation) = mutation else {

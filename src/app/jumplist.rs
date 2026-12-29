@@ -2,7 +2,7 @@ use super::document::LineEdit;
 use crate::buffer::BufferId;
 
 /// Maximum number of entries retained in the workspace jump list.
-pub(super) const MAX_JUMP_ENTRIES: usize = 100;
+const MAX_JUMP_ENTRIES: usize = 100;
 
 /// Direction of navigation through a [`JumpList`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,19 +20,29 @@ pub(super) struct JumpEntry {
     pub(super) byte_col: usize,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum HeadUpdate {
+    None,
+    Pushed { evicted_oldest: Option<JumpEntry> },
+    SameLineCol(usize),
+}
+
 /// In-flight jump-list traversal returned by [`JumpList::begin_step`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+///
+/// Must be finalized with either [`JumpList::commit_step`] or
+/// [`JumpList::abort_step`] so `entries` and `cursor` remain consistent.
+#[must_use = "call commit_step or abort_step to finalize an in-flight jump step"]
+#[derive(Debug, PartialEq, Eq)]
 pub(super) struct JumpStep {
     direction: JumpDirection,
     origin_idx: usize,
     target_idx: usize,
-    pushed_head: bool,
-    head_same_line_col: Option<usize>,
+    head_update: HeadUpdate,
 }
 
 impl JumpStep {
     #[must_use]
-    pub(super) fn target_idx(self) -> usize {
+    pub(super) fn target_idx(&self) -> usize {
         self.target_idx
     }
 }
@@ -56,6 +66,12 @@ impl JumpList {
         Self::default()
     }
 
+    fn push_bounded(&mut self, entry: JumpEntry) -> Option<JumpEntry> {
+        let evicted = (self.entries.len() == MAX_JUMP_ENTRIES).then(|| self.entries.remove(0));
+        self.entries.push(entry);
+        evicted
+    }
+
     pub(super) fn record(&mut self, entry: JumpEntry) {
         if self.cursor < self.entries.len() {
             self.entries.truncate(self.cursor + 1);
@@ -67,14 +83,12 @@ impl JumpList {
             last.byte_col = entry.byte_col;
             last.file_path = entry.file_path;
         } else {
-            if self.entries.len() == MAX_JUMP_ENTRIES {
-                self.entries.remove(0);
-            }
-            self.entries.push(entry);
+            let _ = self.push_bounded(entry);
         }
         self.cursor = self.entries.len();
     }
 
+    #[must_use]
     pub(super) fn begin_step(
         &mut self,
         direction: JumpDirection,
@@ -84,34 +98,35 @@ impl JumpList {
         let count = count.max(1);
         match direction {
             JumpDirection::Backward => {
-                let (origin_idx, pushed_head, head_same_line_col) =
-                    if self.cursor == self.entries.len() {
-                        let last = self.entries.last()?;
-                        if last.buffer_id == current.buffer_id && last.line == current.line {
-                            if self.entries.len() == 1 {
-                                return None;
-                            }
-                            (self.entries.len() - 1, false, Some(current.byte_col))
-                        } else {
-                            if self.entries.len() == MAX_JUMP_ENTRIES {
-                                self.entries.remove(0);
-                            }
-                            self.entries.push(current);
-                            (self.entries.len() - 1, true, None)
-                        }
-                    } else {
-                        if self.cursor == 0 {
+                let (origin_idx, head_update) = if self.cursor == self.entries.len() {
+                    let last = self.entries.last()?;
+                    if last.buffer_id == current.buffer_id && last.line == current.line {
+                        if self.entries.len() == 1 {
                             return None;
                         }
-                        (self.cursor, false, None)
-                    };
+                        (
+                            self.entries.len() - 1,
+                            HeadUpdate::SameLineCol(current.byte_col),
+                        )
+                    } else {
+                        let evicted_oldest = self.push_bounded(current);
+                        (
+                            self.entries.len() - 1,
+                            HeadUpdate::Pushed { evicted_oldest },
+                        )
+                    }
+                } else {
+                    if self.cursor == 0 {
+                        return None;
+                    }
+                    (self.cursor, HeadUpdate::None)
+                };
                 let target_idx = origin_idx.saturating_sub(count);
                 Some(JumpStep {
                     direction,
                     origin_idx,
                     target_idx,
-                    pushed_head,
-                    head_same_line_col,
+                    head_update,
                 })
             }
             JumpDirection::Forward => {
@@ -126,8 +141,7 @@ impl JumpList {
                     direction,
                     origin_idx: self.cursor,
                     target_idx,
-                    pushed_head: false,
-                    head_same_line_col: None,
+                    head_update: HeadUpdate::None,
                 })
             }
         }
@@ -139,7 +153,7 @@ impl JumpList {
     }
 
     pub(super) fn commit_step(&mut self, step: JumpStep) {
-        if let Some(col) = step.head_same_line_col
+        if let HeadUpdate::SameLineCol(col) = step.head_update
             && let Some(head) = self.entries.get_mut(step.origin_idx)
         {
             head.byte_col = col;
@@ -170,11 +184,20 @@ impl JumpList {
     }
 
     pub(super) fn abort_step(&mut self, step: JumpStep) {
-        if step.pushed_head {
-            self.entries.pop();
-            self.cursor = self.entries.len();
-        } else if step.head_same_line_col.is_some() {
-            self.cursor = self.entries.len();
+        match step.head_update {
+            HeadUpdate::Pushed { evicted_oldest } => {
+                self.entries.pop();
+                if let Some(evicted) = evicted_oldest {
+                    self.entries.insert(0, evicted);
+                }
+                self.cursor = self.entries.len();
+            }
+            HeadUpdate::SameLineCol(_) => {
+                self.cursor = self.entries.len();
+            }
+            HeadUpdate::None => {
+                self.cursor = step.origin_idx.min(self.entries.len());
+            }
         }
     }
 

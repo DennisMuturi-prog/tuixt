@@ -38,8 +38,8 @@ use completion::{
 };
 use diagnostics::{DiagnosticDirection, DiagnosticFilter};
 use document::{
-    ApplyEditsOutcome, ByteEdit, CursorPlacement, DocumentEditDelta, DocumentMutation,
-    EditorDocument, LineEdits,
+    ApplyByteEditsResult, ApplyEditsOutcome, ByteEdit, CursorPlacement, DocumentEditDelta,
+    DocumentMutation, EditorDocument, LineEdits,
 };
 use explorer::FileExplorer;
 use init_screen::InitScreenState;
@@ -161,6 +161,10 @@ impl EditorWorkspace {
 
     fn set_close_tab_confirm(&mut self, value: bool) {
         self.close_tab_confirm = value;
+    }
+
+    fn jumplist(&self) -> &JumpList {
+        &self.jumplist
     }
 
     fn jumplist_mut(&mut self) -> &mut JumpList {

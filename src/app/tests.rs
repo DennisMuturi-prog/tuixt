@@ -3061,10 +3061,9 @@ fn jumplist_stack_truncates_forward_history_and_supports_counts_and_boundaries()
 fn jumplist_deduplicates_consecutive_same_line_and_caps_at_100_entries() {
     let mut app = make_test_app(&make_numbered_lines(120));
 
-    // Jump from line 0 -> 5, move locally to col 4 on line 5, jump -> 10,
-    // move locally back to line 5 col 7, wait: that's non-consecutive.
-    // Test consecutive same-line dedupe: line 0 -> 5 (move to col 4) -> 10.
-    // Then press Ctrl-o to line 5, Ctrl-o to line 0.
+    // Consecutive same-line dedupe: line 0 -> line 5 (col 4) -> line 10,
+    // step back to line 5 (col 4), move to col 2, jump to line 15, then verify
+    // line 5 was updated in place without leaving a duplicate entry.
     press_digits(&mut app, 6);
     press_key(&mut app, KeyCode::Char('g'));
     press_key(&mut app, KeyCode::Char('g'));
@@ -3528,6 +3527,13 @@ fn jumplist_records_same_and_cross_file_lsp_definition_and_ignores_invalid_respo
             LspRange::new(LspPosition::new(0, 0), LspPosition::new(0, 0)),
         )],
     );
+    let failed_token = app.lsp.track_request_for_test(LspRequestKind::Definition);
+    app.process_ui_event(UIEvent::Lsp(Box::new(LspEvent::RequestFailed {
+        token: failed_token,
+        kind: LspRequestKind::Definition,
+        message: "server error".to_string(),
+    })))
+    .unwrap();
     let cancelled_token = app.lsp.track_request_for_test(LspRequestKind::Definition);
     app.process_ui_event(UIEvent::Lsp(Box::new(LspEvent::RequestCancelled {
         token: cancelled_token,
@@ -3767,11 +3773,79 @@ fn jumplist_skips_deleted_and_closed_unnamed_entries_and_resets_when_all_tabs_cl
     assert_eq!(app.active_document().current_hard_line(), 2);
     assert!(app.active_document().lsp_status_message.is_none());
 
-    // Pressing Ctrl-o again skips closed unnamed buffer and stays cleanly on a.rs line 2.
+    // Pressing Ctrl-o again skips closed unnamed buffer and stays cleanly on a.rs line 2,
+    // while keeping cursor positioned at a.rs so Ctrl-i still advances forward to b.rs.
     press_ctrl_o(&mut app);
     assert_eq!(app.active_document().file_path, file_a);
     assert_eq!(app.active_document().current_hard_line(), 2);
     assert!(app.active_document().lsp_status_message.is_none());
+    press_ctrl_i(&mut app);
+    assert_eq!(app.active_document().file_path, file_b);
+    press_ctrl_o(&mut app);
+    assert_eq!(app.active_document().file_path, file_a);
+    assert_eq!(app.active_document().current_hard_line(), 2);
+
+    // Multi-dead backward count while browsing history keeps cursor in bounds
+    // even when old cursor exceeds remaining entries.len().
+    let (_ui_tx3, ui_rx3) = mpsc::channel();
+    let mut multi_dead = App::with_viewport("u0\nu1\n", 80, 24, false, String::new(), ui_rx3);
+    let mem_multi = crate::fs::MemoryFs::with_cwd("/ws");
+    mem_multi.add_file(file_a, "a0\na1\na2\n");
+    mem_multi.add_file(file_del, "d0\nd1\n");
+    mem_multi.add_file(file_b, "b0\nb1\nb2\n");
+    multi_dead.set_fs(mem_multi);
+    multi_dead
+        .active_document_mut()
+        .compute_line_starts_with_no_wrap();
+    // Record 3 dead entries: unnamed:0 -> unnamed:2 -> deleted.rs:0 -> a.rs:1 -> b.rs:2.
+    press_key(&mut multi_dead, KeyCode::Char('G'));
+    deliver_definition(
+        &mut multi_dead,
+        vec![Location::new(
+            file_path_to_uri(file_del).unwrap(),
+            LspRange::new(LspPosition::new(0, 0), LspPosition::new(0, 0)),
+        )],
+    );
+    deliver_definition(
+        &mut multi_dead,
+        vec![Location::new(
+            uri_a.clone(),
+            LspRange::new(LspPosition::new(1, 0), LspPosition::new(1, 0)),
+        )],
+    );
+    deliver_definition(
+        &mut multi_dead,
+        vec![Location::new(
+            file_path_to_uri(file_b).unwrap(),
+            LspRange::new(LspPosition::new(2, 0), LspPosition::new(2, 0)),
+        )],
+    );
+    // Close unnamed and deleted.rs, and remove deleted.rs from the filesystem.
+    multi_dead.switch_tab(0); // unnamed
+    multi_dead.close_current_tab();
+    multi_dead.switch_tab(0); // deleted.rs
+    multi_dead.close_current_tab();
+    let mem_multi_after = crate::fs::MemoryFs::with_cwd("/ws");
+    mem_multi_after.add_file(file_a, "a0\na1\na2\n");
+    mem_multi_after.add_file(file_b, "b0\nb1\nb2\n");
+    multi_dead.set_fs(mem_multi_after);
+
+    // Open tabs: [a.rs, b.rs]; entries: [unnamed:0(dead), unnamed:2(dead), deleted:0(dead), a.rs:1].
+    multi_dead.switch_tab(1); // b.rs
+    press_ctrl_o(&mut multi_dead); // lands on a.rs:1 (cursor = 3, head b.rs:2 saved at idx 4)
+    assert_eq!(multi_dead.active_document().file_path, file_a);
+    assert_eq!(multi_dead.active_document().current_hard_line(), 1);
+    press_digits(&mut multi_dead, 2);
+    press_ctrl_o(&mut multi_dead); // prunes all 3 dead entries; entries.len() == 2 < old cursor 3
+    assert_eq!(multi_dead.active_document().file_path, file_a);
+    assert_eq!(multi_dead.active_document().current_hard_line(), 1);
+    assert!(multi_dead.active_document().lsp_status_message.is_none());
+    press_ctrl_i(&mut multi_dead); // cursor must point at idx 0 (a.rs:1) so Ctrl-i jumps to b.rs:2
+    assert_eq!(multi_dead.active_document().file_path, file_b);
+    assert_eq!(multi_dead.active_document().current_hard_line(), 2);
+    press_ctrl_o(&mut multi_dead); // returns cleanly to a.rs:1
+    assert_eq!(multi_dead.active_document().file_path, file_a);
+    assert_eq!(multi_dead.active_document().current_hard_line(), 1);
 
     // Closing all tabs resets the workspace jump list cleanly.
     app.close_current_tab();
@@ -3872,9 +3946,8 @@ fn jumplist_shifts_marks_on_insert_delete_undo_redo_and_isolates_other_tabs() {
     assert_eq!(app.active_document().file_path, file_a);
     assert_eq!(app.active_document().current_hard_line(), 8);
 
-    // Redo insert: a.rs line 8 shifts back to 10.
+    // Redo insert: a.rs line 8 shifts back to 10; verify via b.rs round-trip.
     press_key_mod(&mut app, KeyCode::Char('r'), KeyModifiers::CONTROL);
-    // Currently at line 8's cursor; jump to line 0 via local `gg`? No, check via b.rs round-trip.
     press_ctrl_i(&mut app);
     assert_eq!(app.active_document().file_path, file_b);
     press_ctrl_o(&mut app);

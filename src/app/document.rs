@@ -253,10 +253,12 @@ impl LineEdit {
     }
 }
 
-/// Zero-allocation line-edit payload emitted by committed document mutations.
+/// Line-edit payload emitted by committed document mutations.
+///
+/// `Single` avoids heap allocation; `Batch` carries per-edit deltas in
+/// application order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum LineEdits {
-    None,
     Single(LineEdit),
     Batch(Vec<LineEdit>),
 }
@@ -271,9 +273,22 @@ pub(super) struct DocumentMutation {
 
 /// Result of attempting to apply a batch of [`ByteEdit`]s.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct ApplyByteEditsResult {
-    pub(super) outcome: ApplyEditsOutcome,
-    pub(super) line_edits: LineEdits,
+pub(super) enum ApplyByteEditsResult {
+    Applied(Vec<LineEdit>),
+    NoOp,
+    OverlappingRejected,
+}
+
+#[cfg(test)]
+impl ApplyByteEditsResult {
+    #[must_use]
+    pub(super) const fn outcome(&self) -> ApplyEditsOutcome {
+        match self {
+            Self::Applied(_) => ApplyEditsOutcome::Applied,
+            Self::NoOp => ApplyEditsOutcome::NoOp,
+            Self::OverlappingRejected => ApplyEditsOutcome::OverlappingRejected,
+        }
+    }
 }
 
 /// Delta describing an edit committed to an [`EditorDocument`] for optional
@@ -520,6 +535,30 @@ impl EditorDocument {
         }
     }
 
+    fn apply_diagnostics_line_edits(&mut self, line_edits: &LineEdits) -> Vec<Diagnostic> {
+        if self.diagnostics.is_empty() {
+            return Vec::new();
+        }
+        match line_edits {
+            LineEdits::Single(line_edit) => {
+                let (start_l, old_end_l, new_end_l) = line_edit.as_u32_triple();
+                self.diagnostics
+                    .apply_line_edit(start_l, old_end_l, new_end_l)
+            }
+            LineEdits::Batch(edits) => {
+                let mut removed = Vec::new();
+                for &line_edit in edits {
+                    let (start_l, old_end_l, new_end_l) = line_edit.as_u32_triple();
+                    removed.extend(
+                        self.diagnostics
+                            .apply_line_edit(start_l, old_end_l, new_end_l),
+                    );
+                }
+                removed
+            }
+        }
+    }
+
     pub(super) fn is_cursor_in_comment_or_string(&mut self) -> bool {
         let Some(ref mut syntax) = self.syntax else {
             return false;
@@ -597,15 +636,12 @@ impl EditorDocument {
             new_hard_lines_added,
         );
         self.reparse_syntax(edit);
-        let line_edit = LineEdit::new(
+        let line_edits = LineEdits::Single(LineEdit::new(
             edit.start_position.row,
             edit.old_end_position.row,
             edit.new_end_position.row,
-        );
-        let (start_l, old_end_l, new_end_l) = line_edit.as_u32_triple();
-        snapshot.removed_diagnostics = self
-            .diagnostics
-            .apply_line_edit(start_l, old_end_l, new_end_l);
+        ));
+        snapshot.removed_diagnostics = self.apply_diagnostics_line_edits(&line_edits);
         self.push_undo_state(snapshot);
         Some(DocumentMutation {
             lsp_delta: lsp_opened.then(|| DocumentEditDelta::Incremental {
@@ -613,7 +649,7 @@ impl EditorDocument {
                 end: start_pos,
                 text: new_content.to_string(),
             }),
-            line_edits: LineEdits::Single(line_edit),
+            line_edits,
         })
     }
 
@@ -676,15 +712,12 @@ impl EditorDocument {
         self.viewport
             .sync_after_deletion(self.buffer.tree(), offset, removed_lines_count);
         self.reparse_syntax(edit);
-        let line_edit = LineEdit::new(
+        let line_edits = LineEdits::Single(LineEdit::new(
             edit.start_position.row,
             edit.old_end_position.row,
             edit.new_end_position.row,
-        );
-        let (start_l, old_end_l, new_end_l) = line_edit.as_u32_triple();
-        snapshot.removed_diagnostics = self
-            .diagnostics
-            .apply_line_edit(start_l, old_end_l, new_end_l);
+        ));
+        snapshot.removed_diagnostics = self.apply_diagnostics_line_edits(&line_edits);
         self.push_undo_state(snapshot);
         Some(DocumentMutation {
             lsp_delta: lsp_opened.then(|| DocumentEditDelta::Incremental {
@@ -692,13 +725,13 @@ impl EditorDocument {
                 end: end_pos,
                 text: String::new(),
             }),
-            line_edits: LineEdits::Single(line_edit),
+            line_edits,
         })
     }
 
     /// Applies a batch of non-overlapping UTF-8 [`ByteEdit`]s as a single undo step.
     ///
-    /// Returns [`ApplyEditsOutcome::OverlappingRejected`] without modifying the document
+    /// Returns [`ApplyByteEditsResult::OverlappingRejected`] without modifying the document
     /// if any two edit ranges overlap.
     pub(super) fn apply_byte_edits(
         &mut self,
@@ -706,10 +739,7 @@ impl EditorDocument {
         placement: CursorPlacement,
     ) -> ApplyByteEditsResult {
         if edits.is_empty() {
-            return ApplyByteEditsResult {
-                outcome: ApplyEditsOutcome::NoOp,
-                line_edits: LineEdits::None,
-            };
+            return ApplyByteEditsResult::NoOp;
         }
         let tree_len = self.buffer.tree().get_tree_len();
         let mut normalized: Vec<(usize, usize, String, usize)> = edits
@@ -734,10 +764,7 @@ impl EditorDocument {
         // Reject overlapping edits rather than corrupting the buffer.
         for pair in normalized.windows(2) {
             if pair[1].1 > pair[0].0 {
-                return ApplyByteEditsResult {
-                    outcome: ApplyEditsOutcome::OverlappingRejected,
-                    line_edits: LineEdits::None,
-                };
+                return ApplyByteEditsResult::OverlappingRejected;
             }
         }
 
@@ -759,10 +786,7 @@ impl EditorDocument {
         });
 
         if normalized.is_empty() {
-            return ApplyByteEditsResult {
-                outcome: ApplyEditsOutcome::NoOp,
-                line_edits: LineEdits::None,
-            };
+            return ApplyByteEditsResult::NoOp;
         }
 
         let orig_cursor = self.viewport.cursor_index();
@@ -774,10 +798,7 @@ impl EditorDocument {
             normalized.iter().map(|(s, _, _, _)| *s).min(),
             normalized.iter().map(|(_, e, _, _)| *e).max(),
         ) else {
-            return ApplyByteEditsResult {
-                outcome: ApplyEditsOutcome::NoOp,
-                line_edits: LineEdits::None,
-            };
+            return ApplyByteEditsResult::NoOp;
         };
         let total_delta: i128 = normalized
             .iter()
@@ -889,24 +910,14 @@ impl EditorDocument {
             new_cursor,
         );
         self.reparse_syntax(batch_byte_edit);
-        let mut removed_diagnostics = Vec::new();
-        if !self.diagnostics.is_empty() {
-            for &line_edit in &batch_line_edits {
-                let (start_line, old_end_line, new_end_line) = line_edit.as_u32_triple();
-                removed_diagnostics.extend(self.diagnostics.apply_line_edit(
-                    start_line,
-                    old_end_line,
-                    new_end_line,
-                ));
-            }
-        }
-        snapshot.removed_diagnostics = removed_diagnostics;
+        let line_edits = LineEdits::Batch(batch_line_edits);
+        snapshot.removed_diagnostics = self.apply_diagnostics_line_edits(&line_edits);
+        let LineEdits::Batch(batch_line_edits) = line_edits else {
+            unreachable!("just constructed LineEdits::Batch");
+        };
         snapshot.batch_line_edits.clone_from(&batch_line_edits);
         self.push_undo_state(snapshot);
-        ApplyByteEditsResult {
-            outcome: ApplyEditsOutcome::Applied,
-            line_edits: LineEdits::Batch(batch_line_edits),
-        }
+        ApplyByteEditsResult::Applied(batch_line_edits)
     }
 
     /// Reverts the most recent edit, keeping undo/redo metadata, viewport,
@@ -933,36 +944,23 @@ impl EditorDocument {
             new_end_position: previous.edit.old_end_position,
         };
         self.reparse_syntax(inverse_edit);
-        let (line_edits, redo_removed) = if previous.batch_line_edits.is_empty() {
-            let line_edit = LineEdit::new(
+        let line_edits = if previous.batch_line_edits.is_empty() {
+            LineEdits::Single(LineEdit::new(
                 inverse_edit.start_position.row,
                 inverse_edit.old_end_position.row,
                 inverse_edit.new_end_position.row,
-            );
-            let (start_l, old_end_l, new_end_l) = line_edit.as_u32_triple();
-            let removed = self
-                .diagnostics
-                .apply_line_edit(start_l, old_end_l, new_end_l);
-            (LineEdits::Single(line_edit), removed)
+            ))
         } else {
-            let inverted: Vec<LineEdit> = previous
-                .batch_line_edits
-                .iter()
-                .rev()
-                .map(|e| e.inverted())
-                .collect();
-            let mut removed = Vec::new();
-            if !self.diagnostics.is_empty() {
-                for &line_edit in &inverted {
-                    let (start_l, old_end_l, new_end_l) = line_edit.as_u32_triple();
-                    removed.extend(
-                        self.diagnostics
-                            .apply_line_edit(start_l, old_end_l, new_end_l),
-                    );
-                }
-            }
-            (LineEdits::Batch(inverted), removed)
+            LineEdits::Batch(
+                previous
+                    .batch_line_edits
+                    .iter()
+                    .rev()
+                    .map(|e| e.inverted())
+                    .collect(),
+            )
         };
+        let redo_removed = self.apply_diagnostics_line_edits(&line_edits);
         self.diagnostics.restore(previous.removed_diagnostics);
         redo_snapshot.removed_diagnostics = redo_removed;
         redo_snapshot.batch_line_edits = previous.batch_line_edits;
@@ -986,30 +984,16 @@ impl EditorDocument {
         self.viewport
             .restore_top_and_cursor(self.buffer.tree(), next.top_visible_line, next.index);
         self.reparse_syntax(next.edit);
-        let (line_edits, undo_removed) = if next.batch_line_edits.is_empty() {
-            let line_edit = LineEdit::new(
+        let line_edits = if next.batch_line_edits.is_empty() {
+            LineEdits::Single(LineEdit::new(
                 next.edit.start_position.row,
                 next.edit.old_end_position.row,
                 next.edit.new_end_position.row,
-            );
-            let (start_l, old_end_l, new_end_l) = line_edit.as_u32_triple();
-            let removed = self
-                .diagnostics
-                .apply_line_edit(start_l, old_end_l, new_end_l);
-            (LineEdits::Single(line_edit), removed)
+            ))
         } else {
-            let mut removed = Vec::new();
-            if !self.diagnostics.is_empty() {
-                for &line_edit in &next.batch_line_edits {
-                    let (start_l, old_end_l, new_end_l) = line_edit.as_u32_triple();
-                    removed.extend(
-                        self.diagnostics
-                            .apply_line_edit(start_l, old_end_l, new_end_l),
-                    );
-                }
-            }
-            (LineEdits::Batch(next.batch_line_edits.clone()), removed)
+            LineEdits::Batch(next.batch_line_edits.clone())
         };
+        let undo_removed = self.apply_diagnostics_line_edits(&line_edits);
         self.diagnostics.restore(next.removed_diagnostics);
         undo_snapshot.removed_diagnostics = undo_removed;
         undo_snapshot.batch_line_edits = next.batch_line_edits;
@@ -1208,7 +1192,7 @@ mod tests {
         // Empty and identical edits are NoOp.
         assert_eq!(
             doc.apply_byte_edits(vec![], CursorPlacement::TrackByteOffset)
-                .outcome,
+                .outcome(),
             ApplyEditsOutcome::NoOp
         );
         assert_eq!(
@@ -1220,7 +1204,7 @@ mod tests {
                 }],
                 CursorPlacement::TrackByteOffset,
             )
-            .outcome,
+            .outcome(),
             ApplyEditsOutcome::NoOp
         );
         assert_eq!(doc.undo_len(), 0);
@@ -1242,7 +1226,7 @@ mod tests {
                 ],
                 CursorPlacement::TrackByteOffset,
             )
-            .outcome,
+            .outcome(),
             ApplyEditsOutcome::OverlappingRejected
         );
         assert_eq!(doc_text(&doc), "alpha beta gamma\n");
@@ -1265,7 +1249,7 @@ mod tests {
                 ],
                 CursorPlacement::TrackByteOffset,
             )
-            .outcome,
+            .outcome(),
             ApplyEditsOutcome::Applied
         );
         assert_eq!(doc_text(&doc), "alpha beta12 gamma\n");
@@ -1286,7 +1270,7 @@ mod tests {
                 }],
                 CursorPlacement::PreserveLineCol,
             )
-            .outcome,
+            .outcome(),
             ApplyEditsOutcome::Applied
         );
         assert_eq!(doc_text(&doc), "ALPHABET beta12 gamma\n");
