@@ -220,6 +220,7 @@ impl App {
             file_path: doc.file_path.clone(),
             line,
             byte_col: offset.saturating_sub(line_start),
+            lsp_root_policy: doc.lsp_root_policy().clone(),
         }
     }
 
@@ -252,19 +253,25 @@ impl App {
             return false;
         }
         let identity = tabs::file_identity(&*self.fs, &entry.file_path);
-        let new_id = if let Some(idx) = self.find_tab_by_identity(&identity) {
+        let (new_id, new_policy) = if let Some(idx) = self.find_tab_by_identity(&identity) {
             self.switch_tab(idx);
-            self.active_document().id()
+            let doc = self.active_document();
+            (doc.id(), doc.lsp_root_policy().clone())
         } else if self
-            .open_file_in_tab(&entry.file_path, OpenMode::ExistingOnly)
+            .open_file_in_tab_with_root_policy(
+                &entry.file_path,
+                OpenMode::ExistingOnly,
+                entry.lsp_root_policy.clone(),
+            )
             .is_ok()
         {
-            self.active_document().id()
+            let doc = self.active_document();
+            (doc.id(), doc.lsp_root_policy().clone())
         } else {
             return false;
         };
         if let Some(jl) = self.jumplist_mut() {
-            jl.rebind_matching(new_id, |e| e.buffer_id == entry.buffer_id);
+            jl.rebind_matching(new_id, &new_policy, |e| e.buffer_id == entry.buffer_id);
         }
         true
     }

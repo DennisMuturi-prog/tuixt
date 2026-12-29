@@ -260,7 +260,11 @@ impl App {
                     let fs = &*self.fs;
                     ws.push_and_activate(doc);
                     let (docs, jumplist) = ws.documents_and_jumplist_mut();
-                    jumplist.rebind_matching(new_id, |entry| {
+                    let new_policy = docs
+                        .last()
+                        .expect("push_and_activate appended the new document")
+                        .lsp_root_policy();
+                    jumplist.rebind_matching(new_id, new_policy, |entry| {
                         !entry.file_path.is_empty()
                             && !docs.iter().any(|d| d.id() == entry.buffer_id)
                             && file_identity(fs, &entry.file_path) == identity

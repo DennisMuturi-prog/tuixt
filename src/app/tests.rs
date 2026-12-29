@@ -4934,3 +4934,325 @@ fn non_lsp_gd_target_keeps_session_and_direct_second_workspace_open_restarts() {
         ]
     );
 }
+
+#[test]
+fn jumplist_reopening_closed_external_tab_via_ctrl_i_reuses_session_and_preserves_diagnostics() {
+    let app_main = "/ws/proj/src/main.rs";
+    let dep_lib = "/cargo/registry/dep_a/src/lib.rs";
+    let mut harness = LspSessionHarness::new(
+        "/ws/proj",
+        &[
+            ("/ws/proj/Cargo.toml", "[package]\nname = \"proj\"\n"),
+            (app_main, "fn main() { dep_a::go(); }\n"),
+            (
+                "/cargo/registry/dep_a/Cargo.toml",
+                "[package]\nname = \"dep_a\"\n",
+            ),
+            (dep_lib, "pub fn header() {}\npub fn go() {}\n"),
+        ],
+    );
+
+    harness
+        .app
+        .open_file_in_tab(app_main, OpenMode::ExistingOnly)
+        .unwrap();
+    let session_id = harness.init_latest_session();
+    let _ = harness.drain_messages(session_id);
+    harness.publish_diagnostic(session_id, app_main, 0, "keep me");
+
+    // Jump into dep_a line 1 col 7, then Ctrl-o back to main.rs (saves dep_a as live head).
+    let gd_msgs = harness.trigger_gd_and_reply(session_id, dep_lib, 1, 7);
+    assert_eq!(harness.app.active_document().file_path, dep_lib);
+    let dep_offset = harness.app.active_viewport().cursor_index();
+    assert_did_open_sent(&gd_msgs, dep_lib);
+
+    press_ctrl_o(&mut harness.app);
+    assert_eq!(harness.app.active_document().file_path, app_main);
+
+    // Switch to dep_a and close it via <Space>c.
+    press_key(&mut harness.app, KeyCode::Char('g'));
+    press_key(&mut harness.app, KeyCode::Char('t'));
+    assert_eq!(harness.app.active_document().file_path, dep_lib);
+    press_key(&mut harness.app, KeyCode::Char(' '));
+    press_key(&mut harness.app, KeyCode::Char('c'));
+    assert_eq!(harness.app.active_document().file_path, app_main);
+    let close_msgs = harness.drain_messages(session_id);
+    assert_did_close_sent(&close_msgs, dep_lib);
+    assert_eq!(harness.diagnostic_count_for(app_main), 1);
+
+    // Ctrl-i reopens dep_a at saved cursor, reusing session 1 with zero restarts.
+    press_ctrl_i(&mut harness.app);
+    assert_eq!(harness.app.active_document().file_path, dep_lib);
+    assert_eq!(harness.app.active_viewport().cursor_index(), dep_offset);
+    assert_eq!(
+        harness.started_sessions(),
+        vec![StartedSession::new(
+            Language::Rust,
+            Some("/ws/proj"),
+            session_id
+        )]
+    );
+    let reopen_msgs = harness.drain_messages(session_id);
+    assert_did_open_sent(&reopen_msgs, dep_lib);
+    assert_eq!(harness.diagnostic_count_for(app_main), 1);
+
+    // Hover works immediately on reopened dep_a.
+    press_key(&mut harness.app, KeyCode::Char('K'));
+    assert_hover_sent(&harness.drain_messages(session_id), dep_lib);
+
+    // Subsequent Ctrl-o / Ctrl-i / gt / gT hops keep reusing session 1.
+    press_ctrl_o(&mut harness.app);
+    assert_eq!(harness.app.active_document().file_path, app_main);
+    press_ctrl_i(&mut harness.app);
+    assert_eq!(harness.app.active_document().file_path, dep_lib);
+    press_key(&mut harness.app, KeyCode::Char('g'));
+    press_key(&mut harness.app, KeyCode::Char('t'));
+    assert_eq!(harness.app.active_document().file_path, app_main);
+    press_key(&mut harness.app, KeyCode::Char('g'));
+    press_key(&mut harness.app, KeyCode::Char('T'));
+    assert_eq!(harness.app.active_document().file_path, dep_lib);
+
+    let hop_msgs = harness.drain_messages(session_id);
+    assert_eq!(harness.started_sessions().len(), 1);
+    assert_no_did_open(&hop_msgs, app_main);
+    assert_no_did_open(&hop_msgs, dep_lib);
+    assert_eq!(harness.diagnostic_count_for(app_main), 1);
+}
+
+#[test]
+fn jumplist_reopening_closed_external_tab_via_ctrl_o_and_rootless_session_reuses_lsp() {
+    // Part A: recorded jump origin (dep_a) reopened via Ctrl-o inherits /ws/proj.
+    let app_main = "/ws/proj/src/main.rs";
+    let dep_a_lib = "/cargo/registry/dep_a/src/lib.rs";
+    let dep_b_lib = "/cargo/registry/dep_b/src/lib.rs";
+    let mut harness = LspSessionHarness::new(
+        "/ws/proj",
+        &[
+            ("/ws/proj/Cargo.toml", "[package]\nname = \"proj\"\n"),
+            (app_main, "fn main() { dep_a::go(); }\n"),
+            (
+                "/cargo/registry/dep_a/Cargo.toml",
+                "[package]\nname = \"dep_a\"\n",
+            ),
+            (dep_a_lib, "pub fn go() { dep_b::inner(); }\n"),
+            (
+                "/cargo/registry/dep_b/Cargo.toml",
+                "[package]\nname = \"dep_b\"\n",
+            ),
+            (dep_b_lib, "pub fn inner() {}\n"),
+        ],
+    );
+
+    harness
+        .app
+        .open_file_in_tab(app_main, OpenMode::ExistingOnly)
+        .unwrap();
+    let session_1 = harness.init_latest_session();
+    let _ = harness.drain_messages(session_1);
+    harness.publish_diagnostic(session_1, app_main, 0, "keep diag");
+
+    let _ = harness.trigger_gd_and_reply(session_1, dep_a_lib, 0, 7);
+    let _ = harness.trigger_gd_and_reply(session_1, dep_b_lib, 0, 7);
+    assert_eq!(harness.started_sessions().len(), 1);
+
+    // Close dep_a, return focus to dep_b, then Ctrl-o reopens dep_a on session 1.
+    harness.app.switch_tab(1);
+    assert_eq!(harness.app.active_document().file_path, dep_a_lib);
+    press_key(&mut harness.app, KeyCode::Char(' '));
+    press_key(&mut harness.app, KeyCode::Char('c'));
+    assert_did_close_sent(&harness.drain_messages(session_1), dep_a_lib);
+
+    harness.app.switch_tab(1);
+    assert_eq!(harness.app.active_document().file_path, dep_b_lib);
+    press_ctrl_o(&mut harness.app);
+    assert_eq!(harness.app.active_document().file_path, dep_a_lib);
+    assert_eq!(harness.started_sessions().len(), 1);
+    assert_did_open_sent(&harness.drain_messages(session_1), dep_a_lib);
+    assert_eq!(harness.diagnostic_count_for(app_main), 1);
+
+    // Part B: rootless single-file session reopened external tab via Ctrl-i keeps root=None.
+    let solo = "/scratch/solo.rs";
+    let mut rootless = LspSessionHarness::new(
+        "/scratch",
+        &[
+            (solo, "fn main() { dep_a::go(); }\n"),
+            (
+                "/cargo/registry/dep_a/Cargo.toml",
+                "[package]\nname = \"dep_a\"\n",
+            ),
+            (dep_a_lib, "pub fn go() {}\n"),
+        ],
+    );
+    rootless
+        .app
+        .open_file_in_tab(solo, OpenMode::ExistingOnly)
+        .unwrap();
+    let solo_session = rootless.init_latest_session();
+    let _ = rootless.drain_messages(solo_session);
+
+    let _ = rootless.trigger_gd_and_reply(solo_session, dep_a_lib, 0, 7);
+    press_ctrl_o(&mut rootless.app);
+    assert_eq!(rootless.app.active_document().file_path, solo);
+    press_key(&mut rootless.app, KeyCode::Char('g'));
+    press_key(&mut rootless.app, KeyCode::Char('t'));
+    press_key(&mut rootless.app, KeyCode::Char(' '));
+    press_key(&mut rootless.app, KeyCode::Char('c'));
+    assert_did_close_sent(&rootless.drain_messages(solo_session), dep_a_lib);
+
+    press_ctrl_i(&mut rootless.app);
+    assert_eq!(rootless.app.active_document().file_path, dep_a_lib);
+    assert_eq!(
+        rootless.started_sessions(),
+        vec![StartedSession::new(Language::Rust, None, solo_session)]
+    );
+    assert_did_open_sent(&rootless.drain_messages(solo_session), dep_a_lib);
+}
+
+#[test]
+fn jumplist_reopening_closed_independent_workspace_tab_restarts_lsp_for_its_root() {
+    let ws_a_lib = "/ws/ws_a/src/lib.rs";
+    let ws_b_lib = "/ws/ws_b/src/lib.rs";
+    let mut harness = LspSessionHarness::new(
+        "/ws",
+        &[
+            ("/ws/ws_a/Cargo.toml", "[package]\nname = \"ws_a\"\n"),
+            (ws_a_lib, "pub fn a() {}\n"),
+            ("/ws/ws_b/Cargo.toml", "[package]\nname = \"ws_b\"\n"),
+            (ws_b_lib, "pub fn b() {}\n"),
+        ],
+    );
+
+    // Open ws_a and independently open ws_b (DetectFromPath).
+    harness
+        .app
+        .open_file_in_tab(ws_a_lib, OpenMode::ExistingOnly)
+        .unwrap();
+    let _ = harness.init_latest_session();
+    harness
+        .app
+        .open_file_in_tab(ws_b_lib, OpenMode::ExistingOnly)
+        .unwrap();
+    let _ = harness.init_latest_session();
+
+    // Return to ws_a, gd to already-open ws_b, Ctrl-o back to ws_a, close ws_b, then Ctrl-i.
+    harness.app.switch_tab(0);
+    let session_a2 = harness.init_latest_session();
+    let _ = harness.drain_messages(session_a2);
+
+    let _ = harness.trigger_gd_and_reply(session_a2, ws_b_lib, 0, 7);
+    let session_b2 = harness.init_latest_session();
+    let _ = harness.drain_messages(session_b2);
+
+    press_ctrl_o(&mut harness.app);
+    assert_eq!(harness.app.active_document().file_path, ws_a_lib);
+    let _ = harness.init_latest_session();
+
+    harness.app.switch_tab(1);
+    assert_eq!(harness.app.active_document().file_path, ws_b_lib);
+    let _ = harness.init_latest_session();
+    press_key(&mut harness.app, KeyCode::Char(' '));
+    press_key(&mut harness.app, KeyCode::Char('c'));
+    assert_eq!(harness.app.active_document().file_path, ws_a_lib);
+    let _ = harness.init_latest_session();
+
+    press_ctrl_i(&mut harness.app);
+    assert_eq!(harness.app.active_document().file_path, ws_b_lib);
+    assert_eq!(
+        harness
+            .started_sessions()
+            .last()
+            .map(|s| (&s.language, &s.root_path)),
+        Some((&Language::Rust, &Some(PathBuf::from("/ws/ws_b"))))
+    );
+    let session_b_ctrl_i = harness.init_latest_session();
+    let _ = harness.drain_messages(session_b_ctrl_i);
+
+    // From ws_b, gd to already-open ws_a, close ws_b, then Ctrl-o back to ws_b.
+    let _ = harness.trigger_gd_and_reply(session_b_ctrl_i, ws_a_lib, 0, 7);
+    assert_eq!(harness.app.active_document().file_path, ws_a_lib);
+    let _ = harness.init_latest_session();
+
+    harness.app.switch_tab(1);
+    assert_eq!(harness.app.active_document().file_path, ws_b_lib);
+    let _ = harness.init_latest_session();
+    press_key(&mut harness.app, KeyCode::Char(' '));
+    press_key(&mut harness.app, KeyCode::Char('c'));
+    assert_eq!(harness.app.active_document().file_path, ws_a_lib);
+    let _ = harness.init_latest_session();
+
+    let count_before_ctrl_o = harness.started_sessions().len();
+    press_ctrl_o(&mut harness.app);
+    assert_eq!(harness.app.active_document().file_path, ws_b_lib);
+    assert_eq!(harness.started_sessions().len(), count_before_ctrl_o + 1);
+    assert_eq!(
+        harness
+            .started_sessions()
+            .last()
+            .map(|s| (&s.language, &s.root_path)),
+        Some((&Language::Rust, &Some(PathBuf::from("/ws/ws_b"))))
+    );
+}
+
+#[test]
+fn closing_last_tab_stops_lsp_and_resets_jumplist_root_affinities() {
+    let app_main = "/ws/proj/src/main.rs";
+    let dep_lib = "/cargo/registry/dep_a/src/lib.rs";
+    let mut harness = LspSessionHarness::new(
+        "/ws/proj",
+        &[
+            ("/ws/proj/Cargo.toml", "[package]\nname = \"proj\"\n"),
+            (app_main, "fn main() { dep_a::go(); }\n"),
+            (
+                "/cargo/registry/dep_a/Cargo.toml",
+                "[package]\nname = \"dep_a\"\n",
+            ),
+            (dep_lib, "pub fn go() {}\n"),
+        ],
+    );
+
+    harness
+        .app
+        .open_file_in_tab(app_main, OpenMode::ExistingOnly)
+        .unwrap();
+    let session_1 = harness.init_latest_session();
+    let _ = harness.drain_messages(session_1);
+
+    let _ = harness.trigger_gd_and_reply(session_1, dep_lib, 0, 7);
+    press_ctrl_o(&mut harness.app);
+    assert_eq!(harness.app.active_document().file_path, app_main);
+
+    // Close external dep tab, then close the last remaining project tab.
+    press_key(&mut harness.app, KeyCode::Char('g'));
+    press_key(&mut harness.app, KeyCode::Char('t'));
+    press_key(&mut harness.app, KeyCode::Char(' '));
+    press_key(&mut harness.app, KeyCode::Char('c'));
+    press_key(&mut harness.app, KeyCode::Char(' '));
+    press_key(&mut harness.app, KeyCode::Char('c'));
+
+    assert!(harness.app.editor().is_none());
+    let close_msgs = harness.drain_messages(session_1);
+    assert_did_close_sent(&close_msgs, dep_lib);
+    assert_did_close_sent(&close_msgs, app_main);
+
+    // Reopening dep_a directly starts a fresh session rooted at /cargo/registry/dep_a.
+    harness
+        .app
+        .open_file_in_tab(dep_lib, OpenMode::ExistingOnly)
+        .unwrap();
+    assert_eq!(
+        harness.started_sessions(),
+        vec![
+            StartedSession::new(Language::Rust, Some("/ws/proj"), 1),
+            StartedSession::new(Language::Rust, Some("/cargo/registry/dep_a"), 2),
+        ]
+    );
+
+    // Old jump list history was cleared when closing the last tab.
+    press_ctrl_o(&mut harness.app);
+    assert_eq!(harness.app.active_document().file_path, dep_lib);
+    assert_eq!(harness.app.editor().unwrap().len(), 1);
+    press_ctrl_i(&mut harness.app);
+    assert_eq!(harness.app.active_document().file_path, dep_lib);
+    assert_eq!(harness.app.editor().unwrap().len(), 1);
+    assert_eq!(harness.started_sessions().len(), 2);
+}

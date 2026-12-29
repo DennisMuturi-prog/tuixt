@@ -1,4 +1,4 @@
-use super::document::{EndLineBoundary, LineEdit};
+use super::document::{EndLineBoundary, LineEdit, LspRootPolicy};
 use crate::buffer::BufferId;
 
 /// Maximum number of entries retained in the workspace jump list.
@@ -18,6 +18,7 @@ pub(super) struct JumpEntry {
     pub(super) file_path: String,
     pub(super) line: usize,
     pub(super) byte_col: usize,
+    pub(super) lsp_root_policy: LspRootPolicy,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -82,6 +83,7 @@ impl JumpList {
         {
             last.byte_col = entry.byte_col;
             last.file_path = entry.file_path;
+            last.lsp_root_policy = entry.lsp_root_policy;
         } else {
             let _ = self.push_bounded(entry);
         }
@@ -204,11 +206,13 @@ impl JumpList {
     pub(super) fn rebind_matching(
         &mut self,
         new_id: BufferId,
+        new_policy: &LspRootPolicy,
         mut matches: impl FnMut(&JumpEntry) -> bool,
     ) {
         for entry in &mut self.entries {
             if entry.buffer_id != new_id && matches(entry) {
                 entry.buffer_id = new_id;
+                entry.lsp_root_policy = new_policy.clone();
             }
         }
     }
