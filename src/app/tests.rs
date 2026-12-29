@@ -3468,3 +3468,338 @@ fn jumplist_ignores_noop_search_and_diagnostic_jumps_and_dedupes_same_line() {
     press_ctrl_i(&mut app);
     assert_eq!(app.active_document().current_hard_line(), 1);
 }
+
+fn deliver_definition(app: &mut App, locations: Vec<Location>) {
+    let token = app.lsp.track_request_for_test(LspRequestKind::Definition);
+    app.process_ui_event(UIEvent::Lsp(Box::new(LspEvent::Definition {
+        token,
+        locations,
+    })))
+    .unwrap();
+}
+
+#[test]
+fn jumplist_records_same_and_cross_file_lsp_definition_and_ignores_invalid_responses() {
+    let mem = crate::fs::MemoryFs::with_cwd("/ws");
+    let file_a = "/ws/a.rs";
+    let file_b = "/ws/b.rs";
+    let content_a = "fn call() {\n    local_fn();\n    remote_fn();\n}\nfn local_fn() {}\n";
+    let content_b = "fn header() {}\nfn remote_fn() {\n    let x = 1;\n}\n";
+    mem.add_file(file_a, content_a);
+    mem.add_file(file_b, content_b);
+
+    let (_ui_tx, ui_rx) = mpsc::channel();
+    let mut app = App::with_viewport(content_a, 80, 24, false, file_a.to_string(), ui_rx);
+    app.set_fs(mem);
+    app.active_document_mut().compute_line_starts_with_no_wrap();
+    let uri_a = file_path_to_uri(file_a).unwrap();
+    let uri_b = file_path_to_uri(file_b).unwrap();
+    app.active_document_mut()
+        .lsp
+        .set_open_for_test(uri_a.clone(), 1);
+
+    // Move to line 1 col 4 (`local_fn()`) via local motions so line 0 is not recorded.
+    press_key(&mut app, KeyCode::Char('j'));
+    press_digits(&mut app, 4);
+    press_key(&mut app, KeyCode::Char('l'));
+    let call_site_offset = app.active_viewport().cursor_index();
+    assert_eq!(app.active_document().current_hard_line(), 1);
+
+    // Empty, invalid URI, missing file, cancelled, stale token, and same-position gd are no-ops.
+    deliver_definition(&mut app, vec![]);
+    deliver_definition(
+        &mut app,
+        vec![Location::new(
+            gen_lsp_types::Uri::from("not a valid uri"),
+            LspRange::new(LspPosition::new(0, 0), LspPosition::new(0, 0)),
+        )],
+    );
+    deliver_definition(
+        &mut app,
+        vec![Location::new(
+            file_path_to_uri("/ws/missing.rs").unwrap(),
+            LspRange::new(LspPosition::new(0, 0), LspPosition::new(0, 0)),
+        )],
+    );
+    let cancelled_token = app.lsp.track_request_for_test(LspRequestKind::Definition);
+    app.process_ui_event(UIEvent::Lsp(Box::new(LspEvent::RequestCancelled {
+        token: cancelled_token,
+        kind: LspRequestKind::Definition,
+    })))
+    .unwrap();
+    let stale_token = app.lsp.track_request_for_test(LspRequestKind::Definition) + 999;
+    app.process_ui_event(UIEvent::Lsp(Box::new(LspEvent::Definition {
+        token: stale_token,
+        locations: vec![Location::new(
+            uri_b.clone(),
+            LspRange::new(LspPosition::new(1, 3), LspPosition::new(1, 12)),
+        )],
+    })))
+    .unwrap();
+    // Same-position definition.
+    deliver_definition(
+        &mut app,
+        vec![Location::new(
+            uri_a.clone(),
+            LspRange::new(LspPosition::new(1, 4), LspPosition::new(1, 4)),
+        )],
+    );
+    // None of the above should have recorded an entry.
+    press_ctrl_o(&mut app);
+    assert_eq!(app.active_document().file_path, file_a);
+    assert_eq!(app.active_viewport().cursor_index(), call_site_offset);
+
+    // Same-file gd to line 4 col 3 (`local_fn`).
+    deliver_definition(
+        &mut app,
+        vec![Location::new(
+            uri_a.clone(),
+            LspRange::new(LspPosition::new(4, 3), LspPosition::new(4, 11)),
+        )],
+    );
+    assert_eq!(app.active_document().file_path, file_a);
+    assert_eq!(app.active_document().current_hard_line(), 4);
+
+    // Cross-file gd opening b.rs at line 1 col 3 (`remote_fn`).
+    deliver_definition(
+        &mut app,
+        vec![Location::new(
+            uri_b.clone(),
+            LspRange::new(LspPosition::new(1, 3), LspPosition::new(1, 12)),
+        )],
+    );
+    assert_eq!(app.editor().unwrap().len(), 2);
+    assert_eq!(app.active_document().file_path, file_b);
+    assert_eq!(app.active_document().current_hard_line(), 1);
+    let remote_offset = app.active_viewport().cursor_index();
+
+    // Ctrl-o switches back to a.rs line 4, then line 1 call site.
+    press_ctrl_o(&mut app);
+    assert_eq!(app.active_document().file_path, file_a);
+    assert_eq!(app.active_document().current_hard_line(), 4);
+    press_ctrl_o(&mut app);
+    assert_eq!(app.active_document().file_path, file_a);
+    assert_eq!(app.active_viewport().cursor_index(), call_site_offset);
+
+    // Ctrl-i / Tab step forward back into b.rs without duplicating entries.
+    press_ctrl_i(&mut app);
+    assert_eq!(app.active_document().file_path, file_a);
+    assert_eq!(app.active_document().current_hard_line(), 4);
+    press_key(&mut app, KeyCode::Tab);
+    assert_eq!(app.active_document().file_path, file_b);
+    assert_eq!(app.active_viewport().cursor_index(), remote_offset);
+
+    // Cross-file gd switching to an already-open tab (a.rs) records b.rs origin.
+    deliver_definition(
+        &mut app,
+        vec![Location::new(
+            uri_a,
+            LspRange::new(LspPosition::new(0, 0), LspPosition::new(0, 2)),
+        )],
+    );
+    assert_eq!(app.active_document().file_path, file_a);
+    assert_eq!(app.active_document().current_hard_line(), 0);
+    press_ctrl_o(&mut app);
+    assert_eq!(app.active_document().file_path, file_b);
+    assert_eq!(app.active_viewport().cursor_index(), remote_offset);
+
+    // Explicit gt / gT tab switches and explorer opens do NOT record jumps.
+    press_key(&mut app, KeyCode::Char('g'));
+    press_key(&mut app, KeyCode::Char('t'));
+    assert_eq!(app.active_document().file_path, file_a);
+    press_key(&mut app, KeyCode::Char('g'));
+    press_key(&mut app, KeyCode::Char('T'));
+    assert_eq!(app.active_document().file_path, file_b);
+    press_key(&mut app, KeyCode::Char(' '));
+    press_key(&mut app, KeyCode::Char('e'));
+    assert_eq!(app.focus_target(), FocusTarget::Explorer);
+    press_key(&mut app, KeyCode::Esc);
+
+    // Ctrl-i still goes straight back to a.rs line 0.
+    press_ctrl_i(&mut app);
+    assert_eq!(app.active_document().file_path, file_a);
+    assert_eq!(app.active_document().current_hard_line(), 0);
+}
+
+#[test]
+fn jumplist_reopens_closed_tab_and_rebinds_manually_reopened_tab_by_identity() {
+    let mem = crate::fs::MemoryFs::with_cwd("/ws");
+    let file_a = "/ws/a.rs";
+    let file_b = "/ws/b.rs";
+    let content_a = "line0\nline1\nline2 target\nline3\n";
+    let content_b = "b0\nb1\nb2\n";
+    mem.add_file(file_a, content_a);
+    mem.add_file(file_b, content_b);
+
+    let (_ui_tx, ui_rx) = mpsc::channel();
+    let mut app = App::with_viewport(content_a, 80, 24, false, file_a.to_string(), ui_rx);
+    app.set_fs(mem);
+    app.active_document_mut().compute_line_starts_with_no_wrap();
+    let uri_b = file_path_to_uri(file_b).unwrap();
+
+    // Jump from a.rs line 2 col 6 -> b.rs line 1 col 0.
+    press_digits(&mut app, 3);
+    press_key(&mut app, KeyCode::Char('g'));
+    press_key(&mut app, KeyCode::Char('g'));
+    press_digits(&mut app, 6);
+    press_key(&mut app, KeyCode::Char('l'));
+    let a_offset = app.active_viewport().cursor_index();
+    deliver_definition(
+        &mut app,
+        vec![Location::new(
+            uri_b,
+            LspRange::new(LspPosition::new(1, 0), LspPosition::new(1, 1)),
+        )],
+    );
+    assert_eq!(app.active_document().file_path, file_b);
+
+    // Switch back to a.rs and close it (leaving only b.rs open).
+    press_key(&mut app, KeyCode::Char('g'));
+    press_key(&mut app, KeyCode::Char('T'));
+    assert_eq!(app.active_document().file_path, file_a);
+    app.close_current_tab();
+    assert_eq!(app.editor().unwrap().len(), 1);
+    assert_eq!(app.active_document().file_path, file_b);
+
+    // Ctrl-o reopens a.rs from disk (ExistingOnly) and restores line 2 col 6.
+    press_ctrl_o(&mut app);
+    assert_eq!(app.editor().unwrap().len(), 2);
+    assert_eq!(app.active_document().file_path, file_a);
+    assert_eq!(app.active_viewport().cursor_index(), a_offset);
+
+    // Ctrl-i returns to b.rs line 1.
+    press_ctrl_i(&mut app);
+    assert_eq!(app.active_document().file_path, file_b);
+    assert_eq!(app.active_document().current_hard_line(), 1);
+
+    // Close a.rs, manually reopen a.rs (new BufferId), switch back to b.rs,
+    // and verify Ctrl-o reuses the existing tab instead of opening a duplicate.
+    press_key(&mut app, KeyCode::Char('g'));
+    press_key(&mut app, KeyCode::Char('t'));
+    assert_eq!(app.active_document().file_path, file_a);
+    app.close_current_tab();
+    app.open_file_in_tab(file_a, OpenMode::ExistingOnly)
+        .unwrap();
+    let reopened_id = app.active_document().id();
+    // Move to line 0 on the reopened tab, then switch to b.rs.
+    press_key(&mut app, KeyCode::Char('g'));
+    press_key(&mut app, KeyCode::Char('g'));
+    press_key(&mut app, KeyCode::Char('g'));
+    press_key(&mut app, KeyCode::Char('T'));
+    assert_eq!(app.active_document().file_path, file_b);
+    assert_eq!(app.editor().unwrap().len(), 2);
+
+    press_ctrl_o(&mut app);
+    assert_eq!(app.editor().unwrap().len(), 2);
+    assert_eq!(app.active_document().file_path, file_a);
+    assert_eq!(app.active_document().id(), reopened_id);
+    assert_eq!(app.active_viewport().cursor_index(), a_offset);
+}
+
+#[test]
+fn jumplist_skips_deleted_and_closed_unnamed_entries_and_resets_when_all_tabs_close() {
+    let mem = crate::fs::MemoryFs::with_cwd("/ws");
+    let file_a = "/ws/a.rs";
+    let file_del = "/ws/deleted.rs";
+    let file_b = "/ws/b.rs";
+    mem.add_file(file_a, "a0\na1\na2\n");
+    mem.add_file(file_del, "d0\nd1\n");
+    mem.add_file(file_b, "b0\nb1\nb2\n");
+
+    let (_ui_tx, ui_rx) = mpsc::channel();
+    // Start in an unnamed buffer (empty file_path).
+    let mut app = App::with_viewport("u0\nu1\nu2\n", 80, 24, false, String::new(), ui_rx);
+    app.set_fs(mem);
+    app.active_document_mut().compute_line_starts_with_no_wrap();
+    let uri_a = file_path_to_uri(file_a).unwrap();
+    let uri_del = file_path_to_uri(file_del).unwrap();
+    let uri_b = file_path_to_uri(file_b).unwrap();
+
+    // Chain: unnamed line 1 -> a.rs line 2 -> deleted.rs line 1 -> b.rs line 0.
+    press_digits(&mut app, 2);
+    press_key(&mut app, KeyCode::Char('g'));
+    press_key(&mut app, KeyCode::Char('g'));
+    deliver_definition(
+        &mut app,
+        vec![Location::new(
+            uri_a.clone(),
+            LspRange::new(LspPosition::new(2, 0), LspPosition::new(2, 0)),
+        )],
+    );
+    deliver_definition(
+        &mut app,
+        vec![Location::new(
+            uri_del,
+            LspRange::new(LspPosition::new(1, 0), LspPosition::new(1, 0)),
+        )],
+    );
+    deliver_definition(
+        &mut app,
+        vec![Location::new(
+            uri_b,
+            LspRange::new(LspPosition::new(0, 0), LspPosition::new(0, 0)),
+        )],
+    );
+    assert_eq!(app.active_document().file_path, file_b);
+
+    // Close unnamed buffer and deleted.rs, and remove deleted.rs from the filesystem.
+    app.switch_tab(0); // unnamed
+    app.close_current_tab();
+    app.switch_tab(1); // deleted.rs
+    app.close_current_tab();
+    let mem_after = crate::fs::MemoryFs::with_cwd("/ws");
+    mem_after.add_file(file_a, "a0\na1\na2\n");
+    mem_after.add_file(file_b, "b0\nb1\nb2\n");
+    app.set_fs(mem_after);
+
+    // Active tab is b.rs. Pressing Ctrl-o skips deleted.rs and lands cleanly on a.rs line 2.
+    app.switch_tab(1);
+    assert_eq!(app.active_document().file_path, file_b);
+    press_ctrl_o(&mut app);
+    assert_eq!(app.active_document().file_path, file_a);
+    assert_eq!(app.active_document().current_hard_line(), 2);
+    assert!(app.active_document().lsp_status_message.is_none());
+
+    // Pressing Ctrl-o again skips closed unnamed buffer and stays cleanly on a.rs line 2.
+    press_ctrl_o(&mut app);
+    assert_eq!(app.active_document().file_path, file_a);
+    assert_eq!(app.active_document().current_hard_line(), 2);
+    assert!(app.active_document().lsp_status_message.is_none());
+
+    // Closing all tabs resets the workspace jump list cleanly.
+    app.close_current_tab();
+    app.close_current_tab();
+    assert!(app.editor().is_none());
+
+    app.open_file_in_tab(file_a, OpenMode::ExistingOnly)
+        .unwrap();
+    assert_eq!(app.active_document().file_path, file_a);
+    assert_eq!(app.active_document().current_hard_line(), 0);
+    press_ctrl_o(&mut app);
+    assert_eq!(app.active_document().file_path, file_a);
+    assert_eq!(app.active_document().current_hard_line(), 0);
+
+    // Verify all-dead backward list leaves no stranded head entry.
+    let (_ui_tx2, ui_rx2) = mpsc::channel();
+    let mut dead_app = App::with_viewport("u0\nu1\n", 80, 24, false, String::new(), ui_rx2);
+    let mem_dead = crate::fs::MemoryFs::with_cwd("/ws");
+    mem_dead.add_file(file_a, "a0\na1\na2\n");
+    dead_app.set_fs(mem_dead);
+    dead_app.active_document_mut().compute_line_starts_with_no_wrap();
+    deliver_definition(
+        &mut dead_app,
+        vec![Location::new(
+            uri_a,
+            LspRange::new(LspPosition::new(2, 0), LspPosition::new(2, 0)),
+        )],
+    );
+    dead_app.switch_tab(0);
+    dead_app.close_current_tab();
+    assert_eq!(dead_app.active_document().file_path, file_a);
+    assert_eq!(dead_app.active_document().current_hard_line(), 2);
+    press_ctrl_o(&mut dead_app);
+    assert_eq!(dead_app.active_document().current_hard_line(), 2);
+    press_ctrl_i(&mut dead_app);
+    assert_eq!(dead_app.active_document().current_hard_line(), 2);
+    assert!(dead_app.active_document().lsp_status_message.is_none());
+}

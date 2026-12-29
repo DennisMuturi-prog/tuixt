@@ -229,6 +229,37 @@ impl App {
         }
     }
 
+    fn activate_jump_entry(&mut self, entry: &JumpEntry) -> bool {
+        let open_idx = self.editor().and_then(|ws| {
+            ws.documents()
+                .iter()
+                .position(|doc| doc.id() == entry.buffer_id)
+        });
+        if let Some(idx) = open_idx {
+            self.switch_tab(idx);
+            return true;
+        }
+        if entry.file_path.is_empty() {
+            return false;
+        }
+        let identity = tabs::file_identity(&*self.fs, &entry.file_path);
+        let new_id = if let Some(idx) = self.find_tab_by_identity(&identity) {
+            self.switch_tab(idx);
+            self.active_document().id()
+        } else if self
+            .open_file_in_tab(&entry.file_path, OpenMode::ExistingOnly)
+            .is_ok()
+        {
+            self.active_document().id()
+        } else {
+            return false;
+        };
+        if let Some(ws) = self.editor_mut() {
+            ws.jumplist_mut().rebind_buffer_id(entry.buffer_id, new_id);
+        }
+        true
+    }
+
     pub(super) fn step_jumplist(&mut self, direction: JumpDirection, count: usize) {
         if self.editor().is_none() {
             return;
@@ -250,13 +281,7 @@ impl App {
                 }
                 return;
             };
-            let open_idx = self.editor().and_then(|ws| {
-                ws.documents()
-                    .iter()
-                    .position(|doc| doc.id() == entry.buffer_id)
-            });
-            if let Some(idx) = open_idx {
-                self.switch_tab(idx);
+            if self.activate_jump_entry(&entry) {
                 let doc = self.active_document_mut();
                 let (viewport, tree) = doc.viewport_and_tree_mut();
                 let offset = resolve_jump_offset(tree, entry.line, entry.byte_col);

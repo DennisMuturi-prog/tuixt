@@ -1013,6 +1013,7 @@ impl App {
         }
         self.jump_to_byte_offset(target_offset);
     }
+    #[cfg(test)]
     pub(super) fn jump_to_lsp_position(&mut self, position: LspPosition) {
         let target_offset = self.lsp_position_to_byte_offset(position);
         self.jump_to_byte_offset(target_offset);
@@ -1027,6 +1028,9 @@ impl App {
             self.set_lsp_status("No definition found", MessageType::Info);
             return;
         };
+        let origin = self.current_jump_entry();
+        let before_buf = origin.buffer_id;
+        let before_offset = self.active_viewport().cursor_index();
         let same_document = self.active_document().lsp.uri() == Some(&location.uri);
         if !same_document {
             let uri_str: &str = location.uri.as_ref();
@@ -1047,7 +1051,12 @@ impl App {
                 return;
             }
         }
-        self.jump_to_lsp_position(location.range.start);
+        let target_offset = self.lsp_position_to_byte_offset(location.range.start);
+        let after_buf = self.active_document().id();
+        if after_buf != before_buf || target_offset != before_offset {
+            self.record_jump_origin(origin);
+        }
+        self.jump_to_byte_offset(target_offset);
         self.active_document_mut().lsp_status_message = None;
     }
     #[expect(

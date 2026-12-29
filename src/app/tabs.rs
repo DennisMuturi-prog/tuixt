@@ -19,7 +19,7 @@ pub(super) enum OpenMode {
     CreateIfMissing,
 }
 
-fn file_identity(fs: &dyn WorkspaceFs, path: &str) -> PathBuf {
+pub(super) fn file_identity(fs: &dyn WorkspaceFs, path: &str) -> PathBuf {
     let abs = resolve_path(fs, path);
     fs.canonicalize(&abs).unwrap_or(abs)
 }
@@ -186,7 +186,7 @@ impl App {
         self.switch_tab(prev);
     }
 
-    fn find_tab_by_identity(&self, identity: &std::path::Path) -> Option<usize> {
+    pub(super) fn find_tab_by_identity(&self, identity: &std::path::Path) -> Option<usize> {
         self.editor()?.documents().iter().position(|doc| {
             !doc.file_path.is_empty() && file_identity(&*self.fs, &doc.file_path) == *identity
         })

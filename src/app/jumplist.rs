@@ -173,4 +173,15 @@ impl JumpList {
             self.cursor = self.entries.len();
         }
     }
+
+    pub(super) fn rebind_buffer_id(&mut self, old_id: BufferId, new_id: BufferId) {
+        if old_id == new_id {
+            return;
+        }
+        for entry in &mut self.entries {
+            if entry.buffer_id == old_id {
+                entry.buffer_id = new_id;
+            }
+        }
+    }
 }
