@@ -253,25 +253,27 @@ impl App {
             return false;
         }
         let identity = tabs::file_identity(&*self.fs, &entry.file_path);
-        let (new_id, new_policy) = if let Some(idx) = self.find_tab_by_identity(&identity) {
+        let opened = if let Some(idx) = self.find_tab_by_identity(&identity) {
             self.switch_tab(idx);
-            let doc = self.active_document();
-            (doc.id(), doc.lsp_root_policy().clone())
-        } else if self
-            .open_file_in_tab_with_root_policy(
+            true
+        } else {
+            self.open_file_in_tab_with_root_policy(
                 &entry.file_path,
                 OpenMode::ExistingOnly,
                 entry.lsp_root_policy.clone(),
             )
             .is_ok()
-        {
-            let doc = self.active_document();
-            (doc.id(), doc.lsp_root_policy().clone())
-        } else {
-            return false;
         };
-        if let Some(jl) = self.jumplist_mut() {
-            jl.rebind_matching(new_id, &new_policy, |e| e.buffer_id == entry.buffer_id);
+        if !opened {
+            return false;
+        }
+        if let Some(ws) = self.editor_mut() {
+            let active_idx = ws.active_index();
+            let (docs, jumplist) = ws.documents_and_jumplist_mut();
+            let doc = &docs[active_idx];
+            jumplist.rebind_matching(doc.id(), doc.lsp_root_policy(), |e| {
+                e.buffer_id == entry.buffer_id
+            });
         }
         true
     }
