@@ -1,4 +1,7 @@
-use super::document::{EndLineBoundary, LineEdit, LspRootPolicy};
+use super::{
+    document::{EndLineBoundary, LineEdit},
+    lsp_coordinator::LspRootPolicy,
+};
 use crate::buffer::BufferId;
 
 /// Maximum number of entries retained in the workspace jump list.

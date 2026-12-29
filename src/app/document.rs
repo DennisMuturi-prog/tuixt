@@ -1,9 +1,4 @@
-use std::{
-    collections::VecDeque,
-    ops::Range,
-    path::{Path, PathBuf},
-    rc::Rc,
-};
+use std::{collections::VecDeque, ops::Range, path::Path, rc::Rc};
 
 use gen_lsp_types::{Diagnostic, MessageType, Position as LspPosition, Uri};
 use tree_sitter::Point;
@@ -11,8 +6,6 @@ use unicode_truncate::UnicodeTruncateStr;
 
 use crate::{
     buffer::{Buffer, BufferId, Editable},
-    fs::WorkspaceFs,
-    language::Language,
     lsp::path_to_uri,
     piece_tree::{MAX_UNDO_HISTORY, PieceTree},
     render::IndexedStyleLayer,
@@ -23,72 +16,8 @@ use crate::{
 
 use super::{
     DocLinesCache, EditorInputParser, Mode, code_actions::CodeActionMenu,
-    completion::CompletionSession, diagnostics::DiagnosticsStore,
-    lsp_coordinator::ActiveSessionRoot,
+    completion::CompletionSession, diagnostics::DiagnosticsStore, lsp_coordinator::LspRootPolicy,
 };
-
-/// How the editor resolves the LSP workspace root for an [`EditorDocument`].
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(super) enum LspRootPolicy {
-    /// Detect the project root from the document's filesystem path.
-    #[default]
-    DetectFromPath,
-    /// Reuse the originating LSP session's workspace root when the document
-    /// uses the same language server executable.
-    Inherited {
-        server_command: &'static str,
-        root_path: Option<PathBuf>,
-    },
-}
-
-impl LspRootPolicy {
-    /// Returns an inherited policy when `active_session` serves `path`'s
-    /// language, or [`Self::DetectFromPath`] otherwise.
-    #[must_use]
-    pub(super) fn for_definition_target(
-        path: &str,
-        active_session: Option<ActiveSessionRoot<'_>>,
-    ) -> Self {
-        let Some(session) = active_session else {
-            return Self::DetectFromPath;
-        };
-        let Some(language) = Language::from_path(path) else {
-            return Self::DetectFromPath;
-        };
-        if language.server_command() == session.server_command {
-            Self::Inherited {
-                server_command: session.server_command,
-                root_path: session.root_path.map(Path::to_path_buf),
-            }
-        } else {
-            Self::DetectFromPath
-        }
-    }
-
-    /// Resolves the effective LSP workspace root for `language` at `file_path`.
-    #[must_use]
-    pub(super) fn resolve_root(
-        &self,
-        language: Language,
-        file_path: &str,
-        fs: &dyn WorkspaceFs,
-    ) -> Option<PathBuf> {
-        match self {
-            Self::Inherited {
-                server_command,
-                root_path,
-            } if *server_command == language.server_command() => root_path.clone(),
-            Self::DetectFromPath | Self::Inherited { .. } => {
-                let start = if file_path.is_empty() {
-                    fs.current_dir().unwrap_or_else(|_| PathBuf::from("."))
-                } else {
-                    PathBuf::from(file_path)
-                };
-                language.find_project_root(&start, fs)
-            }
-        }
-    }
-}
 
 pub(super) fn file_path_to_uri(file_path: &str) -> Option<Uri> {
     if file_path.is_empty() {

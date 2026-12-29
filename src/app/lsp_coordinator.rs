@@ -18,6 +18,7 @@ use lsp_server::{Notification, RequestId, Response};
 use super::completion::CompletionSession;
 use crate::{
     buffer::BufferId,
+    fs::WorkspaceFs,
     language::Language,
     lsp::{LspEvent, LspHandle, LspProgressKind, LspRequestKind, ToLspMessage},
     scheduler::SERVER_LOG_TTL,
@@ -452,11 +453,43 @@ impl LspProgressItem {
     }
 }
 
-/// Borrowed server command and root path of the currently active LSP session.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct ActiveSessionRoot<'session> {
-    pub(super) server_command: &'static str,
-    pub(super) root_path: Option<&'session Path>,
+/// How the editor resolves the LSP workspace root for an [`EditorDocument`](super::document::EditorDocument).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) enum LspRootPolicy {
+    /// Detect the project root from the document's filesystem path.
+    #[default]
+    DetectFromPath,
+    /// Reuse the originating LSP session's workspace root when the document
+    /// uses the same language server executable.
+    Inherited {
+        server_command: &'static str,
+        root_path: Option<PathBuf>,
+    },
+}
+
+impl LspRootPolicy {
+    /// Resolves the effective LSP workspace root for `language` at `file_path`.
+    #[must_use]
+    pub(super) fn resolve_root(
+        &self,
+        language: Language,
+        file_path: Option<&Path>,
+        fs: &dyn WorkspaceFs,
+    ) -> Option<PathBuf> {
+        match self {
+            Self::Inherited {
+                server_command,
+                root_path,
+            } if *server_command == language.server_command() => root_path.clone(),
+            Self::DetectFromPath | Self::Inherited { .. } => match file_path {
+                Some(path) => language.find_project_root(path, fs),
+                None => {
+                    let cwd = fs.current_dir().unwrap_or_else(|_| PathBuf::from("."));
+                    language.find_project_root(&cwd, fs)
+                }
+            },
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -578,13 +611,27 @@ impl LspCoordinator {
             .is_none_or(|session| session.language.server_command() == language.server_command())
     }
 
-    /// Returns the active session's server command and root path, if a session exists.
+    /// Returns the root policy for a definition target navigated to from the active session.
+    ///
+    /// Inherits the active session's workspace root when `target_path` maps to a
+    /// language served by the active session's server command; otherwise falls back
+    /// to [`LspRootPolicy::DetectFromPath`].
     #[must_use]
-    pub(super) fn active_session_root(&self) -> Option<ActiveSessionRoot<'_>> {
-        self.session.meta().map(|session| ActiveSessionRoot {
-            server_command: session.language.server_command(),
-            root_path: session.root_path.as_deref(),
-        })
+    pub(super) fn definition_target_root_policy(&self, target_path: &Path) -> LspRootPolicy {
+        let Some(session) = self.session.meta() else {
+            return LspRootPolicy::DetectFromPath;
+        };
+        let Some(language) = Language::from_path(target_path) else {
+            return LspRootPolicy::DetectFromPath;
+        };
+        if language.server_command() == session.language.server_command() {
+            LspRootPolicy::Inherited {
+                server_command: session.language.server_command(),
+                root_path: session.root_path.clone(),
+            }
+        } else {
+            LspRootPolicy::DetectFromPath
+        }
     }
 
     pub(super) fn ensure_session(

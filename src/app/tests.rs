@@ -18,6 +18,7 @@ use super::document::file_path_to_uri;
 use super::input::PendingOperator;
 use super::*;
 use crate::{
+    fs::MemoryFs,
     lsp::{LspProgressKind, ToLspMessage},
     view::{CursorMode, LineType},
 };
@@ -4391,6 +4392,21 @@ fn assert_hover_sent(msgs: &[ToLspMessage], path: &str) {
     );
 }
 
+fn press_close_tab(app: &mut App) {
+    press_key(app, KeyCode::Char(' '));
+    press_key(app, KeyCode::Char('c'));
+}
+
+fn press_next_tab(app: &mut App) {
+    press_key(app, KeyCode::Char('g'));
+    press_key(app, KeyCode::Char('t'));
+}
+
+fn press_prev_tab(app: &mut App) {
+    press_key(app, KeyCode::Char('g'));
+    press_key(app, KeyCode::Char('T'));
+}
+
 struct LspSessionHarness {
     app: App,
     started: Arc<Mutex<Vec<StartedSession>>>,
@@ -4399,7 +4415,7 @@ struct LspSessionHarness {
 
 impl LspSessionHarness {
     fn new(cwd: &str, files: &[(&str, &str)]) -> Self {
-        let mem = crate::fs::MemoryFs::with_cwd(cwd);
+        let mem = MemoryFs::with_cwd(cwd);
         for &(path, content) in files {
             mem.add_file(path, content);
         }
@@ -4577,18 +4593,35 @@ fn gd_into_rust_dep_and_stdlib_reuses_session_preserves_diagnostics_and_supports
             Language::Rust,
             Some("/ws/my_app"),
             session_id
-        )]
+        )],
+        "initial session should start at project root"
     );
 
     harness.publish_diagnostic(session_id, app_main, 0, "unused warning");
-    assert_eq!(harness.diagnostic_count_for(app_main), 1);
+    assert_eq!(
+        harness.diagnostic_count_for(app_main),
+        1,
+        "diagnostic should be stored on app_main"
+    );
 
     // Jump from project -> external Cargo registry dep A.
     let gd_dep_a_msgs = harness.trigger_gd_and_reply(session_id, dep_a_lib, 0, 7);
-    assert_eq!(harness.app.active_document().file_path, dep_a_lib);
-    assert_eq!(harness.started_sessions().len(), 1);
+    assert_eq!(
+        harness.app.active_document().file_path,
+        dep_a_lib,
+        "gd should activate dep_a tab"
+    );
+    assert_eq!(
+        harness.started_sessions().len(),
+        1,
+        "gd into dep_a should reuse active session"
+    );
     assert_did_open_sent(&gd_dep_a_msgs, dep_a_lib);
-    assert_eq!(harness.diagnostic_count_for(app_main), 1);
+    assert_eq!(
+        harness.diagnostic_count_for(app_main),
+        1,
+        "app_main diagnostics should survive gd into dep_a"
+    );
 
     // Immediate hover on the opened library tab uses the same warm session.
     press_key(&mut harness.app, KeyCode::Char('K'));
@@ -4597,21 +4630,49 @@ fn gd_into_rust_dep_and_stdlib_reuses_session_preserves_diagnostics_and_supports
 
     // Chained gd from dep A -> dep B (own Cargo.toml) -> Rust stdlib (no Cargo.toml).
     let gd_dep_b_msgs = harness.trigger_gd_and_reply(session_id, dep_b_lib, 0, 7);
-    assert_eq!(harness.app.active_document().file_path, dep_b_lib);
-    assert_eq!(harness.started_sessions().len(), 1);
+    assert_eq!(
+        harness.app.active_document().file_path,
+        dep_b_lib,
+        "chained gd should activate dep_b tab"
+    );
+    assert_eq!(
+        harness.started_sessions().len(),
+        1,
+        "gd into dep_b should reuse active session"
+    );
     assert_did_open_sent(&gd_dep_b_msgs, dep_b_lib);
 
     let gd_std_msgs = harness.trigger_gd_and_reply(session_id, std_option, 0, 9);
-    assert_eq!(harness.app.active_document().file_path, std_option);
-    assert_eq!(harness.started_sessions().len(), 1);
+    assert_eq!(
+        harness.app.active_document().file_path,
+        std_option,
+        "chained gd should activate stdlib option.rs tab"
+    );
+    assert_eq!(
+        harness.started_sessions().len(),
+        1,
+        "gd into stdlib should reuse active session"
+    );
     assert_did_open_sent(&gd_std_msgs, std_option);
-    assert_eq!(harness.diagnostic_count_for(app_main), 1);
+    assert_eq!(
+        harness.diagnostic_count_for(app_main),
+        1,
+        "app_main diagnostics should survive chained gd jumps"
+    );
 
     // Returning to app_main keeps its LSP open state and diagnostics intact.
     harness.app.switch_tab(0);
-    assert_eq!(harness.app.active_document().file_path, app_main);
+    assert_eq!(
+        harness.app.active_document().file_path,
+        app_main,
+        "switch_tab(0) should return to app_main"
+    );
     assert_no_did_open(&harness.drain_messages(session_id), app_main);
-    assert_eq!(harness.diagnostic_count_for(app_main), 1);
+    assert_eq!(
+        harness.diagnostic_count_for(app_main),
+        1,
+        "app_main diagnostics should remain after switching back"
+    );
 }
 
 #[test]
@@ -4643,12 +4704,21 @@ fn gd_into_c_system_header_reuses_clangd_session() {
             Language::C,
             Some("/ws/c_proj"),
             session_id
-        )]
+        )],
+        "clangd session should start at C project root"
     );
 
     let gd_msgs = harness.trigger_gd_and_reply(session_id, stdio_h, 0, 4);
-    assert_eq!(harness.app.active_document().file_path, stdio_h);
-    assert_eq!(harness.started_sessions().len(), 1);
+    assert_eq!(
+        harness.app.active_document().file_path,
+        stdio_h,
+        "gd should activate system header tab"
+    );
+    assert_eq!(
+        harness.started_sessions().len(),
+        1,
+        "gd into system header should reuse clangd session"
+    );
     assert_did_open_sent(&gd_msgs, stdio_h);
 
     press_key(&mut harness.app, KeyCode::Char('K'));
@@ -4656,8 +4726,16 @@ fn gd_into_c_system_header_reuses_clangd_session() {
     assert_hover_sent(&hover_msgs, stdio_h);
 
     press_ctrl_o(&mut harness.app);
-    assert_eq!(harness.app.active_document().file_path, c_main);
-    assert_eq!(harness.started_sessions().len(), 1);
+    assert_eq!(
+        harness.app.active_document().file_path,
+        c_main,
+        "Ctrl-o should return to main.c"
+    );
+    assert_eq!(
+        harness.started_sessions().len(),
+        1,
+        "Ctrl-o back to main.c should reuse clangd session"
+    );
     assert_no_did_open(&harness.drain_messages(session_id), c_main);
 }
 
@@ -4687,44 +4765,89 @@ fn tab_switching_and_closing_external_tab_never_restarts_lsp_session() {
     harness.publish_diagnostic(session_id, app_main, 0, "check me");
 
     let gd_msgs = harness.trigger_gd_and_reply(session_id, dep_lib, 0, 7);
-    assert_eq!(harness.app.active_document().file_path, dep_lib);
+    assert_eq!(
+        harness.app.active_document().file_path,
+        dep_lib,
+        "gd should activate dep_lib tab"
+    );
     assert_did_open_sent(&gd_msgs, dep_lib);
 
     // Ctrl-o / Ctrl-i
     press_ctrl_o(&mut harness.app);
-    assert_eq!(harness.app.active_document().file_path, app_main);
+    assert_eq!(
+        harness.app.active_document().file_path,
+        app_main,
+        "Ctrl-o should jump back to app_main"
+    );
     press_ctrl_i(&mut harness.app);
-    assert_eq!(harness.app.active_document().file_path, dep_lib);
+    assert_eq!(
+        harness.app.active_document().file_path,
+        dep_lib,
+        "Ctrl-i should jump forward to dep_lib"
+    );
 
     // gt / gT
-    press_key(&mut harness.app, KeyCode::Char('g'));
-    press_key(&mut harness.app, KeyCode::Char('t'));
-    assert_eq!(harness.app.active_document().file_path, app_main);
-    press_key(&mut harness.app, KeyCode::Char('g'));
-    press_key(&mut harness.app, KeyCode::Char('T'));
-    assert_eq!(harness.app.active_document().file_path, dep_lib);
+    press_next_tab(&mut harness.app);
+    assert_eq!(
+        harness.app.active_document().file_path,
+        app_main,
+        "gt should wrap to app_main"
+    );
+    press_prev_tab(&mut harness.app);
+    assert_eq!(
+        harness.app.active_document().file_path,
+        dep_lib,
+        "gT should wrap back to dep_lib"
+    );
 
     // Direct tab switching
     harness.app.switch_tab(0);
-    assert_eq!(harness.app.active_document().file_path, app_main);
+    assert_eq!(
+        harness.app.active_document().file_path,
+        app_main,
+        "switch_tab(0) should activate app_main"
+    );
     harness.app.switch_tab(1);
-    assert_eq!(harness.app.active_document().file_path, dep_lib);
+    assert_eq!(
+        harness.app.active_document().file_path,
+        dep_lib,
+        "switch_tab(1) should activate dep_lib"
+    );
 
     let switch_msgs = harness.drain_messages(session_id);
-    assert_eq!(harness.started_sessions().len(), 1);
+    assert_eq!(
+        harness.started_sessions().len(),
+        1,
+        "tab switching should never restart LSP session"
+    );
     assert_no_did_open(&switch_msgs, app_main);
     assert_no_did_open(&switch_msgs, dep_lib);
-    assert_eq!(harness.diagnostic_count_for(app_main), 1);
+    assert_eq!(
+        harness.diagnostic_count_for(app_main),
+        1,
+        "app_main diagnostics should survive tab switching"
+    );
 
     // Close external library tab via <Space>c
-    press_key(&mut harness.app, KeyCode::Char(' '));
-    press_key(&mut harness.app, KeyCode::Char('c'));
-    assert_eq!(harness.app.active_document().file_path, app_main);
-    assert_eq!(harness.started_sessions().len(), 1);
+    press_close_tab(&mut harness.app);
+    assert_eq!(
+        harness.app.active_document().file_path,
+        app_main,
+        "closing dep_lib tab should focus app_main"
+    );
+    assert_eq!(
+        harness.started_sessions().len(),
+        1,
+        "closing dep_lib tab should keep active session running"
+    );
     let close_msgs = harness.drain_messages(session_id);
     assert_did_close_sent(&close_msgs, dep_lib);
     assert_no_did_open(&close_msgs, app_main);
-    assert_eq!(harness.diagnostic_count_for(app_main), 1);
+    assert_eq!(
+        harness.diagnostic_count_for(app_main),
+        1,
+        "app_main diagnostics should survive closing dep_lib tab"
+    );
 }
 
 #[test]
@@ -4751,19 +4874,40 @@ fn gd_from_rootless_single_file_reuses_active_session() {
     let _ = harness.drain_messages(session_id);
     assert_eq!(
         harness.started_sessions(),
-        vec![StartedSession::new(Language::Rust, None, session_id)]
+        vec![StartedSession::new(Language::Rust, None, session_id)],
+        "rootless single file should start session with root=None"
     );
 
     let gd_msgs = harness.trigger_gd_and_reply(session_id, dep_lib, 0, 7);
-    assert_eq!(harness.app.active_document().file_path, dep_lib);
-    assert_eq!(harness.started_sessions().len(), 1);
+    assert_eq!(
+        harness.app.active_document().file_path,
+        dep_lib,
+        "gd should activate dep_lib tab"
+    );
+    assert_eq!(
+        harness.started_sessions().len(),
+        1,
+        "gd from rootless file should reuse active session"
+    );
     assert_did_open_sent(&gd_msgs, dep_lib);
 
     press_ctrl_o(&mut harness.app);
-    assert_eq!(harness.app.active_document().file_path, solo);
+    assert_eq!(
+        harness.app.active_document().file_path,
+        solo,
+        "Ctrl-o should return to rootless file"
+    );
     press_ctrl_i(&mut harness.app);
-    assert_eq!(harness.app.active_document().file_path, dep_lib);
-    assert_eq!(harness.started_sessions().len(), 1);
+    assert_eq!(
+        harness.app.active_document().file_path,
+        dep_lib,
+        "Ctrl-i should return to dep_lib"
+    );
+    assert_eq!(
+        harness.started_sessions().len(),
+        1,
+        "Ctrl-o/Ctrl-i should reuse rootless session"
+    );
 }
 
 #[test]
@@ -4805,10 +4949,15 @@ fn gd_to_already_open_tab_preserves_existing_root_policy() {
 
     // gd targeting already-open ws_b must preserve ws_b's DetectFromPath policy.
     let _ = harness.trigger_gd_and_reply(session_a2, ws_b_lib, 0, 7);
-    assert_eq!(harness.app.active_document().file_path, ws_b_lib);
+    assert_eq!(
+        harness.app.active_document().file_path,
+        ws_b_lib,
+        "gd should focus already-open ws_b tab"
+    );
     assert_eq!(
         harness.started_sessions().last().cloned(),
-        Some(StartedSession::new(Language::Rust, Some("/ws/ws_b"), 4))
+        Some(StartedSession::new(Language::Rust, Some("/ws/ws_b"), 4)),
+        "already-open ws_b should keep DetectFromPath policy and restart at ws_b"
     );
 
     // Switch back to ws_a, open dep_a via gd (Inherited ws_a), return to ws_a,
@@ -4817,14 +4966,29 @@ fn gd_to_already_open_tab_preserves_existing_root_policy() {
     let session_a3 = harness.init_latest_session();
     let _ = harness.drain_messages(session_a3);
     let _ = harness.trigger_gd_and_reply(session_a3, dep_lib, 0, 7);
-    assert_eq!(harness.app.active_document().file_path, dep_lib);
+    assert_eq!(
+        harness.app.active_document().file_path,
+        dep_lib,
+        "gd should open dep_lib tab"
+    );
     let count_after_dep = harness.started_sessions().len();
-    assert_eq!(count_after_dep, 5);
+    assert_eq!(
+        count_after_dep, 5,
+        "opening dep_lib via gd should reuse ws_a session"
+    );
 
     harness.app.switch_tab(0);
     let _ = harness.trigger_gd_and_reply(session_a3, dep_lib, 0, 7);
-    assert_eq!(harness.app.active_document().file_path, dep_lib);
-    assert_eq!(harness.started_sessions().len(), count_after_dep);
+    assert_eq!(
+        harness.app.active_document().file_path,
+        dep_lib,
+        "second gd should focus already-open dep_lib tab"
+    );
+    assert_eq!(
+        harness.started_sessions().len(),
+        count_after_dep,
+        "second gd to already-open dep_lib should not restart LSP"
+    );
 }
 
 #[test]
@@ -4855,8 +5019,16 @@ fn switching_from_external_rust_lib_to_c_and_back_restarts_at_originating_projec
     let _ = harness.drain_messages(session_1);
 
     let _ = harness.trigger_gd_and_reply(session_1, dep_lib, 0, 7);
-    assert_eq!(harness.app.active_document().file_path, dep_lib);
-    assert_eq!(harness.started_sessions().len(), 1);
+    assert_eq!(
+        harness.app.active_document().file_path,
+        dep_lib,
+        "gd should activate dep_lib tab"
+    );
+    assert_eq!(
+        harness.started_sessions().len(),
+        1,
+        "gd into dep_lib should reuse rust-analyzer session"
+    );
 
     // Switch to a C file (clangd replaces rust-analyzer).
     harness
@@ -4868,7 +5040,11 @@ fn switching_from_external_rust_lib_to_c_and_back_restarts_at_originating_projec
 
     // Switch back to the external Rust library tab: rust-analyzer must restart at /ws/proj.
     harness.app.switch_tab(1);
-    assert_eq!(harness.app.active_document().file_path, dep_lib);
+    assert_eq!(
+        harness.app.active_document().file_path,
+        dep_lib,
+        "switch_tab(1) should return to dep_lib"
+    );
     let session_3 = harness.init_latest_session();
     let restart_msgs = harness.drain_messages(session_3);
     assert_did_open_sent(&restart_msgs, dep_lib);
@@ -4879,7 +5055,8 @@ fn switching_from_external_rust_lib_to_c_and_back_restarts_at_originating_projec
             StartedSession::new(Language::Rust, Some("/ws/proj"), session_1),
             StartedSession::new(Language::C, Some("/ws/c_proj"), session_2),
             StartedSession::new(Language::Rust, Some("/ws/proj"), session_3),
-        ]
+        ],
+        "switching back to external Rust lib after C should restart at originating /ws/proj root"
     );
 }
 
@@ -4909,16 +5086,40 @@ fn non_lsp_gd_target_keeps_session_and_direct_second_workspace_open_restarts() {
 
     // gd into a non-LSP file leaves active session running and sends no didOpen for README.md.
     let gd_md_msgs = harness.trigger_gd_and_reply(session_1, readme, 0, 0);
-    assert_eq!(harness.app.active_document().file_path, readme);
-    assert_eq!(harness.started_sessions().len(), 1);
+    assert_eq!(
+        harness.app.active_document().file_path,
+        readme,
+        "gd should activate README.md tab"
+    );
+    assert_eq!(
+        harness.started_sessions().len(),
+        1,
+        "non-LSP gd target should keep active session running"
+    );
     assert_no_did_open(&gd_md_msgs, readme);
-    assert_eq!(harness.diagnostic_count_for(ws_a_main), 1);
+    assert_eq!(
+        harness.diagnostic_count_for(ws_a_main),
+        1,
+        "ws_a_main diagnostics should survive non-LSP gd jump"
+    );
 
     // Returning to ws_a keeps session and diagnostics intact without duplicate didOpen.
     press_ctrl_o(&mut harness.app);
-    assert_eq!(harness.app.active_document().file_path, ws_a_main);
-    assert_eq!(harness.started_sessions().len(), 1);
-    assert_eq!(harness.diagnostic_count_for(ws_a_main), 1);
+    assert_eq!(
+        harness.app.active_document().file_path,
+        ws_a_main,
+        "Ctrl-o should return to ws_a_main"
+    );
+    assert_eq!(
+        harness.started_sessions().len(),
+        1,
+        "returning to ws_a_main should not restart session"
+    );
+    assert_eq!(
+        harness.diagnostic_count_for(ws_a_main),
+        1,
+        "ws_a_main diagnostics should remain after Ctrl-o"
+    );
     assert_no_did_open(&harness.drain_messages(session_1), ws_a_main);
 
     // Explicitly opening a second same-language workspace directly still restarts LSP.
@@ -4931,7 +5132,8 @@ fn non_lsp_gd_target_keeps_session_and_direct_second_workspace_open_restarts() {
         vec![
             StartedSession::new(Language::Rust, Some("/ws/ws_a"), 1),
             StartedSession::new(Language::Rust, Some("/ws/ws_b"), 2),
-        ]
+        ],
+        "direct open of second workspace should restart LSP at /ws/ws_b"
     );
 }
 
@@ -4962,39 +5164,70 @@ fn jumplist_reopening_closed_external_tab_via_ctrl_i_reuses_session_and_preserve
 
     // Jump into dep_a line 1 col 7, then Ctrl-o back to main.rs (saves dep_a as live head).
     let gd_msgs = harness.trigger_gd_and_reply(session_id, dep_lib, 1, 7);
-    assert_eq!(harness.app.active_document().file_path, dep_lib);
+    assert_eq!(
+        harness.app.active_document().file_path,
+        dep_lib,
+        "gd should activate dep_lib tab"
+    );
     let dep_offset = harness.app.active_viewport().cursor_index();
     assert_did_open_sent(&gd_msgs, dep_lib);
 
     press_ctrl_o(&mut harness.app);
-    assert_eq!(harness.app.active_document().file_path, app_main);
+    assert_eq!(
+        harness.app.active_document().file_path,
+        app_main,
+        "Ctrl-o should return to app_main"
+    );
 
     // Switch to dep_a and close it via <Space>c.
-    press_key(&mut harness.app, KeyCode::Char('g'));
-    press_key(&mut harness.app, KeyCode::Char('t'));
-    assert_eq!(harness.app.active_document().file_path, dep_lib);
-    press_key(&mut harness.app, KeyCode::Char(' '));
-    press_key(&mut harness.app, KeyCode::Char('c'));
-    assert_eq!(harness.app.active_document().file_path, app_main);
+    press_next_tab(&mut harness.app);
+    assert_eq!(
+        harness.app.active_document().file_path,
+        dep_lib,
+        "gt should switch to dep_lib"
+    );
+    press_close_tab(&mut harness.app);
+    assert_eq!(
+        harness.app.active_document().file_path,
+        app_main,
+        "closing dep_lib should return focus to app_main"
+    );
     let close_msgs = harness.drain_messages(session_id);
     assert_did_close_sent(&close_msgs, dep_lib);
-    assert_eq!(harness.diagnostic_count_for(app_main), 1);
+    assert_eq!(
+        harness.diagnostic_count_for(app_main),
+        1,
+        "app_main diagnostics should survive closing dep_lib"
+    );
 
     // Ctrl-i reopens dep_a at saved cursor, reusing session 1 with zero restarts.
     press_ctrl_i(&mut harness.app);
-    assert_eq!(harness.app.active_document().file_path, dep_lib);
-    assert_eq!(harness.app.active_viewport().cursor_index(), dep_offset);
+    assert_eq!(
+        harness.app.active_document().file_path,
+        dep_lib,
+        "Ctrl-i should reopen closed dep_lib tab"
+    );
+    assert_eq!(
+        harness.app.active_viewport().cursor_index(),
+        dep_offset,
+        "reopened dep_lib should restore saved cursor offset"
+    );
     assert_eq!(
         harness.started_sessions(),
         vec![StartedSession::new(
             Language::Rust,
             Some("/ws/proj"),
             session_id
-        )]
+        )],
+        "Ctrl-i reopen of dep_lib should reuse originating session"
     );
     let reopen_msgs = harness.drain_messages(session_id);
     assert_did_open_sent(&reopen_msgs, dep_lib);
-    assert_eq!(harness.diagnostic_count_for(app_main), 1);
+    assert_eq!(
+        harness.diagnostic_count_for(app_main),
+        1,
+        "app_main diagnostics should survive Ctrl-i reopen"
+    );
 
     // Hover works immediately on reopened dep_a.
     press_key(&mut harness.app, KeyCode::Char('K'));
@@ -5002,31 +5235,43 @@ fn jumplist_reopening_closed_external_tab_via_ctrl_i_reuses_session_and_preserve
 
     // Subsequent Ctrl-o / Ctrl-i / gt / gT hops keep reusing session 1.
     press_ctrl_o(&mut harness.app);
-    assert_eq!(harness.app.active_document().file_path, app_main);
+    assert_eq!(
+        harness.app.active_document().file_path,
+        app_main,
+        "Ctrl-o should jump back to app_main"
+    );
     press_ctrl_i(&mut harness.app);
-    assert_eq!(harness.app.active_document().file_path, dep_lib);
-    press_key(&mut harness.app, KeyCode::Char('g'));
-    press_key(&mut harness.app, KeyCode::Char('t'));
-    assert_eq!(harness.app.active_document().file_path, app_main);
-    press_key(&mut harness.app, KeyCode::Char('g'));
-    press_key(&mut harness.app, KeyCode::Char('T'));
-    assert_eq!(harness.app.active_document().file_path, dep_lib);
+    assert_eq!(
+        harness.app.active_document().file_path,
+        dep_lib,
+        "Ctrl-i should jump forward to dep_lib"
+    );
+    press_next_tab(&mut harness.app);
+    assert_eq!(
+        harness.app.active_document().file_path,
+        app_main,
+        "gt should switch to app_main"
+    );
+    press_prev_tab(&mut harness.app);
+    assert_eq!(
+        harness.app.active_document().file_path,
+        dep_lib,
+        "gT should switch back to dep_lib"
+    );
 
     let hop_msgs = harness.drain_messages(session_id);
-    assert_eq!(harness.started_sessions().len(), 1);
+    assert_eq!(
+        harness.started_sessions().len(),
+        1,
+        "subsequent hops after reopen should reuse session"
+    );
     assert_no_did_open(&hop_msgs, app_main);
     assert_no_did_open(&hop_msgs, dep_lib);
-    assert_eq!(harness.diagnostic_count_for(app_main), 1);
-}
-
-fn press_close_tab(app: &mut App) {
-    press_key(app, KeyCode::Char(' '));
-    press_key(app, KeyCode::Char('c'));
-}
-
-fn press_next_tab(app: &mut App) {
-    press_key(app, KeyCode::Char('g'));
-    press_key(app, KeyCode::Char('t'));
+    assert_eq!(
+        harness.diagnostic_count_for(app_main),
+        1,
+        "app_main diagnostics should remain after hops"
+    );
 }
 
 #[test]
@@ -5062,21 +5307,45 @@ fn jumplist_reopening_closed_external_tab_via_ctrl_o_reuses_session() {
 
     let _ = harness.trigger_gd_and_reply(session_1, dep_a_lib, 0, 7);
     let _ = harness.trigger_gd_and_reply(session_1, dep_b_lib, 0, 7);
-    assert_eq!(harness.started_sessions().len(), 1);
+    assert_eq!(
+        harness.started_sessions().len(),
+        1,
+        "chained gd into dep_a and dep_b should reuse session 1"
+    );
 
     // Close dep_a, return focus to dep_b, then Ctrl-o reopens dep_a on session 1.
     harness.app.switch_tab(1);
-    assert_eq!(harness.app.active_document().file_path, dep_a_lib);
+    assert_eq!(
+        harness.app.active_document().file_path,
+        dep_a_lib,
+        "switch_tab(1) should focus dep_a_lib"
+    );
     press_close_tab(&mut harness.app);
     assert_did_close_sent(&harness.drain_messages(session_1), dep_a_lib);
 
     harness.app.switch_tab(1);
-    assert_eq!(harness.app.active_document().file_path, dep_b_lib);
+    assert_eq!(
+        harness.app.active_document().file_path,
+        dep_b_lib,
+        "switch_tab(1) after closing dep_a should focus dep_b_lib"
+    );
     press_ctrl_o(&mut harness.app);
-    assert_eq!(harness.app.active_document().file_path, dep_a_lib);
-    assert_eq!(harness.started_sessions().len(), 1);
+    assert_eq!(
+        harness.app.active_document().file_path,
+        dep_a_lib,
+        "Ctrl-o should reopen closed dep_a_lib tab"
+    );
+    assert_eq!(
+        harness.started_sessions().len(),
+        1,
+        "Ctrl-o reopen of dep_a_lib should reuse session 1"
+    );
     assert_did_open_sent(&harness.drain_messages(session_1), dep_a_lib);
-    assert_eq!(harness.diagnostic_count_for(app_main), 1);
+    assert_eq!(
+        harness.diagnostic_count_for(app_main),
+        1,
+        "app_main diagnostics should survive Ctrl-o reopen"
+    );
 }
 
 #[test]
@@ -5103,16 +5372,25 @@ fn jumplist_reopening_closed_external_tab_in_rootless_session_reuses_lsp() {
 
     let _ = harness.trigger_gd_and_reply(solo_session, dep_a_lib, 0, 7);
     press_ctrl_o(&mut harness.app);
-    assert_eq!(harness.app.active_document().file_path, solo);
+    assert_eq!(
+        harness.app.active_document().file_path,
+        solo,
+        "Ctrl-o should return to solo.rs"
+    );
     press_next_tab(&mut harness.app);
     press_close_tab(&mut harness.app);
     assert_did_close_sent(&harness.drain_messages(solo_session), dep_a_lib);
 
     press_ctrl_i(&mut harness.app);
-    assert_eq!(harness.app.active_document().file_path, dep_a_lib);
+    assert_eq!(
+        harness.app.active_document().file_path,
+        dep_a_lib,
+        "Ctrl-i should reopen closed dep_a_lib tab"
+    );
     assert_eq!(
         harness.started_sessions(),
-        vec![StartedSession::new(Language::Rust, None, solo_session)]
+        vec![StartedSession::new(Language::Rust, None, solo_session)],
+        "Ctrl-i reopen in rootless session should keep root=None without restarting"
     );
     assert_did_open_sent(&harness.drain_messages(solo_session), dep_a_lib);
 }
@@ -5137,7 +5415,8 @@ fn jumplist_reopening_closed_independent_workspace_tab_restarts_lsp_for_its_root
                 .started_sessions()
                 .last()
                 .map(|s| (&s.language, &s.root_path)),
-            Some((&Language::Rust, &Some(PathBuf::from("/ws/ws_b"))))
+            Some((&Language::Rust, &Some(PathBuf::from("/ws/ws_b")))),
+            "expected latest LSP session to be rooted at /ws/ws_b"
         );
     };
 
@@ -5163,40 +5442,80 @@ fn jumplist_reopening_closed_independent_workspace_tab_restarts_lsp_for_its_root
     let _ = harness.drain_messages(session_b2);
 
     press_ctrl_o(&mut harness.app);
-    assert_eq!(harness.app.active_document().file_path, ws_a_lib);
+    assert_eq!(
+        harness.app.active_document().file_path,
+        ws_a_lib,
+        "Ctrl-o should return to ws_a_lib"
+    );
     let _ = harness.init_latest_session();
 
     harness.app.switch_tab(1);
-    assert_eq!(harness.app.active_document().file_path, ws_b_lib);
+    assert_eq!(
+        harness.app.active_document().file_path,
+        ws_b_lib,
+        "switch_tab(1) should focus ws_b_lib"
+    );
     let _ = harness.init_latest_session();
     press_close_tab(&mut harness.app);
-    assert_eq!(harness.app.active_document().file_path, ws_a_lib);
+    assert_eq!(
+        harness.app.active_document().file_path,
+        ws_a_lib,
+        "closing ws_b_lib should focus ws_a_lib"
+    );
     let _ = harness.init_latest_session();
 
     let count_before_ctrl_i = harness.started_sessions().len();
     press_ctrl_i(&mut harness.app);
-    assert_eq!(harness.app.active_document().file_path, ws_b_lib);
-    assert_eq!(harness.started_sessions().len(), count_before_ctrl_i + 1);
+    assert_eq!(
+        harness.app.active_document().file_path,
+        ws_b_lib,
+        "Ctrl-i should reopen closed ws_b_lib tab"
+    );
+    assert_eq!(
+        harness.started_sessions().len(),
+        count_before_ctrl_i + 1,
+        "Ctrl-i reopen of independent ws_b should start a new session"
+    );
     assert_last_ws_b(&harness);
     let session_b_ctrl_i = harness.init_latest_session();
     assert_did_open_sent(&harness.drain_messages(session_b_ctrl_i), ws_b_lib);
 
     // From ws_b, gd to already-open ws_a, close ws_b, then Ctrl-o back to ws_b.
     let _ = harness.trigger_gd_and_reply(session_b_ctrl_i, ws_a_lib, 0, 7);
-    assert_eq!(harness.app.active_document().file_path, ws_a_lib);
+    assert_eq!(
+        harness.app.active_document().file_path,
+        ws_a_lib,
+        "gd from ws_b should focus already-open ws_a_lib"
+    );
     let _ = harness.init_latest_session();
 
     harness.app.switch_tab(1);
-    assert_eq!(harness.app.active_document().file_path, ws_b_lib);
+    assert_eq!(
+        harness.app.active_document().file_path,
+        ws_b_lib,
+        "switch_tab(1) should focus ws_b_lib"
+    );
     let _ = harness.init_latest_session();
     press_close_tab(&mut harness.app);
-    assert_eq!(harness.app.active_document().file_path, ws_a_lib);
+    assert_eq!(
+        harness.app.active_document().file_path,
+        ws_a_lib,
+        "closing ws_b_lib should focus ws_a_lib"
+    );
     let _ = harness.init_latest_session();
 
     let count_before_ctrl_o = harness.started_sessions().len();
     press_ctrl_o(&mut harness.app);
-    assert_eq!(harness.app.active_document().file_path, ws_b_lib);
-    assert_eq!(harness.started_sessions().len(), count_before_ctrl_o + 1);
+    assert_eq!(
+        harness.app.active_document().file_path,
+        ws_b_lib,
+        "Ctrl-o should reopen closed ws_b_lib tab"
+    );
+    assert_eq!(
+        harness.started_sessions().len(),
+        count_before_ctrl_o + 1,
+        "Ctrl-o reopen of independent ws_b should start a new session"
+    );
     assert_last_ws_b(&harness);
     let session_b_ctrl_o = harness.init_latest_session();
     assert_did_open_sent(&harness.drain_messages(session_b_ctrl_o), ws_b_lib);
@@ -5228,15 +5547,25 @@ fn closing_last_tab_stops_lsp_and_resets_jumplist_root_affinities() {
 
     let _ = harness.trigger_gd_and_reply(session_1, dep_lib, 0, 7);
     press_ctrl_o(&mut harness.app);
-    assert_eq!(harness.app.active_document().file_path, app_main);
+    assert_eq!(
+        harness.app.active_document().file_path,
+        app_main,
+        "Ctrl-o should return to app_main"
+    );
 
     // Close external dep tab, then close the last remaining project tab.
     press_next_tab(&mut harness.app);
     press_close_tab(&mut harness.app);
     press_close_tab(&mut harness.app);
 
-    assert!(harness.app.editor().is_none());
-    assert!(!harness.app.lsp.has_session());
+    assert!(
+        harness.app.editor().is_none(),
+        "closing last tab should leave editor screen"
+    );
+    assert!(
+        !harness.app.lsp.has_session(),
+        "closing last tab should stop active LSP session"
+    );
     let close_msgs = harness.drain_messages(session_1);
     assert_did_close_sent(&close_msgs, dep_lib);
     assert_did_close_sent(&close_msgs, app_main);
@@ -5251,15 +5580,36 @@ fn closing_last_tab_stops_lsp_and_resets_jumplist_root_affinities() {
         vec![
             StartedSession::new(Language::Rust, Some("/ws/proj"), 1),
             StartedSession::new(Language::Rust, Some("/cargo/registry/dep_a"), 2),
-        ]
+        ],
+        "opening dep_lib after closing last tab should start fresh at dep_a root"
     );
 
     // Old jump list history was cleared when closing the last tab.
     press_ctrl_o(&mut harness.app);
-    assert_eq!(harness.app.active_document().file_path, dep_lib);
-    assert_eq!(harness.app.editor().unwrap().len(), 1);
+    assert_eq!(
+        harness.app.active_document().file_path,
+        dep_lib,
+        "Ctrl-o should be a no-op after jump list was cleared"
+    );
+    assert_eq!(
+        harness.app.editor().unwrap().len(),
+        1,
+        "Ctrl-o should not reopen old tabs after reset"
+    );
     press_ctrl_i(&mut harness.app);
-    assert_eq!(harness.app.active_document().file_path, dep_lib);
-    assert_eq!(harness.app.editor().unwrap().len(), 1);
-    assert_eq!(harness.started_sessions().len(), 2);
+    assert_eq!(
+        harness.app.active_document().file_path,
+        dep_lib,
+        "Ctrl-i should be a no-op after jump list was cleared"
+    );
+    assert_eq!(
+        harness.app.editor().unwrap().len(),
+        1,
+        "Ctrl-i should not reopen old tabs after reset"
+    );
+    assert_eq!(
+        harness.started_sessions().len(),
+        2,
+        "no-op Ctrl-o/Ctrl-i should not restart LSP"
+    );
 }

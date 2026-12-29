@@ -1043,9 +1043,8 @@ impl App {
                 self.set_lsp_status("Definition is not a file", MessageType::Warning);
                 return;
             };
+            let root_policy = self.lsp.definition_target_root_policy(&path);
             let path = path.to_string_lossy().to_string();
-            let root_policy =
-                LspRootPolicy::for_definition_target(&path, self.lsp.active_session_root());
             if let Err(err) =
                 self.open_file_in_tab_with_root_policy(&path, OpenMode::ExistingOnly, root_policy)
             {

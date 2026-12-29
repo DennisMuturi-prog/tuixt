@@ -1,4 +1,7 @@
-use std::{io, path::PathBuf};
+use std::{
+    io,
+    path::{Path, PathBuf},
+};
 
 use crossterm::event::{KeyCode, KeyEvent};
 
@@ -65,9 +68,10 @@ impl App {
             let Some(language) = Language::from_path(&doc.file_path) else {
                 return;
             };
+            let file_path = (!doc.file_path.is_empty()).then_some(Path::new(&doc.file_path));
             let root_path =
                 doc.lsp_root_policy()
-                    .resolve_root(language, &doc.file_path, self.fs.as_ref());
+                    .resolve_root(language, file_path, self.fs.as_ref());
             (language, root_path)
         };
         match self.lsp.ensure_session(language, root_path) {
@@ -259,11 +263,9 @@ impl App {
                 if let AppScreen::Editor(ws) = &mut self.screen {
                     let fs = &*self.fs;
                     ws.push_and_activate(doc);
+                    let active_idx = ws.active_index();
                     let (docs, jumplist) = ws.documents_and_jumplist_mut();
-                    let new_policy = docs
-                        .last()
-                        .expect("push_and_activate appended the new document")
-                        .lsp_root_policy();
+                    let new_policy = docs[active_idx].lsp_root_policy();
                     jumplist.rebind_matching(new_id, new_policy, |entry| {
                         !entry.file_path.is_empty()
                             && !docs.iter().any(|d| d.id() == entry.buffer_id)

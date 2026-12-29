@@ -39,7 +39,7 @@ use completion::{
 use diagnostics::{DiagnosticDirection, DiagnosticFilter};
 use document::{
     ApplyByteEditsResult, ApplyEditsOutcome, ByteEdit, CursorPlacement, DocumentEditDelta,
-    DocumentMutation, EditorDocument, LineEdits, LspRootPolicy,
+    DocumentMutation, EditorDocument, LineEdits,
 };
 use explorer::FileExplorer;
 use init_screen::InitScreenState;
@@ -47,7 +47,7 @@ use input::{EditorInputAction, EditorInputParser, OperatorContext};
 use jumplist::{JumpDirection, JumpEntry, JumpList};
 pub use layout::{EDITOR_CHROME_ROWS, MIN_TERMINAL_SIZE};
 use layout::{EditorLayout, ExplorerVisibility, INIT_MIN_CONTENT_WIDTH, explorer_width_for};
-use lsp_coordinator::{LspCoordinator, LspEventOutcome, SessionTransition};
+use lsp_coordinator::{LspCoordinator, LspEventOutcome, LspRootPolicy, SessionTransition};
 use tabs::OpenMode;
 
 use crate::{
