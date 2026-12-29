@@ -4131,3 +4131,191 @@ fn jumplist_clamps_deleted_target_line_and_shortened_utf8_line() {
     press_ctrl_o(&mut app);
     assert_eq!(app.active_document().current_hard_line(), 2);
 }
+
+#[test]
+fn jumplist_preserves_untouched_line_on_whole_line_replacement_and_dd_undo() {
+    let mem = crate::fs::MemoryFs::with_cwd("/ws");
+    let file_path = "/ws/whole_line.rs";
+    let content = (0..8)
+        .map(|i| format!("row_{i:02}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    mem.add_file(file_path, &content);
+    let (_ui_tx, ui_rx) = mpsc::channel();
+    let mut app = App::with_viewport(&content, 80, 24, false, file_path.to_string(), ui_rx);
+    app.set_fs(mem);
+    app.active_document_mut().compute_line_starts_with_no_wrap();
+    let doc_uri = file_path_to_uri(file_path).unwrap();
+    app.active_document_mut()
+        .lsp
+        .set_open_for_test(doc_uri.clone(), 1);
+
+    // Jump to line 3 (row_03), then jump to line 7 (row_07) to record line 3.
+    press_digits(&mut app, 4);
+    press_key(&mut app, KeyCode::Char('g'));
+    press_key(&mut app, KeyCode::Char('g'));
+    press_key(&mut app, KeyCode::Char('G'));
+    assert_eq!(app.active_document().current_hard_line(), 7);
+
+    // Whole-line LSP replacement of line 2 using half-open range (2, 0)..(3, 0) -> "c1\nc2\n".
+    // Untouched line 3 (row_03) moves to line 4 and must NOT be clamped to line 2.
+    let mut changes = std::collections::HashMap::new();
+    changes.insert(
+        doc_uri,
+        vec![TextEdit::new(
+            LspRange::new(LspPosition::new(2, 0), LspPosition::new(3, 0)),
+            "c1\nc2\n".to_string(),
+        )],
+    );
+    app.apply_workspace_edit(&WorkspaceEdit {
+        changes: Some(changes),
+        ..Default::default()
+    });
+    press_ctrl_o(&mut app);
+    assert_eq!(app.active_document().current_hard_line(), 4);
+
+    // Undo shifts the mark back to line 3; redo shifts it back to line 4.
+    press_ctrl_i(&mut app);
+    press_key(&mut app, KeyCode::Char('u'));
+    press_ctrl_o(&mut app);
+    assert_eq!(app.active_document().current_hard_line(), 3);
+    press_ctrl_i(&mut app);
+    press_key_mod(&mut app, KeyCode::Char('r'), KeyModifiers::CONTROL);
+    press_ctrl_o(&mut app);
+    assert_eq!(app.active_document().current_hard_line(), 4);
+
+    // Test `dd` + undo on line 2 when a mark sits on line 3.
+    let mem_dd = crate::fs::MemoryFs::with_cwd("/ws");
+    let dd_path = "/ws/dd_undo.rs";
+    mem_dd.add_file(dd_path, &content);
+    let (_ui_tx2, ui_rx2) = mpsc::channel();
+    let mut dd_app = App::with_viewport(&content, 80, 24, false, dd_path.to_string(), ui_rx2);
+    dd_app.set_fs(mem_dd);
+    dd_app
+        .active_document_mut()
+        .compute_line_starts_with_no_wrap();
+
+    // Record line 3 by jumping 4gg -> 7gg (line 6), then step locally 4k to line 2.
+    press_digits(&mut dd_app, 4);
+    press_key(&mut dd_app, KeyCode::Char('g'));
+    press_key(&mut dd_app, KeyCode::Char('g'));
+    press_digits(&mut dd_app, 7);
+    press_key(&mut dd_app, KeyCode::Char('g'));
+    press_key(&mut dd_app, KeyCode::Char('g'));
+    for _ in 0..4 {
+        press_key(&mut dd_app, KeyCode::Char('k'));
+    }
+    assert_eq!(dd_app.active_document().current_hard_line(), 2);
+
+    // Delete line 2 (`dd`): row_03 moves to line 2. Move locally 3j so Ctrl-o jumps to line 2.
+    press_key(&mut dd_app, KeyCode::Char('d'));
+    press_key(&mut dd_app, KeyCode::Char('d'));
+    for _ in 0..3 {
+        press_key(&mut dd_app, KeyCode::Char('j'));
+    }
+    press_ctrl_o(&mut dd_app);
+    assert_eq!(dd_app.active_document().current_hard_line(), 2);
+
+    // Undo `dd`: row_02 is re-inserted at (2, 0), pushing row_03 (and the mark) back to line 3.
+    press_ctrl_i(&mut dd_app);
+    press_key(&mut dd_app, KeyCode::Char('u'));
+    press_ctrl_o(&mut dd_app);
+    assert_eq!(dd_app.active_document().current_hard_line(), 3);
+
+    // Mid-line newline insertion at (line 2, col 2) keeps a mark on line 2 at line 2
+    // while shifting a mark on line 3 to line 4.
+    let mem_mid = crate::fs::MemoryFs::with_cwd("/ws");
+    let mid_path = "/ws/mid_line.rs";
+    mem_mid.add_file(mid_path, &content);
+    let (_ui_tx3, ui_rx3) = mpsc::channel();
+    let mut mid_app = App::with_viewport(&content, 80, 24, false, mid_path.to_string(), ui_rx3);
+    mid_app.set_fs(mem_mid);
+    mid_app
+        .active_document_mut()
+        .compute_line_starts_with_no_wrap();
+
+    // Record line 2 and line 3, ending at line 7.
+    press_digits(&mut mid_app, 3);
+    press_key(&mut mid_app, KeyCode::Char('g'));
+    press_key(&mut mid_app, KeyCode::Char('g'));
+    press_digits(&mut mid_app, 4);
+    press_key(&mut mid_app, KeyCode::Char('g'));
+    press_key(&mut mid_app, KeyCode::Char('g'));
+    press_key(&mut mid_app, KeyCode::Char('G'));
+
+    let line2_off = mid_app
+        .active_document()
+        .tree()
+        .get_start_offset_of_a_line(2);
+    mid_app.insert(line2_off + 2, "\n");
+
+    press_ctrl_o(&mut mid_app);
+    assert_eq!(mid_app.active_document().current_hard_line(), 4);
+    press_ctrl_o(&mut mid_app);
+    assert_eq!(mid_app.active_document().current_hard_line(), 2);
+}
+
+#[test]
+fn jumplist_eagerly_rebinds_closed_file_on_manual_reopen_before_edits() {
+    let mem = crate::fs::MemoryFs::with_cwd("/ws");
+    let file_a = "/ws/a.rs";
+    let file_b = "/ws/b.rs";
+    let content_a = (0..10)
+        .map(|i| format!("a{i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let content_b = (0..5)
+        .map(|i| format!("b{i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    mem.add_file(file_a, &content_a);
+    mem.add_file(file_b, &content_b);
+
+    let (_ui_tx, ui_rx) = mpsc::channel();
+    let mut app = App::with_viewport(&content_a, 80, 24, false, file_a.to_string(), ui_rx);
+    app.set_fs(mem);
+    app.active_document_mut().compute_line_starts_with_no_wrap();
+    let uri_b = file_path_to_uri(file_b).unwrap();
+
+    // Jump to a.rs line 4, then gd to b.rs line 2 (records a.rs line 4).
+    press_digits(&mut app, 5);
+    press_key(&mut app, KeyCode::Char('g'));
+    press_key(&mut app, KeyCode::Char('g'));
+    assert_eq!(app.active_document().current_hard_line(), 4);
+    deliver_definition(
+        &mut app,
+        vec![Location::new(
+            uri_b,
+            LspRange::new(LspPosition::new(2, 0), LspPosition::new(2, 0)),
+        )],
+    );
+    assert_eq!(app.active_document().file_path, file_b);
+    assert_eq!(app.active_document().current_hard_line(), 2);
+
+    // Close a.rs so only b.rs remains open.
+    app.switch_tab(0);
+    assert_eq!(app.active_document().file_path, file_a);
+    app.close_current_tab();
+    assert_eq!(app.active_document().file_path, file_b);
+
+    // Manually reopen a.rs and insert two lines at byte 0 BEFORE any Ctrl-o.
+    app.open_file_in_tab(file_a, OpenMode::ExistingOnly)
+        .unwrap();
+    assert_eq!(app.active_document().file_path, file_a);
+    app.insert(0, "ins1\nins2\n");
+
+    // Switch back to b.rs and press Ctrl-o: must land on shifted line 6 (4 + 2).
+    app.switch_tab(0);
+    assert_eq!(app.active_document().file_path, file_b);
+    press_ctrl_o(&mut app);
+    assert_eq!(app.active_document().file_path, file_a);
+    assert_eq!(app.active_document().current_hard_line(), 6);
+
+    // Undo the insert in a.rs, jump forward to b.rs, and back: must land on line 4.
+    press_key(&mut app, KeyCode::Char('u'));
+    press_ctrl_i(&mut app);
+    assert_eq!(app.active_document().file_path, file_b);
+    press_ctrl_o(&mut app);
+    assert_eq!(app.active_document().file_path, file_a);
+    assert_eq!(app.active_document().current_hard_line(), 4);
+}

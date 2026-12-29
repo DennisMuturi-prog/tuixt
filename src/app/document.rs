@@ -212,22 +212,62 @@ impl DocumentLspState {
     }
 }
 
+/// Whether a line-edit endpoint lies at column 0 of its line (meaning the line
+/// itself lies wholly after the edited span) or past column 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum EndLineBoundary {
+    LineStart,
+    WithinLine,
+}
+
+impl EndLineBoundary {
+    #[must_use]
+    const fn from_column(column: usize) -> Self {
+        if column == 0 {
+            Self::LineStart
+        } else {
+            Self::WithinLine
+        }
+    }
+}
+
 /// Line-range delta of a single buffer edit in 0-based hard-line coordinates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct LineEdit {
     pub(super) start_line: usize,
     pub(super) old_end_line: usize,
     pub(super) new_end_line: usize,
+    pub(super) old_end_boundary: EndLineBoundary,
+    pub(super) new_end_boundary: EndLineBoundary,
 }
 
 impl LineEdit {
     #[must_use]
-    pub(super) const fn new(start_line: usize, old_end_line: usize, new_end_line: usize) -> Self {
+    pub(super) const fn new(
+        start_line: usize,
+        old_end_line: usize,
+        new_end_line: usize,
+        old_end_boundary: EndLineBoundary,
+        new_end_boundary: EndLineBoundary,
+    ) -> Self {
         Self {
             start_line,
             old_end_line,
             new_end_line,
+            old_end_boundary,
+            new_end_boundary,
         }
+    }
+
+    #[must_use]
+    pub(super) const fn from_syntax_edit(edit: SyntaxEdit) -> Self {
+        Self::new(
+            edit.start_position.row,
+            edit.old_end_position.row,
+            edit.new_end_position.row,
+            EndLineBoundary::from_column(edit.old_end_position.column),
+            EndLineBoundary::from_column(edit.new_end_position.column),
+        )
     }
 
     #[must_use]
@@ -236,6 +276,8 @@ impl LineEdit {
             start_line: self.start_line,
             old_end_line: self.new_end_line,
             new_end_line: self.old_end_line,
+            old_end_boundary: self.new_end_boundary,
+            new_end_boundary: self.old_end_boundary,
         }
     }
 
@@ -636,11 +678,7 @@ impl EditorDocument {
             new_hard_lines_added,
         );
         self.reparse_syntax(edit);
-        let line_edits = LineEdits::Single(LineEdit::new(
-            edit.start_position.row,
-            edit.old_end_position.row,
-            edit.new_end_position.row,
-        ));
+        let line_edits = LineEdits::Single(LineEdit::from_syntax_edit(edit));
         snapshot.removed_diagnostics = self.apply_diagnostics_line_edits(&line_edits);
         self.push_undo_state(snapshot);
         Some(DocumentMutation {
@@ -712,11 +750,7 @@ impl EditorDocument {
         self.viewport
             .sync_after_deletion(self.buffer.tree(), offset, removed_lines_count);
         self.reparse_syntax(edit);
-        let line_edits = LineEdits::Single(LineEdit::new(
-            edit.start_position.row,
-            edit.old_end_position.row,
-            edit.new_end_position.row,
-        ));
+        let line_edits = LineEdits::Single(LineEdit::from_syntax_edit(edit));
         snapshot.removed_diagnostics = self.apply_diagnostics_line_edits(&line_edits);
         self.push_undo_state(snapshot);
         Some(DocumentMutation {
@@ -830,11 +864,24 @@ impl EditorDocument {
             normalized
                 .iter()
                 .map(|(start, end, new_text, _)| {
-                    let start_line = tree.get_line_and_offset_at(*start).0;
-                    let old_end_line = tree.get_line_and_offset_at(*end).0;
+                    let (start_line, start_line_off) = tree.get_line_and_offset_at(*start);
+                    let (old_end_line, old_end_line_off) = tree.get_line_and_offset_at(*end);
+                    let start_col = start.saturating_sub(start_line_off);
+                    let old_end_col = end.saturating_sub(old_end_line_off);
                     let added_lines = new_text.bytes().filter(|&b| b == b'\n').count();
                     let new_end_line = start_line.saturating_add(added_lines);
-                    LineEdit::new(start_line, old_end_line, new_end_line)
+                    let new_end_col = if let Some(last_nl) = new_text.rfind('\n') {
+                        new_text.len() - last_nl - 1
+                    } else {
+                        start_col.saturating_add(new_text.len())
+                    };
+                    LineEdit::new(
+                        start_line,
+                        old_end_line,
+                        new_end_line,
+                        EndLineBoundary::from_column(old_end_col),
+                        EndLineBoundary::from_column(new_end_col),
+                    )
                 })
                 .collect()
         };
@@ -945,11 +992,7 @@ impl EditorDocument {
         };
         self.reparse_syntax(inverse_edit);
         let line_edits = if previous.batch_line_edits.is_empty() {
-            LineEdits::Single(LineEdit::new(
-                inverse_edit.start_position.row,
-                inverse_edit.old_end_position.row,
-                inverse_edit.new_end_position.row,
-            ))
+            LineEdits::Single(LineEdit::from_syntax_edit(inverse_edit))
         } else {
             LineEdits::Batch(
                 previous
@@ -985,11 +1028,7 @@ impl EditorDocument {
             .restore_top_and_cursor(self.buffer.tree(), next.top_visible_line, next.index);
         self.reparse_syntax(next.edit);
         let line_edits = if next.batch_line_edits.is_empty() {
-            LineEdits::Single(LineEdit::new(
-                next.edit.start_position.row,
-                next.edit.old_end_position.row,
-                next.edit.new_end_position.row,
-            ))
+            LineEdits::Single(LineEdit::from_syntax_edit(next.edit))
         } else {
             LineEdits::Batch(next.batch_line_edits.clone())
         };

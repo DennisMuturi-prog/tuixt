@@ -1,4 +1,4 @@
-use super::document::LineEdit;
+use super::document::{EndLineBoundary, LineEdit};
 use crate::buffer::BufferId;
 
 /// Maximum number of entries retained in the workspace jump list.
@@ -201,12 +201,13 @@ impl JumpList {
         }
     }
 
-    pub(super) fn rebind_buffer_id(&mut self, old_id: BufferId, new_id: BufferId) {
-        if old_id == new_id {
-            return;
-        }
+    pub(super) fn rebind_matching(
+        &mut self,
+        new_id: BufferId,
+        mut matches: impl FnMut(&JumpEntry) -> bool,
+    ) {
         for entry in &mut self.entries {
-            if entry.buffer_id == old_id {
+            if entry.buffer_id != new_id && matches(entry) {
                 entry.buffer_id = new_id;
             }
         }
@@ -220,7 +221,11 @@ impl JumpList {
             if entry.buffer_id != buffer_id {
                 continue;
             }
-            if entry.line > edit.old_end_line {
+            let is_after_edit = match edit.old_end_boundary {
+                EndLineBoundary::LineStart => entry.line >= edit.old_end_line,
+                EndLineBoundary::WithinLine => entry.line > edit.old_end_line,
+            };
+            if is_after_edit {
                 if edit.new_end_line >= edit.old_end_line {
                     entry.line = entry
                         .line

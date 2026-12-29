@@ -244,8 +244,16 @@ impl App {
             }
             AppScreen::Editor(_) => {
                 self.reset_active_transient_state();
-                if let Some(ws) = self.editor_mut() {
+                let new_id = doc.id();
+                if let AppScreen::Editor(ws) = &mut self.screen {
+                    let fs = &*self.fs;
                     ws.push_and_activate(doc);
+                    let (docs, jumplist) = ws.documents_and_jumplist_mut();
+                    jumplist.rebind_matching(new_id, |entry| {
+                        !entry.file_path.is_empty()
+                            && !docs.iter().any(|d| d.id() == entry.buffer_id)
+                            && file_identity(fs, &entry.file_path) == identity
+                    });
                 }
             }
         }

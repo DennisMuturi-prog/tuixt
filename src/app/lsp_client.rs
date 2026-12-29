@@ -1012,11 +1012,7 @@ impl App {
             return;
         };
         let target_offset = self.lsp_position_to_byte_offset(target);
-        if target_offset != before {
-            let origin = self.current_jump_entry();
-            self.record_jump_origin(origin);
-        }
-        self.jump_to_byte_offset(target_offset);
+        self.jump_to_byte_offset_recording_origin(target_offset);
     }
     #[cfg(test)]
     pub(super) fn jump_to_lsp_position(&mut self, position: LspPosition) {

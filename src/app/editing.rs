@@ -224,9 +224,18 @@ impl App {
     }
 
     pub(super) fn record_jump_origin(&mut self, entry: JumpEntry) {
-        if let Some(ws) = self.editor_mut() {
-            ws.jumplist_mut().record(entry);
+        if let Some(jl) = self.jumplist_mut() {
+            jl.record(entry);
         }
+    }
+
+    pub(super) fn jump_to_byte_offset_recording_origin(&mut self, target_offset: usize) {
+        let before = self.active_viewport().cursor_index();
+        if target_offset != before {
+            let origin = self.current_jump_entry();
+            self.record_jump_origin(origin);
+        }
+        self.jump_to_byte_offset(target_offset);
     }
 
     fn activate_jump_entry(&mut self, entry: &JumpEntry) -> bool {
@@ -254,30 +263,30 @@ impl App {
         } else {
             return false;
         };
-        if let Some(ws) = self.editor_mut() {
-            ws.jumplist_mut().rebind_buffer_id(entry.buffer_id, new_id);
+        if let Some(jl) = self.jumplist_mut() {
+            jl.rebind_matching(new_id, |e| e.buffer_id == entry.buffer_id);
         }
         true
     }
 
     pub(super) fn step_jumplist(&mut self, direction: JumpDirection, count: usize) {
-        if self.editor().is_none() {
+        if self.jumplist().is_none() {
             return;
         }
         let current = self.current_jump_entry();
         let Some(mut step) = self
-            .editor_mut()
-            .and_then(|ws| ws.jumplist_mut().begin_step(direction, count, current))
+            .jumplist_mut()
+            .and_then(|jl| jl.begin_step(direction, count, current))
         else {
             return;
         };
         loop {
             let Some(entry) = self
-                .editor()
-                .and_then(|ws| ws.jumplist().entry(step.target_idx()).cloned())
+                .jumplist()
+                .and_then(|jl| jl.entry(step.target_idx()).cloned())
             else {
-                if let Some(ws) = self.editor_mut() {
-                    ws.jumplist_mut().abort_step(step);
+                if let Some(jl) = self.jumplist_mut() {
+                    jl.abort_step(step);
                 }
                 return;
             };
@@ -287,16 +296,16 @@ impl App {
                 let offset = resolve_jump_offset(tree, entry.line, entry.byte_col);
                 viewport.jump_to_byte_offset(tree, offset);
                 viewport.clamp_normal_cursor(tree);
-                if let Some(ws) = self.editor_mut() {
-                    ws.jumplist_mut().commit_step(step);
+                if let Some(jl) = self.jumplist_mut() {
+                    jl.commit_step(step);
                 }
                 return;
             }
-            let Some(ws) = self.editor_mut() else {
+            let Some(jl) = self.jumplist_mut() else {
                 return;
             };
-            if !ws.jumplist_mut().discard_dead_and_advance(&mut step) {
-                ws.jumplist_mut().abort_step(step);
+            if !jl.discard_dead_and_advance(&mut step) {
+                jl.abort_step(step);
                 return;
             }
         }
@@ -598,13 +607,7 @@ impl App {
             .tree()
             .find_wrapped(query, before, direction);
         if let Some(target) = target {
-            if target != before {
-                let origin = self.current_jump_entry();
-                self.record_jump_origin(origin);
-            }
-            let doc = self.active_document_mut();
-            let (viewport, tree) = doc.viewport_and_tree_mut();
-            viewport.jump_to_byte_offset(tree, target);
+            self.jump_to_byte_offset_recording_origin(target);
         }
     }
 
@@ -1070,10 +1073,9 @@ impl App {
         buffer_id: BufferId,
         line_edits: &LineEdits,
     ) {
-        let Some(ws) = self.editor_mut() else {
+        let Some(jumplist) = self.jumplist_mut() else {
             return;
         };
-        let jumplist = ws.jumplist_mut();
         match line_edits {
             LineEdits::Single(edit) => jumplist.apply_line_edit(buffer_id, *edit),
             LineEdits::Batch(edits) => {

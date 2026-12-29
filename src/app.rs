@@ -171,6 +171,10 @@ impl EditorWorkspace {
         &mut self.jumplist
     }
 
+    fn documents_and_jumplist_mut(&mut self) -> (&[EditorDocument], &mut JumpList) {
+        (&self.documents, &mut self.jumplist)
+    }
+
     fn push_and_activate(&mut self, doc: EditorDocument) {
         self.documents.push(doc);
         self.active = self.documents.len() - 1;
@@ -238,6 +242,14 @@ impl App {
             AppScreen::Editor(ws) => Some(ws),
             AppScreen::Init(_) => None,
         }
+    }
+
+    fn jumplist(&self) -> Option<&JumpList> {
+        self.editor().map(EditorWorkspace::jumplist)
+    }
+
+    fn jumplist_mut(&mut self) -> Option<&mut JumpList> {
+        self.editor_mut().map(EditorWorkspace::jumplist_mut)
     }
 
     #[cfg(test)]
