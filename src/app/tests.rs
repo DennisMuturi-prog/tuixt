@@ -3276,3 +3276,195 @@ fn jumplist_respects_insert_completion_and_overlay_focus_isolation() {
     assert!(help.text().contains("C-i"));
     assert!(help.text().contains("Tab"));
 }
+
+fn type_text(app: &mut App, text: &str) {
+    for ch in text.chars() {
+        press_key(app, KeyCode::Char(ch));
+    }
+}
+
+#[test]
+fn jumplist_records_forward_backward_and_repeated_searches() {
+    let text = [
+        "start line here",
+        "needle one",
+        "middle filler",
+        "needle two",
+        "end needle three",
+    ]
+    .join("\n");
+    let mut app = make_test_app(&text);
+
+    // Forward search `/` -> line 1.
+    press_key(&mut app, KeyCode::Char('/'));
+    type_text(&mut app, "needle");
+    press_key(&mut app, KeyCode::Enter);
+    assert_eq!(app.active_document().current_hard_line(), 1);
+
+    // Repeat forward `n` -> line 3, then `n` -> line 4.
+    press_key(&mut app, KeyCode::Char('n'));
+    assert_eq!(app.active_document().current_hard_line(), 3);
+    press_key(&mut app, KeyCode::Char('n'));
+    assert_eq!(app.active_document().current_hard_line(), 4);
+
+    // Repeat backward `N` -> line 3.
+    press_key(&mut app, KeyCode::Char('N'));
+    assert_eq!(app.active_document().current_hard_line(), 3);
+
+    // Walk back through recorded search origins: 3 -> 4 -> 3 -> 1 -> 0.
+    press_ctrl_o(&mut app);
+    assert_eq!(app.active_document().current_hard_line(), 4);
+    press_ctrl_o(&mut app);
+    assert_eq!(app.active_document().current_hard_line(), 3);
+    press_ctrl_o(&mut app);
+    assert_eq!(app.active_document().current_hard_line(), 1);
+    press_ctrl_o(&mut app);
+    assert_eq!(app.active_document().current_hard_line(), 0);
+
+    // Walk forward with Ctrl-i and Tab.
+    press_ctrl_i(&mut app);
+    assert_eq!(app.active_document().current_hard_line(), 1);
+    press_key(&mut app, KeyCode::Tab);
+    assert_eq!(app.active_document().current_hard_line(), 3);
+    press_ctrl_i(&mut app);
+    assert_eq!(app.active_document().current_hard_line(), 4);
+    press_key(&mut app, KeyCode::Tab);
+    assert_eq!(app.active_document().current_hard_line(), 3);
+
+    // Backward search `?` from line 0 wraps to line 4.
+    let mut bwd_app = make_test_app(&text);
+    press_key(&mut bwd_app, KeyCode::Char('?'));
+    type_text(&mut bwd_app, "needle");
+    press_key(&mut bwd_app, KeyCode::Enter);
+    assert_eq!(bwd_app.active_document().current_hard_line(), 4);
+    press_ctrl_o(&mut bwd_app);
+    assert_eq!(bwd_app.active_document().current_hard_line(), 0);
+    press_ctrl_i(&mut bwd_app);
+    assert_eq!(bwd_app.active_document().current_hard_line(), 4);
+}
+
+#[test]
+fn jumplist_records_diagnostic_and_error_navigation() {
+    let text = make_numbered_lines(12);
+    let mut app = make_test_app(&text);
+    app.active_document_mut().diagnostics.replace(vec![
+        make_diag(2, 0, 1, DiagnosticSeverity::Warning, "warn 2"),
+        make_diag(5, 0, 1, DiagnosticSeverity::Error, "err 5"),
+        make_diag(9, 0, 1, DiagnosticSeverity::Warning, "warn 9"),
+    ]);
+
+    // `]d` from line 0 -> line 2 (warn).
+    press_key(&mut app, KeyCode::Char(']'));
+    press_key(&mut app, KeyCode::Char('d'));
+    assert_eq!(app.active_document().current_hard_line(), 2);
+
+    // `]e` from line 2 -> line 5 (error).
+    press_key(&mut app, KeyCode::Char(']'));
+    press_key(&mut app, KeyCode::Char('e'));
+    assert_eq!(app.active_document().current_hard_line(), 5);
+
+    // `]d` from line 5 -> line 9 (warn).
+    press_key(&mut app, KeyCode::Char(']'));
+    press_key(&mut app, KeyCode::Char('d'));
+    assert_eq!(app.active_document().current_hard_line(), 9);
+
+    // `[d` from line 9 -> line 5.
+    press_key(&mut app, KeyCode::Char('['));
+    press_key(&mut app, KeyCode::Char('d'));
+    assert_eq!(app.active_document().current_hard_line(), 5);
+
+    // `[e` from line 5 wraps to the only error (same line -> no-op).
+    press_key(&mut app, KeyCode::Char('['));
+    press_key(&mut app, KeyCode::Char('e'));
+    assert_eq!(app.active_document().current_hard_line(), 5);
+
+    // Walk backward: 5 -> 9 -> 5 -> 2 -> 0.
+    press_ctrl_o(&mut app);
+    assert_eq!(app.active_document().current_hard_line(), 9);
+    press_ctrl_o(&mut app);
+    assert_eq!(app.active_document().current_hard_line(), 5);
+    press_ctrl_o(&mut app);
+    assert_eq!(app.active_document().current_hard_line(), 2);
+    press_ctrl_o(&mut app);
+    assert_eq!(app.active_document().current_hard_line(), 0);
+
+    // Step forward with Tab and Ctrl-i.
+    press_key(&mut app, KeyCode::Tab);
+    assert_eq!(app.active_document().current_hard_line(), 2);
+    press_ctrl_i(&mut app);
+    assert_eq!(app.active_document().current_hard_line(), 5);
+}
+
+#[test]
+fn jumplist_ignores_noop_search_and_diagnostic_jumps_and_dedupes_same_line() {
+    let text = "alpha target alpha\nsecond line\nthird target line\n";
+    let mut app = make_test_app(text);
+
+    // Search with no match does not add an entry.
+    press_key(&mut app, KeyCode::Char('/'));
+    type_text(&mut app, "nonexistent");
+    press_key(&mut app, KeyCode::Enter);
+    assert_eq!(app.active_viewport().cursor_index(), 0);
+
+    // Diagnostic jump with no diagnostics does not add an entry.
+    press_key(&mut app, KeyCode::Char(']'));
+    press_key(&mut app, KeyCode::Char('d'));
+    assert_eq!(app.active_viewport().cursor_index(), 0);
+
+    // Move to line 2 and search for only occurrence on line 2 (`third`): match is at current offset -> no-op.
+    press_digits(&mut app, 3);
+    press_key(&mut app, KeyCode::Char('g'));
+    press_key(&mut app, KeyCode::Char('g'));
+    let line2_start = app.active_viewport().cursor_index();
+    press_key(&mut app, KeyCode::Char('/'));
+    type_text(&mut app, "third");
+    press_key(&mut app, KeyCode::Enter);
+    assert_eq!(app.active_viewport().cursor_index(), line2_start);
+
+    // Only origin line 0 should be in the jump list.
+    press_ctrl_o(&mut app);
+    assert_eq!(app.active_document().current_hard_line(), 0);
+    press_ctrl_o(&mut app);
+    assert_eq!(app.active_document().current_hard_line(), 0);
+
+    // Consecutive same-line search jumps deduplicate on line 0:
+    // Start at line 0 col 0, search "alpha" (finds col 13 on same line 0), then search "third" (line 2).
+    let mut dedupe_app = make_test_app(text);
+    press_key(&mut dedupe_app, KeyCode::Char('/'));
+    type_text(&mut dedupe_app, "alpha");
+    press_key(&mut dedupe_app, KeyCode::Enter);
+    assert_eq!(dedupe_app.active_document().current_hard_line(), 0);
+    let col_second_alpha = dedupe_app.active_viewport().line_column();
+    assert!(col_second_alpha > 0);
+    press_key(&mut dedupe_app, KeyCode::Char('/'));
+    type_text(&mut dedupe_app, "third");
+    press_key(&mut dedupe_app, KeyCode::Enter);
+    assert_eq!(dedupe_app.active_document().current_hard_line(), 2);
+
+    // Stepping back once returns to line 0 at the second jump's origin; another Ctrl-o is a no-op (no duplicate line 0 entry).
+    press_ctrl_o(&mut dedupe_app);
+    assert_eq!(dedupe_app.active_document().current_hard_line(), 0);
+    assert_eq!(dedupe_app.active_viewport().line_column(), col_second_alpha);
+    press_ctrl_o(&mut dedupe_app);
+    assert_eq!(dedupe_app.active_document().current_hard_line(), 0);
+    assert_eq!(dedupe_app.active_viewport().line_column(), col_second_alpha);
+
+    // Single diagnostic at current cursor offset is a no-op.
+    let mut diag_app = make_test_app("err line\nother line\n");
+    diag_app.active_document_mut().diagnostics.replace(vec![
+        make_diag(0, 0, 1, DiagnosticSeverity::Error, "only error"),
+    ]);
+    press_key(&mut diag_app, KeyCode::Char(']'));
+    press_key(&mut diag_app, KeyCode::Char('d'));
+    assert_eq!(diag_app.active_viewport().cursor_index(), 0);
+    press_ctrl_o(&mut diag_app);
+    assert_eq!(diag_app.active_viewport().cursor_index(), 0);
+
+    // Jumping back and searching truncates forward history.
+    press_key(&mut app, KeyCode::Char('/'));
+    type_text(&mut app, "second");
+    press_key(&mut app, KeyCode::Enter);
+    assert_eq!(app.active_document().current_hard_line(), 1);
+    press_ctrl_i(&mut app);
+    assert_eq!(app.active_document().current_hard_line(), 1);
+}

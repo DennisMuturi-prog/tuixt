@@ -997,7 +997,8 @@ impl App {
         direction: DiagnosticDirection,
         filter: DiagnosticFilter,
     ) {
-        let cursor_pos = self.byte_offset_to_lsp_position(self.active_viewport().cursor_index());
+        let before = self.active_viewport().cursor_index();
+        let cursor_pos = self.byte_offset_to_lsp_position(before);
         let Some(target) = self
             .active_document()
             .diagnostics
@@ -1005,7 +1006,12 @@ impl App {
         else {
             return;
         };
-        self.jump_to_lsp_position(target);
+        let target_offset = self.lsp_position_to_byte_offset(target);
+        if target_offset != before {
+            let origin = self.current_jump_entry();
+            self.record_jump_origin(origin);
+        }
+        self.jump_to_byte_offset(target_offset);
     }
     pub(super) fn jump_to_lsp_position(&mut self, position: LspPosition) {
         let target_offset = self.lsp_position_to_byte_offset(position);

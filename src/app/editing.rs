@@ -567,10 +567,18 @@ impl App {
     }
 
     pub(super) fn run_editor_search(&mut self, query: &str, direction: SearchDirection) {
-        let doc = self.active_document_mut();
-        let (viewport, tree) = doc.viewport_and_tree_mut();
-        let cursor = viewport.cursor_index();
-        if let Some(target) = tree.find_wrapped(query, cursor, direction) {
+        let before = self.active_viewport().cursor_index();
+        let target = self
+            .active_document()
+            .tree()
+            .find_wrapped(query, before, direction);
+        if let Some(target) = target {
+            if target != before {
+                let origin = self.current_jump_entry();
+                self.record_jump_origin(origin);
+            }
+            let doc = self.active_document_mut();
+            let (viewport, tree) = doc.viewport_and_tree_mut();
             viewport.jump_to_byte_offset(tree, target);
         }
     }
