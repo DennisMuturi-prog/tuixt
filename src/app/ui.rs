@@ -752,8 +752,8 @@ impl App {
         }
         let crumb_left: usize = crumbs.iter().map(|s| fast_str_width(&s.content)).sum();
         let mut right = Vec::with_capacity(4);
-        if let Some(info) = self.lsp.server_info() {
-            let server_name = Self::sanitize_single_line(&info.name);
+        if let Some(server_name) = self.lsp.server_display_name() {
+            let server_name = Self::sanitize_single_line(server_name);
             if !server_name.is_empty() {
                 right.push(Span::styled(
                     "● ",
@@ -1621,8 +1621,8 @@ impl App {
             return Line::from(spans);
         }
 
-        if let Some(server_info) = self.lsp.server_info() {
-            let server_name = Self::sanitize_single_line(&server_info.name);
+        if let Some(server_name) = self.lsp.server_display_name() {
+            let server_name = Self::sanitize_single_line(server_name);
             if !server_name.is_empty() {
                 if !spans.is_empty() {
                     spans.push(Span::raw(" | "));
@@ -1644,6 +1644,7 @@ impl App {
             let single_line_log = Self::sanitize_single_line(log.message());
             spans.push(Span::styled(single_line_log, Style::default().fg(color)));
         } else if spans.is_empty()
+            && self.lsp.is_starting()
             && Language::from_path(&self.active_document().file_path).is_some_and(Language::has_lsp)
         {
             spans.push(Span::styled(
@@ -2555,8 +2556,9 @@ mod tests {
         }
 
         let (_tx2, rx2) = mpsc::channel();
-        let rust_app =
+        let mut rust_app =
             App::with_viewport("fn main() {}\n", 80, 24, true, "main.rs".to_string(), rx2);
+        rust_app.set_lsp_starter(|_language, _root, session_id| LspHandle::noop(session_id));
         let rust_footer: String = rust_app
             .build_logs_footer()
             .spans
@@ -2565,7 +2567,98 @@ mod tests {
             .collect();
         assert!(
             rust_footer.contains("LSP starting..."),
-            "LSP-backed file should still show 'LSP starting...', got: {rust_footer:?}"
+            "LSP-backed file should still show 'LSP starting...' while starting, got: {rust_footer:?}"
+        );
+    }
+
+    #[test]
+    fn footer_and_breadcrumb_clear_lsp_starting_when_server_initializes_without_server_info() {
+        let (_tx, rx) = mpsc::channel();
+        let mut app = App::with_viewport(
+            "export default function Page() { return <div />; }\n",
+            100,
+            24,
+            true,
+            "resources/pages/Home.tsx".to_string(),
+            rx,
+        );
+        app.set_lsp_starter(|_language, _root, session_id| LspHandle::noop(session_id));
+
+        let starting_footer: String = app
+            .build_logs_footer()
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert!(
+            starting_footer.contains("LSP starting..."),
+            "expected 'LSP starting...' before Initialized, got: {starting_footer:?}"
+        );
+
+        let (to_lsp_tx, _to_lsp_rx) = mpsc::channel();
+        app.process_lsp_event(LspEvent::Initialized {
+            session_id: 1,
+            sender: to_lsp_tx,
+            server_capabilities: Box::default(),
+            server_info: None,
+        });
+
+        let ready_footer: String = app
+            .build_logs_footer()
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert!(
+            !ready_footer.contains("LSP starting..."),
+            "ready server without server_info must not remain stuck on 'LSP starting...', got: {ready_footer:?}"
+        );
+        assert!(
+            ready_footer.contains("typescript-language-server"),
+            "footer should fall back to server command when server_info is absent, got: {ready_footer:?}"
+        );
+
+        let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let screen = buffer_all_text(terminal.backend().buffer());
+        assert!(
+            !screen.contains("LSP starting..."),
+            "rendered screen must not show 'LSP starting...' after init, got:\n{screen}"
+        );
+        assert!(
+            screen.contains("typescript-language-server"),
+            "rendered screen should show fallback server name, got:\n{screen}"
+        );
+    }
+
+    #[test]
+    fn footer_does_not_revert_to_lsp_starting_after_setup_failure() {
+        let (_tx, rx) = mpsc::channel();
+        let mut app = App::with_viewport(
+            "export const x = 1;\n",
+            80,
+            24,
+            true,
+            "resources/pages/Home.tsx".to_string(),
+            rx,
+        );
+        app.set_lsp_starter(|_language, _root, session_id| LspHandle::noop(session_id));
+
+        app.process_lsp_event(LspEvent::SetupFailed {
+            session_id: 1,
+            message: "No such file or directory".to_string(),
+        });
+        app.lsp.clear_logs_for_test();
+
+        let footer: String = app
+            .build_logs_footer()
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert!(
+            !footer.contains("LSP starting..."),
+            "stopped/failed LSP session must not revert to 'LSP starting...', got: {footer:?}"
         );
     }
 }

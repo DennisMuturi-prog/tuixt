@@ -740,6 +740,11 @@ impl LspCoordinator {
     }
 
     #[must_use]
+    pub(super) fn is_starting(&self) -> bool {
+        matches!(self.session, LspSessionState::Starting(_))
+    }
+
+    #[must_use]
     pub(super) fn is_ready(&self) -> bool {
         matches!(self.session, LspSessionState::Ready(_))
     }
@@ -894,11 +899,26 @@ impl LspCoordinator {
             .map_or(&[], |ready| ready.progress.as_slice())
     }
 
+    #[cfg(test)]
     #[must_use]
     pub(super) fn server_info(&self) -> Option<&ServerInfo> {
         self.session
             .as_ready()
             .and_then(|ready| ready.server_info.as_ref())
+    }
+
+    /// Returns the display name for a ready LSP session, falling back to the
+    /// configured server executable when the server omits `serverInfo` (e.g.
+    /// `typescript-language-server`).
+    #[must_use]
+    pub(super) fn server_display_name(&self) -> Option<&str> {
+        let ready = self.session.as_ready()?;
+        if let Some(info) = ready.server_info.as_ref()
+            && !info.name.trim().is_empty()
+        {
+            return Some(info.name.as_str());
+        }
+        ready.meta.language.server_command()
     }
 
     #[must_use]
@@ -1212,6 +1232,11 @@ impl LspCoordinator {
     #[cfg(test)]
     pub(super) fn set_server_info_for_test(&mut self, info: ServerInfo) {
         self.ensure_ready_for_test().server_info = Some(info);
+    }
+
+    #[cfg(test)]
+    pub(super) fn clear_logs_for_test(&mut self) {
+        self.server_logs.clear();
     }
 
     #[cfg(test)]
@@ -1842,5 +1867,74 @@ mod tests {
         assert!(!coord.matches_server_command(Language::Css));
         assert!(!coord.matches_server_command(Language::Dotenv));
         assert!(!coord.matches_server_command(Language::Rust));
+    }
+
+    #[test]
+    fn is_starting_and_server_display_name_track_lifecycle_and_fallback() {
+        let mut coord = LspCoordinator::new();
+        coord.set_starter(|_language, _root, session_id| LspHandle::noop(session_id));
+
+        assert!(!coord.is_starting());
+        assert_eq!(coord.server_display_name(), None);
+
+        assert_eq!(
+            coord.ensure_session(Language::Tsx, None),
+            SessionTransition::Started
+        );
+        assert!(coord.is_starting());
+        assert_eq!(coord.server_display_name(), None);
+
+        // Server initializes without serverInfo (matches typescript-language-server).
+        let (tx, _rx) = mpsc::channel();
+        assert!(matches!(
+            coord.handle_event(
+                LspEvent::Initialized {
+                    session_id: 1,
+                    sender: tx,
+                    server_capabilities: Box::default(),
+                    server_info: None,
+                },
+                None,
+            ),
+            LspEventOutcome::Initialized
+        ));
+        assert!(!coord.is_starting());
+        assert_eq!(
+            coord.server_display_name(),
+            Some("typescript-language-server")
+        );
+
+        // Blank serverInfo.name also falls back to server_command().
+        coord.set_server_info_for_test(ServerInfo {
+            name: "   ".to_string(),
+            version: None,
+        });
+        assert_eq!(
+            coord.server_display_name(),
+            Some("typescript-language-server")
+        );
+
+        // Non-empty serverInfo.name takes precedence.
+        coord.set_server_info_for_test(ServerInfo {
+            name: "ts-ls".to_string(),
+            version: None,
+        });
+        assert_eq!(coord.server_display_name(), Some("ts-ls"));
+
+        // Starting a new session that fails returns to Idle (not starting).
+        assert_eq!(
+            coord.ensure_session(Language::Rust, None),
+            SessionTransition::Replaced
+        );
+        assert!(coord.is_starting());
+        let _ = coord.handle_event(
+            LspEvent::SetupFailed {
+                session_id: 2,
+                message: "boom".to_string(),
+            },
+            None,
+        );
+        assert!(!coord.is_starting());
+        assert_eq!(coord.server_display_name(), None);
     }
 }
