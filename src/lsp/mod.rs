@@ -428,7 +428,8 @@ pub struct ProcessTransport;
 impl LspTransport for ProcessTransport {
     fn connect(self, language: Language) -> Result<LspConnectionIo, String> {
         let mut cmd = Command::new(language.server_command());
-        cmd.stdin(Stdio::piped())
+        cmd.args(language.server_args())
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let spawned =
@@ -856,7 +857,7 @@ fn build_client_capabilities() -> ClientCapabilities {
             completion: Some(CompletionClientCapabilities {
                 dynamic_registration: Some(false),
                 completion_item: Some(ClientCompletionItemOptions {
-                    snippet_support: Some(false),
+                    snippet_support: Some(true),
                     documentation_format: Some(vec![MarkupKind::Markdown, MarkupKind::PlainText]),
                     deprecated_support: Some(true),
                     tag_support: Some(CompletionItemTagOptions::new(vec![
@@ -921,16 +922,31 @@ fn build_client_capabilities() -> ClientCapabilities {
     deprecated,
     reason = "some language servers still read InitializeParams.root_uri alongside workspace_folders"
 )]
-fn build_initialize_params(root_uri: Option<Uri>, project_name: String) -> InitializeParams {
+fn build_initialize_params(
+    language: Language,
+    root_uri: Option<Uri>,
+    project_name: String,
+) -> InitializeParams {
     let workspace_folders = root_uri.clone().map(|uri| {
         WorkspaceFolders::WorkspaceFolderList(vec![WorkspaceFolder {
             uri,
             name: project_name,
         }])
     });
+    let initialization_options = match language {
+        Language::Rust => Some(serde_json::json!({
+            "completion": {
+                "callable": {
+                    "snippets": "add_parentheses"
+                }
+            }
+        })),
+        Language::C | Language::Cpp | Language::Go => None,
+    };
     InitializeParams {
         process_id: i32::try_from(std::process::id()).ok(),
         root_uri,
+        initialization_options,
         workspace_folders_initialize_params: WorkspaceFoldersInitializeParams { workspace_folders },
         capabilities: build_client_capabilities(),
         ..Default::default()
@@ -1098,6 +1114,7 @@ impl<W: Write, R: Read> UninitializedLspWire<W, R> {
 
     fn initialize(
         mut self,
+        language: Language,
         root_uri: Option<Uri>,
         project_name: String,
         sink: &LspEventSink,
@@ -1107,7 +1124,7 @@ impl<W: Write, R: Read> UninitializedLspWire<W, R> {
             return None;
         }
 
-        let initialize_params = build_initialize_params(root_uri, project_name);
+        let initialize_params = build_initialize_params(language, root_uri, project_name);
         let Ok(initialize_params) = serde_json::to_value(initialize_params) else {
             sink(LspEvent::SetupFailed {
                 session_id: lifecycle.session_id,
@@ -1335,7 +1352,8 @@ fn lsp_setup(
     }
 
     let wire = UninitializedLspWire::new(BufWriter::new(io.writer), BufReader::new(io.reader));
-    let Some(initialized) = wire.initialize(root_uri, project_name, &sink, &lifecycle) else {
+    let Some(initialized) = wire.initialize(language, root_uri, project_name, &sink, &lifecycle)
+    else {
         lifecycle.cleanup_child();
         if let Some(handle) = stderr_handle {
             // INTENTIONAL: ignore stderr logger thread panic during failed setup.

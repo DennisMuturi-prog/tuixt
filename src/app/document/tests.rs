@@ -253,6 +253,45 @@ fn apply_byte_edits_handles_overlap_noop_and_cursor_modes() {
     assert_eq!(doc_text(&doc), "ALPHABET beta12 gamma\n");
     assert_eq!(doc.viewport.line_column(), 2);
     assert_eq!(doc.viewport.cursor_index(), 2);
+
+    // EditOffset places cursor inside target edit while accounting for preceding edits
+    // and ignoring following edits.
+    let mut snippet_doc = make_doc("edit_offset.rs", "fn main() {\n    foo\n}\n");
+    let foo_start = doc_text(&snippet_doc).find("foo").unwrap();
+    assert_eq!(
+        snippet_doc
+            .apply_byte_edits(
+                vec![
+                    ByteEdit {
+                        start: foo_start,
+                        end: foo_start + 3,
+                        new_text: "foo_bar()".to_string(),
+                    },
+                    ByteEdit {
+                        start: 0,
+                        end: 0,
+                        new_text: "use std::io;\n".to_string(),
+                    },
+                    ByteEdit {
+                        start: doc_text(&snippet_doc).len(),
+                        end: doc_text(&snippet_doc).len(),
+                        new_text: "// tail\n".to_string(),
+                    },
+                ],
+                CursorPlacement::EditOffset {
+                    edit_index: 0,
+                    byte_offset: "foo_bar(".len(),
+                },
+            )
+            .outcome(),
+        ApplyEditsOutcome::Applied
+    );
+    let expected = "use std::io;\nfn main() {\n    foo_bar()\n}\n// tail\n";
+    assert_eq!(doc_text(&snippet_doc), expected);
+    assert_eq!(
+        snippet_doc.viewport.cursor_index(),
+        expected.find("foo_bar(").unwrap() + "foo_bar(".len()
+    );
 }
 
 #[test]

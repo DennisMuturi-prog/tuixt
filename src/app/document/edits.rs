@@ -155,6 +155,11 @@ pub(in crate::app) enum CursorPlacement {
     PreserveLineCol,
     /// Shift the cursor byte offset along with preceding edits.
     TrackByteOffset,
+    /// Place the cursor at `byte_offset` bytes inside the replacement text of `edits[edit_index]`.
+    EditOffset {
+        edit_index: usize,
+        byte_offset: usize,
+    },
 }
 
 /// Outcome of attempting to apply a batch of [`ByteEdit`]s.

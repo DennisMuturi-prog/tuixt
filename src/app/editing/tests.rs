@@ -1331,3 +1331,173 @@ fn delete_last_line_after_empty_preceding_line_handles_crlf_and_lf_cleanly() {
     assert!(leading_empty_lf.active_document().yank_is_linewise);
     assert_eq!(leading_empty_lf.active_viewport().cursor_index(), 0);
 }
+
+#[test]
+fn accepting_function_snippet_inserts_parens_and_places_cursor_by_arguments() {
+    use gen_lsp_types::{
+        CompletionItemKind, CompletionItemTextEdit, InsertTextFormat, Position as LspPosition,
+        Range as LspRange, TextEdit,
+    };
+
+    // 1. 0-arg function (`new()$0`): inserts `new()` with cursor after `)`.
+    let source = "fn main() {\n    let s = String::ne\n}\n";
+    let mut app = test_app(source);
+    app.active_document_mut().mode = Mode::Insert;
+    let cursor = source.find("String::ne").unwrap() + "String::ne".len();
+    app.active_viewport_mut().set_cursor_index(cursor);
+    app.active_document_mut()
+        .completion
+        .open_for_test(vec![CompletionItem {
+            label: "new()".to_string(),
+            kind: Some(CompletionItemKind::Function),
+            insert_text_format: Some(InsertTextFormat::Snippet),
+            text_edit: Some(CompletionItemTextEdit::TextEdit(TextEdit::new(
+                LspRange::new(LspPosition::new(1, 20), LspPosition::new(1, 22)),
+                "new()$0".to_string(),
+            ))),
+            ..Default::default()
+        }]);
+    app.accept_selected_completion();
+    let expected = "fn main() {\n    let s = String::new()\n}\n";
+    assert_eq!(buffer_text(&app), expected);
+    assert_eq!(
+        app.active_viewport().cursor_index(),
+        expected.find("new()").unwrap() + "new()".len()
+    );
+
+    // 2. Function needing arguments (`with_capacity($0)`): inserts `with_capacity()`
+    //    with cursor inside `()`, and immediate typing + overtyping `)` works smoothly.
+    let source = "fn main() {\n    let s = String::wi\n}\n";
+    let mut app = test_app(source);
+    app.active_document_mut().mode = Mode::Insert;
+    let cursor = source.find("String::wi").unwrap() + "String::wi".len();
+    app.active_viewport_mut().set_cursor_index(cursor);
+    app.active_document_mut()
+        .completion
+        .open_for_test(vec![CompletionItem {
+            label: "with_capacity(…)".to_string(),
+            kind: Some(CompletionItemKind::Function),
+            insert_text_format: Some(InsertTextFormat::Snippet),
+            text_edit: Some(CompletionItemTextEdit::TextEdit(TextEdit::new(
+                LspRange::new(LspPosition::new(1, 20), LspPosition::new(1, 22)),
+                "with_capacity($0)".to_string(),
+            ))),
+            ..Default::default()
+        }]);
+    app.accept_selected_completion();
+    let expected = "fn main() {\n    let s = String::with_capacity()\n}\n";
+    assert_eq!(buffer_text(&app), expected);
+    assert_eq!(
+        app.active_viewport().cursor_index(),
+        expected.find("with_capacity(").unwrap() + "with_capacity(".len()
+    );
+    // Typing `16)` inserts `16` inside `()` and overtypes the closing `)`.
+    type_chars(&mut app, "16);");
+    assert_eq!(
+        buffer_text(&app),
+        "fn main() {\n    let s = String::with_capacity(16);\n}\n"
+    );
+
+    // 3. gopls-style `${1:}` and clangd-style `${1:int x}` both place cursor inside `()`.
+    for snippet in ["one(${1:})", "one(${1:int x})"] {
+        let src = "fn main() {\n    on\n}\n";
+        let mut app = test_app(src);
+        app.active_document_mut().mode = Mode::Insert;
+        let cur = src.find("on").unwrap() + 2;
+        app.active_viewport_mut().set_cursor_index(cur);
+        app.active_document_mut()
+            .completion
+            .open_for_test(vec![CompletionItem {
+                label: "one".to_string(),
+                kind: Some(CompletionItemKind::Function),
+                insert_text_format: Some(InsertTextFormat::Snippet),
+                insert_text: Some(snippet.to_string()),
+                ..Default::default()
+            }]);
+        app.accept_selected_completion();
+        let want = "fn main() {\n    one()\n}\n";
+        assert_eq!(buffer_text(&app), want, "snippet {snippet:?}");
+        assert_eq!(
+            app.active_viewport().cursor_index(),
+            want.find("one(").unwrap() + "one(".len(),
+            "snippet {snippet:?}"
+        );
+    }
+}
+
+#[test]
+fn accepting_function_snippet_with_auto_import_keeps_cursor_inside_parens_and_undoes() {
+    use gen_lsp_types::{
+        CompletionItemKind, CompletionItemTextEdit, InsertTextFormat, Position as LspPosition,
+        Range as LspRange, TextEdit,
+    };
+
+    let source = "use std::fs;\n\nfn main() {\n    read\n}\n";
+    let mut app = test_app(source);
+    app.active_document_mut().mode = Mode::Insert;
+    let read_end = source.find("    read").unwrap() + "    read".len();
+    app.active_viewport_mut().set_cursor_index(read_end);
+    app.active_document_mut()
+        .completion
+        .open_for_test(vec![CompletionItem {
+            label: "read_to_string(…)".to_string(),
+            kind: Some(CompletionItemKind::Function),
+            insert_text_format: Some(InsertTextFormat::Snippet),
+            text_edit: Some(CompletionItemTextEdit::TextEdit(TextEdit::new(
+                LspRange::new(LspPosition::new(3, 4), LspPosition::new(3, 8)),
+                "read_to_string($0)".to_string(),
+            ))),
+            additional_text_edits: Some(vec![TextEdit::new(
+                LspRange::new(LspPosition::new(0, 0), LspPosition::new(0, 0)),
+                "use std::io::Read;\n".to_string(),
+            )]),
+            ..Default::default()
+        }]);
+
+    app.accept_selected_completion();
+    let expected = "use std::io::Read;\nuse std::fs;\n\nfn main() {\n    read_to_string()\n}\n";
+    assert_eq!(buffer_text(&app), expected);
+    assert_eq!(
+        app.active_viewport().cursor_index(),
+        expected.find("read_to_string(").unwrap() + "read_to_string(".len()
+    );
+
+    // Undo reverts both the function snippet and the auto-import atomically.
+    app.undo();
+    assert_eq!(buffer_text(&app), source);
+    assert_eq!(app.active_viewport().cursor_index(), read_end);
+}
+
+#[test]
+fn accepting_multiline_snippet_indents_continuation_lines_and_positions_cursor() {
+    use gen_lsp_types::{
+        CompletionItemKind, CompletionItemTextEdit, InsertTextFormat, Position as LspPosition,
+        Range as LspRange, TextEdit,
+    };
+
+    let source = "fn main() {\n    lo\n}\n";
+    let mut app = test_app(source);
+    app.active_document_mut().mode = Mode::Insert;
+    let cur = source.find("lo").unwrap() + 2;
+    app.active_viewport_mut().set_cursor_index(cur);
+    app.active_document_mut()
+        .completion
+        .open_for_test(vec![CompletionItem {
+            label: "loop".to_string(),
+            kind: Some(CompletionItemKind::Keyword),
+            insert_text_format: Some(InsertTextFormat::Snippet),
+            text_edit: Some(CompletionItemTextEdit::TextEdit(TextEdit::new(
+                LspRange::new(LspPosition::new(1, 4), LspPosition::new(1, 6)),
+                "loop {\n    $0\n}".to_string(),
+            ))),
+            ..Default::default()
+        }]);
+
+    app.accept_selected_completion();
+    let expected = "fn main() {\n    loop {\n        \n    }\n}\n";
+    assert_eq!(buffer_text(&app), expected);
+    assert_eq!(
+        app.active_viewport().cursor_index(),
+        expected.find("        \n").unwrap() + "        ".len()
+    );
+}

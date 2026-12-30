@@ -1429,6 +1429,290 @@ impl CompletionSession {
     }
 }
 
+/// Result of expanding an LSP snippet into plain text and a target cursor byte offset.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ExpandedSnippet {
+    pub(super) text: String,
+    pub(super) cursor_offset: usize,
+}
+
+#[derive(Clone, Copy, Default)]
+struct SnippetCursor {
+    first_positive: Option<(u32, usize)>,
+    final_stop: Option<usize>,
+}
+
+impl SnippetCursor {
+    fn record(&mut self, index: u32, offset: usize) {
+        if index == 0 {
+            self.final_stop.get_or_insert(offset);
+        } else if self
+            .first_positive
+            .is_none_or(|(best_idx, _)| index < best_idx)
+        {
+            self.first_positive = Some((index, offset));
+        }
+    }
+
+    fn resolve(self, fallback_end: usize) -> usize {
+        self.first_positive
+            .map(|(_, offset)| offset)
+            .or(self.final_stop)
+            .unwrap_or(fallback_end)
+    }
+}
+
+struct SnippetParser<'a> {
+    src: &'a str,
+    pos: usize,
+    out: String,
+    cursor: SnippetCursor,
+}
+
+impl<'a> SnippetParser<'a> {
+    fn new(src: &'a str) -> Self {
+        Self {
+            src,
+            pos: 0,
+            out: String::with_capacity(src.len()),
+            cursor: SnippetCursor::default(),
+        }
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.src[self.pos..].chars().next()
+    }
+
+    fn bump(&mut self) -> Option<char> {
+        let ch = self.peek()?;
+        self.pos += ch.len_utf8();
+        Some(ch)
+    }
+
+    fn parse_digits(&mut self) -> Option<u32> {
+        let start = self.pos;
+        while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+            self.bump();
+        }
+        if self.pos == start {
+            return None;
+        }
+        self.src[start..self.pos].parse().ok()
+    }
+
+    fn parse_ident(&mut self) -> bool {
+        let Some(first) = self.peek() else {
+            return false;
+        };
+        if !(first.is_ascii_alphabetic() || first == '_') {
+            return false;
+        }
+        self.bump();
+        while self
+            .peek()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            self.bump();
+        }
+        true
+    }
+
+    fn skip_braced_body(&mut self) -> bool {
+        let mut depth = 0usize;
+        while let Some(ch) = self.bump() {
+            match ch {
+                '\\' => {
+                    if self
+                        .peek()
+                        .is_some_and(|next| matches!(next, '$' | '\\' | '}' | '{'))
+                    {
+                        self.bump();
+                    }
+                }
+                '{' => depth += 1,
+                '}' => {
+                    if depth == 0 {
+                        return true;
+                    }
+                    depth -= 1;
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    fn skip_choice_body(&mut self) -> bool {
+        while let Some(ch) = self.bump() {
+            match ch {
+                '\\' => {
+                    if self
+                        .peek()
+                        .is_some_and(|next| matches!(next, '$' | '\\' | '}' | '|' | ','))
+                    {
+                        self.bump();
+                    }
+                }
+                '|' if self.peek() == Some('}') => {
+                    self.bump();
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    fn try_parse_dollar(&mut self, emit: bool) -> bool {
+        let saved_pos = self.pos;
+        let saved_out_len = self.out.len();
+        let saved_cursor = self.cursor;
+
+        if self.bump() != Some('$') {
+            return false;
+        }
+
+        if let Some(index) = self.parse_digits() {
+            if emit {
+                self.cursor.record(index, self.out.len());
+            }
+            return true;
+        }
+
+        if self.peek() == Some('{') {
+            self.bump();
+            if let Some(index) = self.parse_digits() {
+                let matched = match self.peek() {
+                    Some('}') => {
+                        self.bump();
+                        true
+                    }
+                    Some(':' | '/') => {
+                        self.bump();
+                        self.skip_braced_body()
+                    }
+                    Some('|') => {
+                        self.bump();
+                        self.skip_choice_body()
+                    }
+                    _ => false,
+                };
+                if matched {
+                    if emit {
+                        self.cursor.record(index, self.out.len());
+                    }
+                    return true;
+                }
+            } else if self.parse_ident() {
+                let matched = match self.peek() {
+                    Some('}') => {
+                        self.bump();
+                        true
+                    }
+                    Some(':') => {
+                        self.bump();
+                        self.parse_until(true, emit)
+                    }
+                    Some('/') => {
+                        self.bump();
+                        self.skip_braced_body()
+                    }
+                    _ => false,
+                };
+                if matched {
+                    return true;
+                }
+            }
+        } else if self.parse_ident() {
+            return true;
+        }
+
+        self.pos = saved_pos;
+        self.out.truncate(saved_out_len);
+        self.cursor = saved_cursor;
+        false
+    }
+
+    fn parse_until(&mut self, stop_on_brace: bool, emit: bool) -> bool {
+        while let Some(ch) = self.peek() {
+            if stop_on_brace && ch == '}' {
+                self.bump();
+                return true;
+            }
+            if ch == '\\' {
+                self.bump();
+                if let Some(next) = self.peek()
+                    && matches!(next, '$' | '\\' | '}')
+                {
+                    self.bump();
+                    if emit {
+                        self.out.push(next);
+                    }
+                } else if emit {
+                    self.out.push('\\');
+                }
+            } else if ch == '$' {
+                if !self.try_parse_dollar(emit) {
+                    self.bump();
+                    if emit {
+                        self.out.push('$');
+                    }
+                }
+            } else {
+                self.bump();
+                if emit {
+                    self.out.push(ch);
+                }
+            }
+        }
+        !stop_on_brace
+    }
+}
+
+/// Expands an LSP snippet string into plain text and a target cursor byte offset.
+///
+/// Selects the first positive tabstop (`$1`, else `$2`, ...) if present,
+/// otherwise `$0`, otherwise the end of the expanded text. Placeholder defaults
+/// (e.g. `${1:arg}`) are omitted so insert-mode typing enters arguments directly.
+#[must_use]
+pub(super) fn expand_lsp_snippet(snippet: &str) -> ExpandedSnippet {
+    let mut parser = SnippetParser::new(snippet);
+    let _ = parser.parse_until(false, true);
+    let cursor_offset = parser.cursor.resolve(parser.out.len());
+    ExpandedSnippet {
+        text: parser.out,
+        cursor_offset,
+    }
+}
+
+/// Indents subsequent lines of a multiline snippet with `line_indent`,
+/// keeping `cursor_offset` aligned to the same logical position.
+#[must_use]
+pub(super) fn indent_multiline_snippet(
+    expanded: ExpandedSnippet,
+    line_indent: &str,
+) -> ExpandedSnippet {
+    if line_indent.is_empty() || !expanded.text.contains('\n') {
+        return expanded;
+    }
+    let newlines = expanded.text.bytes().filter(|&b| b == b'\n').count();
+    let mut text = String::with_capacity(expanded.text.len() + newlines * line_indent.len());
+    let mut cursor_offset = expanded.cursor_offset;
+    for (idx, ch) in expanded.text.char_indices() {
+        text.push(ch);
+        if ch == '\n' {
+            text.push_str(line_indent);
+            if idx < expanded.cursor_offset {
+                cursor_offset = cursor_offset.saturating_add(line_indent.len());
+            }
+        }
+    }
+    ExpandedSnippet {
+        text,
+        cursor_offset,
+    }
+}
+
 pub(super) fn trailing_identifier(before: &str) -> &str {
     let mut start = before.len();
     for (idx, ch) in before.char_indices().rev() {
@@ -2132,5 +2416,161 @@ mod tests {
         let custom = vec!["/".to_string(), "@".to_string()];
         assert!(CompletionSession::is_trigger_char('/', Some(&custom)));
         assert!(!CompletionSession::is_trigger_char('.', Some(&custom)));
+    }
+
+    #[test]
+    fn expand_lsp_snippet_positions_cursor_for_zero_and_multi_arg_functions() {
+        // 0-arg functions place cursor after `)` (or trailing `;`).
+        assert_eq!(
+            expand_lsp_snippet("new()$0"),
+            ExpandedSnippet {
+                text: "new()".to_string(),
+                cursor_offset: 5,
+            }
+        );
+        assert_eq!(
+            expand_lsp_snippet("zero()"),
+            ExpandedSnippet {
+                text: "zero()".to_string(),
+                cursor_offset: 6,
+            }
+        );
+        assert_eq!(
+            expand_lsp_snippet("clear();$0"),
+            ExpandedSnippet {
+                text: "clear();".to_string(),
+                cursor_offset: 8,
+            }
+        );
+
+        // Functions needing arguments place cursor inside `()`.
+        assert_eq!(
+            expand_lsp_snippet("with_capacity($0)"),
+            ExpandedSnippet {
+                text: "with_capacity()".to_string(),
+                cursor_offset: "with_capacity(".len(),
+            }
+        );
+        assert_eq!(
+            expand_lsp_snippet("push_str($0);"),
+            ExpandedSnippet {
+                text: "push_str();".to_string(),
+                cursor_offset: "push_str(".len(),
+            }
+        );
+        // gopls style empty placeholder `${1:}`
+        assert_eq!(
+            expand_lsp_snippet("one(${1:})"),
+            ExpandedSnippet {
+                text: "one()".to_string(),
+                cursor_offset: "one(".len(),
+            }
+        );
+        // Positive tabstop takes precedence over `$0`.
+        assert_eq!(
+            expand_lsp_snippet("one($1)$0"),
+            ExpandedSnippet {
+                text: "one()".to_string(),
+                cursor_offset: "one(".len(),
+            }
+        );
+        // Placeholder default text is omitted so insert typing enters args directly.
+        assert_eq!(
+            expand_lsp_snippet("one(${1:int x})"),
+            ExpandedSnippet {
+                text: "one()".to_string(),
+                cursor_offset: "one(".len(),
+            }
+        );
+        assert_eq!(
+            expand_lsp_snippet("Some(${1:()})$0"),
+            ExpandedSnippet {
+                text: "Some()".to_string(),
+                cursor_offset: "Some(".len(),
+            }
+        );
+        // Nested placeholders and escaped braces inside placeholder.
+        assert_eq!(
+            expand_lsp_snippet(r"foo(${1:bar(${2:baz})})$0"),
+            ExpandedSnippet {
+                text: "foo()".to_string(),
+                cursor_offset: "foo(".len(),
+            }
+        );
+        assert_eq!(
+            expand_lsp_snippet(r"foo(${1:a\}b})"),
+            ExpandedSnippet {
+                text: "foo()".to_string(),
+                cursor_offset: "foo(".len(),
+            }
+        );
+    }
+
+    #[test]
+    fn expand_lsp_snippet_handles_escapes_choices_variables_duplicates_and_malformed() {
+        // Non-snippet escapes like `\n` stay literal; snippet escapes `\$`, `\\`, `\}` unescape.
+        assert_eq!(
+            expand_lsp_snippet(r#"printf("hi\n");$0"#),
+            ExpandedSnippet {
+                text: r#"printf("hi\n");"#.to_string(),
+                cursor_offset: r#"printf("hi\n");"#.len(),
+            }
+        );
+        assert_eq!(
+            expand_lsp_snippet(r"cost(\$5, \\, \})$0"),
+            ExpandedSnippet {
+                text: r"cost($5, \, })".to_string(),
+                cursor_offset: r"cost($5, \, })".len(),
+            }
+        );
+        // Duplicate `$0` picks first occurrence.
+        assert_eq!(
+            expand_lsp_snippet(r#"eprintln!("$0 = {:?}", $0);"#),
+            ExpandedSnippet {
+                text: r#"eprintln!(" = {:?}", );"#.to_string(),
+                cursor_offset: r#"eprintln!(""#.len(),
+            }
+        );
+        // Choices, variables, and variable defaults.
+        assert_eq!(
+            expand_lsp_snippet("vis(${1|pub,priv|})"),
+            ExpandedSnippet {
+                text: "vis()".to_string(),
+                cursor_offset: "vis(".len(),
+            }
+        );
+        assert_eq!(
+            expand_lsp_snippet("file(${TM_FILENAME:default.rs})$0"),
+            ExpandedSnippet {
+                text: "file(default.rs)".to_string(),
+                cursor_offset: "file(default.rs)".len(),
+            }
+        );
+        assert_eq!(
+            expand_lsp_snippet("var($UNKNOWN_VAR)$0"),
+            ExpandedSnippet {
+                text: "var()".to_string(),
+                cursor_offset: "var()".len(),
+            }
+        );
+        // Malformed unclosed `${` falls back to literal text without panicking.
+        assert_eq!(
+            expand_lsp_snippet("foo(${1:unclosed"),
+            ExpandedSnippet {
+                text: "foo(${1:unclosed".to_string(),
+                cursor_offset: "foo(${1:unclosed".len(),
+            }
+        );
+    }
+
+    #[test]
+    fn indent_multiline_snippet_shifts_cursor_only_for_preceding_newlines() {
+        let loop_snip = indent_multiline_snippet(expand_lsp_snippet("loop {\n    $0\n}"), "    ");
+        assert_eq!(loop_snip.text, "loop {\n        \n    }");
+        assert_eq!(loop_snip.cursor_offset, "loop {\n        ".len());
+
+        let if_snip = indent_multiline_snippet(expand_lsp_snippet("if $1 {\n    $0\n}"), "    ");
+        assert_eq!(if_snip.text, "if  {\n        \n    }");
+        assert_eq!(if_snip.cursor_offset, "if ".len());
     }
 }

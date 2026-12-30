@@ -1,6 +1,8 @@
 use std::{io, ops::Range, path::Path};
 
-use gen_lsp_types::{CompletionItemTextEdit, CompletionTriggerKind};
+use gen_lsp_types::{
+    CompletionItemTextEdit, CompletionTriggerKind, InsertTextFormat, InsertTextMode,
+};
 
 use super::{input::has_ctrl_or_alt, *};
 use crate::{buffer::BufferId, piece_tree::PieceTree, text::SearchDirection};
@@ -432,6 +434,18 @@ impl App {
         }
         Ok(())
     }
+    fn line_indent_at_byte_offset(&self, byte_offset: usize) -> String {
+        let tree = self.active_document().tree();
+        let clamped = byte_offset.min(tree.get_tree_len());
+        let (line_no, _) = tree.get_line_and_offset_at(clamped);
+        let mut line_text = String::new();
+        tree.get_line_text(line_no, &mut line_text);
+        line_text
+            .chars()
+            .take_while(|c| *c == ' ' || *c == '\t')
+            .collect()
+    }
+
     pub(super) fn accept_selected_completion(&mut self) {
         let outcome = self.active_document_mut().completion.accept_selected();
         self.lsp.forget_pending(LspRequestKind::Completion);
@@ -444,28 +458,42 @@ impl App {
         let Some(item) = outcome.item else {
             return;
         };
-        let main_edit = match item.text_edit {
-            Some(CompletionItemTextEdit::TextEdit(edit)) => ByteEdit {
-                start: self.lsp_position_to_byte_offset(edit.range.start),
-                end: self.lsp_position_to_byte_offset(edit.range.end),
-                new_text: edit.new_text,
-            },
-            Some(CompletionItemTextEdit::InsertReplaceEdit(edit)) => ByteEdit {
-                start: self.lsp_position_to_byte_offset(edit.replace.start),
-                end: self.lsp_position_to_byte_offset(edit.replace.end),
-                new_text: edit.new_text,
-            },
+        let (start, end, raw_text) = match item.text_edit {
+            Some(CompletionItemTextEdit::TextEdit(edit)) => (
+                self.lsp_position_to_byte_offset(edit.range.start),
+                self.lsp_position_to_byte_offset(edit.range.end),
+                edit.new_text,
+            ),
+            Some(CompletionItemTextEdit::InsertReplaceEdit(edit)) => (
+                self.lsp_position_to_byte_offset(edit.replace.start),
+                self.lsp_position_to_byte_offset(edit.replace.end),
+                edit.new_text,
+            ),
             None => {
                 let insert_str = item.insert_text.unwrap_or(item.label);
                 let prefix_len = self.identifier_prefix_at_cursor().len();
                 let cursor = self.active_viewport().cursor_index();
                 let start = cursor.saturating_sub(prefix_len);
-                ByteEdit {
-                    start,
-                    end: cursor,
-                    new_text: insert_str,
-                }
+                (start, cursor, insert_str)
             }
+        };
+        let (new_text, snippet_cursor_offset) = if item.insert_text_format
+            == Some(InsertTextFormat::Snippet)
+        {
+            let mut expanded = completion::expand_lsp_snippet(&raw_text);
+            if expanded.text.contains('\n') && item.insert_text_mode != Some(InsertTextMode::AsIs) {
+                let indent = self.line_indent_at_byte_offset(start);
+                expanded = completion::indent_multiline_snippet(expanded, &indent);
+            }
+            (expanded.text, Some(expanded.cursor_offset))
+        } else {
+            (raw_text, None)
+        };
+        let main_start = start.min(end);
+        let main_edit = ByteEdit {
+            start,
+            end,
+            new_text,
         };
         let mut byte_edits =
             Vec::with_capacity(1 + item.additional_text_edits.as_ref().map_or(0, Vec::len));
@@ -473,7 +501,19 @@ impl App {
         if let Some(additional_edits) = item.additional_text_edits {
             byte_edits.extend(self.text_edits_to_byte_edits(&additional_edits));
         }
-        self.apply_byte_edits(byte_edits, CursorPlacement::TrackByteOffset);
+        let placement = match snippet_cursor_offset {
+            Some(byte_offset) => CursorPlacement::EditOffset {
+                edit_index: 0,
+                byte_offset,
+            },
+            None => CursorPlacement::TrackByteOffset,
+        };
+        let apply_outcome = self.apply_byte_edits(byte_edits, placement);
+        if apply_outcome == ApplyEditsOutcome::NoOp
+            && let Some(byte_offset) = snippet_cursor_offset
+        {
+            self.jump_to_byte_offset(main_start.saturating_add(byte_offset));
+        }
     }
     fn open_help_popup(&mut self) {
         let text = crate::render::decorations::help_read_only_text();

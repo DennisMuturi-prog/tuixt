@@ -259,6 +259,15 @@ impl Language {
         }
     }
 
+    /// Returns default command-line arguments for this language's server.
+    #[must_use]
+    pub const fn server_args(self) -> &'static [&'static str] {
+        match self {
+            Self::C | Self::Cpp => &["--function-arg-placeholders=0"],
+            Self::Rust | Self::Go => &[],
+        }
+    }
+
     /// Returns the short uppercase status-line label for this language.
     #[must_use]
     pub const fn display_label(self) -> &'static str {
@@ -546,6 +555,16 @@ mod tests {
         }
         assert_eq!(Language::from_id("python"), None);
         assert_eq!(Language::from_id(""), None);
+        assert_eq!(Language::Rust.server_args(), &[] as &[&str]);
+        assert_eq!(Language::Go.server_args(), &[] as &[&str]);
+        assert_eq!(
+            Language::C.server_args(),
+            &["--function-arg-placeholders=0"]
+        );
+        assert_eq!(
+            Language::Cpp.server_args(),
+            &["--function-arg-placeholders=0"]
+        );
     }
 
     #[test]

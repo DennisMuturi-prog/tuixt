@@ -538,6 +538,19 @@ impl EditorDocument {
             }
         }
 
+        let edit_cursor_target = match placement {
+            CursorPlacement::EditOffset {
+                edit_index,
+                byte_offset,
+            } => normalized
+                .iter()
+                .find(|(_, _, _, idx)| *idx == edit_index)
+                .map(|(start, end, new_text, idx)| {
+                    (*start, *end, *idx, byte_offset.min(new_text.len()))
+                }),
+            CursorPlacement::PreserveLineCol | CursorPlacement::TrackByteOffset => None,
+        };
+
         let mut existing = String::new();
         normalized.retain(|(start, end, new_text, _)| {
             if start == end && new_text.is_empty() {
@@ -688,6 +701,36 @@ impl EditorDocument {
                     }
                 }
                 let cursor = cursor.min(new_tree_len);
+                let (line, _) = self.buffer.tree().get_line_and_offset_at(cursor);
+                (cursor, line)
+            }
+            CursorPlacement::EditOffset { .. } => {
+                let raw_cursor = if let Some((target_start, target_end, target_idx, byte_offset)) =
+                    edit_cursor_target
+                {
+                    let mut shift: i128 = 0;
+                    for (start, end, new_text, idx) in normalized.iter().rev() {
+                        if (*start, *end, *idx) < (target_start, target_end, target_idx) {
+                            let inserted = i128::try_from(new_text.len()).unwrap_or(i128::MAX);
+                            let removed =
+                                i128::try_from(end.saturating_sub(*start)).unwrap_or(i128::MAX);
+                            shift = shift.saturating_add(inserted - removed);
+                        } else {
+                            break;
+                        }
+                    }
+                    let base = i128::try_from(target_start)
+                        .unwrap_or(i128::MAX)
+                        .saturating_add(shift)
+                        .max(0);
+                    usize::try_from(base)
+                        .unwrap_or(usize::MAX)
+                        .saturating_add(byte_offset)
+                        .min(new_tree_len)
+                } else {
+                    orig_cursor.min(new_tree_len)
+                };
+                let cursor = self.buffer.tree().floor_char_boundary(raw_cursor);
                 let (line, _) = self.buffer.tree().get_line_and_offset_at(cursor);
                 (cursor, line)
             }

@@ -241,7 +241,13 @@ fn initialize_lsp_completes_handshake_and_writes_initialized_notification() {
         BufWriter::new(Vec::<u8>::new()),
         BufReader::new(io::Cursor::new(server_input)),
     )
-    .initialize(None, "test-project".to_string(), &sink, &lifecycle)
+    .initialize(
+        Language::Rust,
+        None,
+        "test-project".to_string(),
+        &sink,
+        &lifecycle,
+    )
     .expect("initialize should succeed");
 
     assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
@@ -302,7 +308,13 @@ fn initialize_lsp_aborts_when_shutdown_already_requested() {
         BufWriter::new(Vec::<u8>::new()),
         BufReader::new(io::Cursor::new(Vec::<u8>::new())),
     )
-    .initialize(None, "test-project".to_string(), &sink, &lifecycle);
+    .initialize(
+        Language::Rust,
+        None,
+        "test-project".to_string(),
+        &sink,
+        &lifecycle,
+    );
     assert!(result.is_none());
     assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
 }
@@ -658,7 +670,13 @@ fn initialize_lsp_emits_setup_failed_on_eof_or_read_error() {
         BufWriter::new(Vec::<u8>::new()),
         BufReader::new(io::Cursor::new(Vec::<u8>::new())),
     )
-    .initialize(None, "test-project".to_string(), &sink, &lifecycle);
+    .initialize(
+        Language::Rust,
+        None,
+        "test-project".to_string(),
+        &sink,
+        &lifecycle,
+    );
     assert!(result.is_none());
     assert!(matches!(
         rx.try_recv().unwrap(),
@@ -673,7 +691,13 @@ fn initialize_lsp_emits_setup_failed_on_eof_or_read_error() {
         BufWriter::new(Vec::<u8>::new()),
         BufReader::new(FailingReader),
     )
-    .initialize(None, "test-project".to_string(), &sink, &lifecycle);
+    .initialize(
+        Language::Rust,
+        None,
+        "test-project".to_string(),
+        &sink,
+        &lifecycle,
+    );
     assert!(result.is_none());
     assert!(matches!(
         rx.try_recv().unwrap(),
@@ -692,7 +716,13 @@ fn initialize_lsp_emits_setup_failed_on_eof_or_read_error() {
         BufWriter::new(Vec::<u8>::new()),
         BufReader::new(io::Cursor::new(err_input)),
     )
-    .initialize(None, "test-project".to_string(), &sink, &lifecycle);
+    .initialize(
+        Language::Rust,
+        None,
+        "test-project".to_string(),
+        &sink,
+        &lifecycle,
+    );
     assert!(result.is_none());
     assert!(matches!(
         rx.try_recv().unwrap(),
@@ -781,11 +811,16 @@ fn build_client_capabilities_and_initialize_params_advertise_workspace_and_resol
             .and_then(|workspace| workspace.workspace_folders),
         Some(true)
     );
-    let resolve_props = caps
+    let completion_item_caps = caps
         .text_document
         .as_ref()
         .and_then(|td| td.completion.as_ref())
-        .and_then(|c| c.completion_item.as_ref())
+        .and_then(|c| c.completion_item.as_ref());
+    assert_eq!(
+        completion_item_caps.and_then(|item| item.snippet_support),
+        Some(true)
+    );
+    let resolve_props = completion_item_caps
         .and_then(|item| item.resolve_support.as_ref())
         .map(|rs| rs.properties.clone())
         .unwrap_or_default();
@@ -794,8 +829,36 @@ fn build_client_capabilities_and_initialize_params_advertise_workspace_and_resol
     assert!(resolve_props.iter().any(|p| p == "detail"));
 
     let root_uri = Uri::from("file:///tmp/workspace");
-    let params = build_initialize_params(Some(root_uri.clone()), "workspace".to_string());
+    let params = build_initialize_params(
+        Language::Rust,
+        Some(root_uri.clone()),
+        "workspace".to_string(),
+    );
     assert_eq!(params.root_uri, Some(root_uri.clone()));
+    assert_eq!(
+        params.initialization_options,
+        Some(json!({
+            "completion": {
+                "callable": {
+                    "snippets": "add_parentheses"
+                }
+            }
+        }))
+    );
+    assert_eq!(
+        build_initialize_params(Language::C, Some(root_uri.clone()), "workspace".to_string())
+            .initialization_options,
+        None
+    );
+    assert_eq!(
+        build_initialize_params(
+            Language::Go,
+            Some(root_uri.clone()),
+            "workspace".to_string()
+        )
+        .initialization_options,
+        None
+    );
     match params.workspace_folders_initialize_params.workspace_folders {
         Some(WorkspaceFolders::WorkspaceFolderList(folders)) => {
             assert_eq!(folders.len(), 1);
@@ -848,7 +911,13 @@ fn shutdown_during_initialize_kills_process_group_promptly_without_hanging() {
 
         let _ =
             UninitializedLspWire::new(BufWriter::new(child_stdin), BufReader::new(child_stdout))
-                .initialize(None, "hang-test".to_string(), &sink, &thread_lifecycle);
+                .initialize(
+                    Language::Rust,
+                    None,
+                    "hang-test".to_string(),
+                    &sink,
+                    &thread_lifecycle,
+                );
         thread_lifecycle.cleanup_child();
     });
 
