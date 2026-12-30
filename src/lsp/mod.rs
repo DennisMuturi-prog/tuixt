@@ -952,6 +952,8 @@ fn build_initialize_params(
         | Language::Go
         | Language::TypeScript
         | Language::Tsx
+        | Language::JavaScript
+        | Language::Jsx
         | Language::Html
         | Language::Css
         | Language::Dotenv => None,
@@ -990,6 +992,8 @@ impl StderrLogFilter {
             | Language::Go
             | Language::TypeScript
             | Language::Tsx
+            | Language::JavaScript
+            | Language::Jsx
             | Language::Html
             | Language::Css
             | Language::Dotenv => Self::filter_generic_line(trimmed)?,

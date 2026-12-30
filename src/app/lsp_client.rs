@@ -1342,8 +1342,8 @@ mod tests {
     }
 
     #[test]
-    fn ts_and_tsx_comments_strings_templates_and_regexes_suppress_auto_completion() {
-        let ts_source = concat!(
+    fn js_ts_family_comments_strings_templates_and_regexes_suppress_auto_completion() {
+        let code_source = concat!(
             "// line comment\n",
             "/* block comment */\n",
             "const a = \"double\";\n",
@@ -1352,9 +1352,9 @@ mod tests {
             "const d = /pattern/g;\n",
             "const ident = 1;\n",
         );
-        let tsx_source = concat!(
-            "// tsx comment\n",
-            "/* tsx block */\n",
+        let markup_source = concat!(
+            "// jsx comment\n",
+            "/* jsx block */\n",
             "const a = \"double\";\n",
             "const b = 'single';\n",
             "const c = `template`;\n",
@@ -1363,8 +1363,10 @@ mod tests {
         );
 
         for (path, lang, source, code_needle) in [
-            ("src/app.ts", Language::TypeScript, ts_source, "ident = 1"),
-            ("src/App.tsx", Language::Tsx, tsx_source, "ident}</div>"),
+            ("src/app.ts", Language::TypeScript, code_source, "ident = 1"),
+            ("src/App.tsx", Language::Tsx, markup_source, "ident}</div>"),
+            ("src/app.js", Language::JavaScript, code_source, "ident = 1"),
+            ("src/App.jsx", Language::Jsx, markup_source, "ident}</div>"),
         ] {
             let (_tx, rx) = mpsc::channel();
             let mut app = App::with_viewport(source, 80, 24, false, path.to_string(), rx);

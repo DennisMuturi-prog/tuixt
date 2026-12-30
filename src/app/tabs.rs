@@ -419,7 +419,7 @@ mod tests {
     }
 
     #[test]
-    fn opening_ts_and_tsx_reuses_single_server_and_restarts_across_workspaces() {
+    fn opening_ts_tsx_js_and_jsx_reuses_single_server_and_restarts_across_workspaces() {
         let mem = crate::fs::MemoryFs::with_cwd("/ws");
         mem.add_file("/ws/web_a/tsconfig.json", "{}\n");
         mem.add_file("/ws/web_a/src/index.ts", "export const x: number = 1;\n");
@@ -427,8 +427,13 @@ mod tests {
             "/ws/web_a/src/App.tsx",
             "export const App = () => <div />;\n",
         );
+        mem.add_file("/ws/web_a/src/util.js", "export const y = 2;\n");
+        mem.add_file(
+            "/ws/web_a/src/Widget.jsx",
+            "export const Widget = () => <span />;\n",
+        );
         mem.add_file("/ws/web_b/package.json", "{ \"name\": \"web-b\" }\n");
-        mem.add_file("/ws/web_b/src/main.ts", "export const y: string = \"b\";\n");
+        mem.add_file("/ws/web_b/src/main.js", "export const z = \"b\";\n");
 
         let (_tx, rx) = mpsc::channel();
         let mut app = App::new_init(80, 24, rx);
@@ -458,25 +463,37 @@ mod tests {
             Some("typescript-language-server")
         );
 
-        // Opening and switching between `.ts` and `.tsx` in the same workspace reuses one session.
-        app.open_file_in_tab("/ws/web_a/src/App.tsx", OpenMode::ExistingOnly)
-            .unwrap();
-        assert_eq!(started.lock().unwrap().len(), 1);
-        assert_eq!(
-            app.lsp.session_server_command(),
-            Some("typescript-language-server")
-        );
-        app.switch_tab(0);
-        assert_eq!(started.lock().unwrap().len(), 1);
+        // Opening and switching across `.ts`, `.tsx`, `.js`, and `.jsx` in the same workspace
+        // reuses one `typescript-language-server` session without restarting it.
+        for path in [
+            "/ws/web_a/src/App.tsx",
+            "/ws/web_a/src/util.js",
+            "/ws/web_a/src/Widget.jsx",
+        ] {
+            app.open_file_in_tab(path, OpenMode::ExistingOnly).unwrap();
+            assert_eq!(
+                started.lock().unwrap().len(),
+                1,
+                "opening {path} must reuse the active typescript-language-server session"
+            );
+            assert_eq!(
+                app.lsp.session_server_command(),
+                Some("typescript-language-server")
+            );
+        }
+        for idx in [0, 2, 1, 3] {
+            app.switch_tab(idx);
+            assert_eq!(started.lock().unwrap().len(), 1);
+        }
 
         // Opening a file in a second JS/TS workspace restarts the session with the new root.
-        app.open_file_in_tab("/ws/web_b/src/main.ts", OpenMode::ExistingOnly)
+        app.open_file_in_tab("/ws/web_b/src/main.js", OpenMode::ExistingOnly)
             .unwrap();
         assert_eq!(
             *started.lock().unwrap(),
             vec![
                 (Language::TypeScript, Some(PathBuf::from("/ws/web_a")), 1),
-                (Language::TypeScript, Some(PathBuf::from("/ws/web_b")), 2),
+                (Language::JavaScript, Some(PathBuf::from("/ws/web_b")), 2),
             ]
         );
     }

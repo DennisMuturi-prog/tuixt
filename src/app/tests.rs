@@ -5165,9 +5165,11 @@ fn gd_into_c_system_header_reuses_clangd_session() {
 }
 
 #[test]
-fn ts_and_tsx_did_open_language_ids_and_gd_into_node_modules_reuses_session() {
+fn js_ts_family_did_open_language_ids_and_gd_into_node_modules_reuses_session() {
     let ts_main = "/ws/web/src/index.ts";
     let tsx_app = "/ws/web/src/App.tsx";
+    let js_util = "/ws/web/src/util.js";
+    let jsx_widget = "/ws/web/src/Widget.jsx";
     let ext_dts = "/ws/web/node_modules/pkg/index.d.ts";
     let mut harness = LspSessionHarness::new(
         "/ws/web",
@@ -5178,6 +5180,8 @@ fn ts_and_tsx_did_open_language_ids_and_gd_into_node_modules_reuses_session() {
                 tsx_app,
                 "import { helper } from \"pkg\";\nexport const App = () => <div>{helper()}</div>;\n",
             ),
+            (js_util, "export const count = 2;\n"),
+            (jsx_widget, "export const Widget = () => <span>ok</span>;\n"),
             (
                 "/ws/web/node_modules/pkg/package.json",
                 "{ \"name\": \"pkg\" }\n",
@@ -5225,18 +5229,30 @@ fn ts_and_tsx_did_open_language_ids_and_gd_into_node_modules_reuses_session() {
         "typescript-language-server session should start at tsconfig.json root"
     );
 
-    // Opening a `.tsx` tab in the same workspace reuses the active session and sends `typescriptreact`.
-    harness
-        .app
-        .open_file_in_tab(tsx_app, OpenMode::ExistingOnly)
-        .unwrap();
-    let tsx_msgs = harness.drain_messages(session_id);
-    assert_did_open_language_id(&tsx_msgs, tsx_app, "typescriptreact");
-    assert_eq!(
-        harness.started_sessions().len(),
-        1,
-        "switching between .ts and .tsx in the same workspace must reuse one session"
-    );
+    // Opening `.tsx`, `.js`, and `.jsx` tabs in the same workspace reuses the active session
+    // and sends each language's exact LSP `languageId`.
+    for (path, expected_lang_id) in [
+        (tsx_app, "typescriptreact"),
+        (js_util, "javascript"),
+        (jsx_widget, "javascriptreact"),
+    ] {
+        harness
+            .app
+            .open_file_in_tab(path, OpenMode::ExistingOnly)
+            .unwrap();
+        let msgs = harness.drain_messages(session_id);
+        assert_did_open_language_id(&msgs, path, expected_lang_id);
+        assert_eq!(
+            harness.started_sessions().len(),
+            1,
+            "opening {path} in the same workspace must reuse one typescript-language-server session"
+        );
+    }
+
+    // Return to `App.tsx` so `gd` jumps into `node_modules/pkg/index.d.ts`.
+    harness.app.switch_tab(1);
+    assert_eq!(harness.started_sessions().len(), 1);
+    assert_no_did_open(&harness.drain_messages(session_id), tsx_app);
 
     // `gd` into `node_modules/pkg/index.d.ts` (which has its own package.json) must inherit
     // the active `/ws/web` root via `LspRootPolicy::Inherited` and reuse the session.

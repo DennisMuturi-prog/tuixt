@@ -584,7 +584,12 @@ fn stderr_filter_for_other_servers_surfaces_only_errors_and_warnings() {
         ))
     );
 
-    for lang in [Language::TypeScript, Language::Tsx] {
+    for lang in [
+        Language::TypeScript,
+        Language::Tsx,
+        Language::JavaScript,
+        Language::Jsx,
+    ] {
         let mut ts_filter = StderrLogFilter::new(lang);
         assert_eq!(
             ts_filter.filter_line("INFO typescript-language-server starting"),
@@ -885,6 +890,8 @@ fn build_client_capabilities_and_initialize_params_advertise_workspace_and_resol
         Language::Go,
         Language::TypeScript,
         Language::Tsx,
+        Language::JavaScript,
+        Language::Jsx,
         Language::Html,
         Language::Css,
         Language::Dotenv,
@@ -1774,7 +1781,12 @@ fn parse_initialize_response_debug_impls_and_setup_failure_paths() {
 
 #[test]
 fn process_transport_connect_rejects_language_without_server_command() {
-    for lang in [Language::TypeScript, Language::Tsx] {
+    for lang in [
+        Language::TypeScript,
+        Language::Tsx,
+        Language::JavaScript,
+        Language::Jsx,
+    ] {
         let mut ts_filter = StderrLogFilter::new(lang);
         assert_eq!(
             ts_filter.filter_line("INFO typescript-language-server starting"),

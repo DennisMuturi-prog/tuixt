@@ -534,7 +534,7 @@ macro_rules! js_common_highlights_query {
   ">>>"
   ">>>="
   "?"
-  "?."
+  (optional_chain)
   "??"
   "??="
   "^"
@@ -581,6 +581,91 @@ macro_rules! js_common_highlights_query {
 
 (comment) @comment
 (html_comment) @comment
+(hash_bang_line) @comment
+"#
+    };
+}
+
+/// JavaScript-specific highlight extensions layered on top of `js_common_highlights_query!`.
+macro_rules! js_extension_highlights_query {
+    () => {
+        r#"
+; JavaScript class names, parameters, class fields, and decorators
+
+(class_declaration
+  name: (identifier) @type)
+(class
+  name: (identifier) @type)
+
+(formal_parameters
+  (identifier) @variable.parameter)
+(formal_parameters
+  (assignment_pattern
+    left: (identifier) @variable.parameter))
+(formal_parameters
+  (rest_pattern
+    (identifier) @variable.parameter))
+(formal_parameters
+  (object_pattern
+    (shorthand_property_identifier_pattern) @variable.parameter))
+(formal_parameters
+  (object_pattern
+    (pair_pattern
+      value: (identifier) @variable.parameter)))
+(formal_parameters
+  (object_pattern
+    (object_assignment_pattern
+      left: (shorthand_property_identifier_pattern) @variable.parameter)))
+(formal_parameters
+  (object_pattern
+    (rest_pattern
+      (identifier) @variable.parameter)))
+(formal_parameters
+  (array_pattern
+    (identifier) @variable.parameter))
+(formal_parameters
+  (array_pattern
+    (assignment_pattern
+      left: (identifier) @variable.parameter)))
+(formal_parameters
+  (array_pattern
+    (rest_pattern
+      (identifier) @variable.parameter)))
+
+(field_definition
+  property: [
+    (property_identifier)
+    (private_property_identifier)
+  ] @function.method
+  value: [
+    (function_expression)
+    (arrow_function)
+    (generator_function)
+  ])
+
+(decorator
+  "@" @attribute)
+(decorator
+  (identifier) @attribute)
+(decorator
+  (call_expression
+    function: (identifier) @attribute))
+(decorator
+  (member_expression
+    object: (identifier) @attribute
+    property: (property_identifier) @attribute))
+(decorator
+  (member_expression
+    property: (property_identifier) @attribute))
+(decorator
+  (call_expression
+    function: (member_expression
+      object: (identifier) @attribute
+      property: (property_identifier) @attribute)))
+(decorator
+  (call_expression
+    function: (member_expression
+      property: (property_identifier) @attribute)))
 "#
     };
 }
@@ -798,6 +883,19 @@ macro_rules! jsx_highlights_query {
     };
 }
 
+/// Self-contained JavaScript highlights query (`tree_sitter_javascript::LANGUAGE`).
+const JAVASCRIPT_HIGHLIGHTS_QUERY: &str = concat!(
+    js_common_highlights_query!(),
+    js_extension_highlights_query!()
+);
+
+/// Self-contained JSX highlights query (`tree_sitter_javascript::LANGUAGE`).
+const JSX_HIGHLIGHTS_QUERY: &str = concat!(
+    js_common_highlights_query!(),
+    js_extension_highlights_query!(),
+    jsx_highlights_query!()
+);
+
 /// Self-contained TypeScript highlights query (`LANGUAGE_TYPESCRIPT`).
 const TYPESCRIPT_HIGHLIGHTS_QUERY: &str = concat!(
     js_common_highlights_query!(),
@@ -820,6 +918,8 @@ pub enum Language {
     Go,
     TypeScript,
     Tsx,
+    JavaScript,
+    Jsx,
     Html,
     Css,
     Dotenv,
@@ -877,6 +977,13 @@ impl Language {
             Some(Self::TypeScript)
         } else if ext.eq_ignore_ascii_case("tsx") {
             Some(Self::Tsx)
+        } else if ext.eq_ignore_ascii_case("js")
+            || ext.eq_ignore_ascii_case("mjs")
+            || ext.eq_ignore_ascii_case("cjs")
+        {
+            Some(Self::JavaScript)
+        } else if ext.eq_ignore_ascii_case("jsx") {
+            Some(Self::Jsx)
         } else if ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm") {
             Some(Self::Html)
         } else if ext.eq_ignore_ascii_case("css") {
@@ -886,7 +993,7 @@ impl Language {
         }
     }
 
-    /// Parses a language identifier string (e.g. `"rust"`, `"c"`, `"cpp"`, `"go"`, `"typescript"`, `"typescriptreact"`, `"html"`, `"css"`, `"dotenv"`).
+    /// Parses a language identifier string (e.g. `"rust"`, `"c"`, `"cpp"`, `"go"`, `"typescript"`, `"typescriptreact"`, `"javascript"`, `"javascriptreact"`, `"html"`, `"css"`, `"dotenv"`).
     #[must_use]
     pub fn from_id(id: &str) -> Option<Self> {
         match id {
@@ -896,6 +1003,8 @@ impl Language {
             "go" => Some(Self::Go),
             "typescript" => Some(Self::TypeScript),
             "typescriptreact" => Some(Self::Tsx),
+            "javascript" => Some(Self::JavaScript),
+            "javascriptreact" => Some(Self::Jsx),
             "html" => Some(Self::Html),
             "css" => Some(Self::Css),
             "dotenv" | "env" => Some(Self::Dotenv),
@@ -913,6 +1022,8 @@ impl Language {
             Self::Go => Some("go"),
             Self::TypeScript => Some("typescript"),
             Self::Tsx => Some("typescriptreact"),
+            Self::JavaScript => Some("javascript"),
+            Self::Jsx => Some("javascriptreact"),
             Self::Html | Self::Css | Self::Dotenv => None,
         }
     }
@@ -924,7 +1035,9 @@ impl Language {
             Self::Rust => Some("rust-analyzer"),
             Self::C | Self::Cpp => Some("clangd"),
             Self::Go => Some("gopls"),
-            Self::TypeScript | Self::Tsx => Some("typescript-language-server"),
+            Self::TypeScript | Self::Tsx | Self::JavaScript | Self::Jsx => {
+                Some("typescript-language-server")
+            }
             Self::Html | Self::Css | Self::Dotenv => None,
         }
     }
@@ -940,7 +1053,7 @@ impl Language {
     pub const fn server_args(self) -> &'static [&'static str] {
         match self {
             Self::C | Self::Cpp => &["--function-arg-placeholders=0"],
-            Self::TypeScript | Self::Tsx => &["--stdio"],
+            Self::TypeScript | Self::Tsx | Self::JavaScript | Self::Jsx => &["--stdio"],
             Self::Rust | Self::Go | Self::Html | Self::Css | Self::Dotenv => &[],
         }
     }
@@ -955,6 +1068,8 @@ impl Language {
             Self::Go => "GO",
             Self::TypeScript => "TYPESCRIPT",
             Self::Tsx => "TSX",
+            Self::JavaScript => "JAVASCRIPT",
+            Self::Jsx => "JSX",
             Self::Html => "HTML",
             Self::Css => "CSS",
             Self::Dotenv => "ENV",
@@ -976,8 +1091,6 @@ impl Language {
             "MARKDOWN"
         } else if ext.eq_ignore_ascii_case("json") {
             "JSON"
-        } else if ext.eq_ignore_ascii_case("js") || ext.eq_ignore_ascii_case("jsx") {
-            "JAVASCRIPT"
         } else if ext.eq_ignore_ascii_case("py") {
             "PYTHON"
         } else if ext.eq_ignore_ascii_case("sh")
@@ -1001,7 +1114,9 @@ impl Language {
             Self::Rust => find_rust_project_root(start_path, fs),
             Self::C | Self::Cpp => find_c_project_root(start_path, fs),
             Self::Go => find_go_project_root(start_path, fs),
-            Self::TypeScript | Self::Tsx => find_js_ts_project_root(start_path, fs),
+            Self::TypeScript | Self::Tsx | Self::JavaScript | Self::Jsx => {
+                find_js_ts_project_root(start_path, fs)
+            }
             Self::Html | Self::Css | Self::Dotenv => None,
         }
     }
@@ -1027,6 +1142,14 @@ impl Language {
                 tree_sitter_typescript::LANGUAGE_TSX.into(),
                 TSX_HIGHLIGHTS_QUERY,
             )),
+            Self::JavaScript => Some((
+                tree_sitter_javascript::LANGUAGE.into(),
+                JAVASCRIPT_HIGHLIGHTS_QUERY,
+            )),
+            Self::Jsx => Some((
+                tree_sitter_javascript::LANGUAGE.into(),
+                JSX_HIGHLIGHTS_QUERY,
+            )),
             Self::Html => Some((tree_sitter_html::LANGUAGE.into(), HTML_HIGHLIGHTS_QUERY)),
             Self::Css => Some((tree_sitter_css::LANGUAGE.into(), CSS_HIGHLIGHTS_QUERY)),
             // C++ has no bundled grammar; Dotenv uses a built-in lightweight scanner.
@@ -1041,7 +1164,9 @@ impl Language {
             Self::Rust => RUST_COMMENT_AND_STRING_KINDS,
             Self::C | Self::Cpp => C_COMMENT_AND_STRING_KINDS,
             Self::Go => GO_COMMENT_AND_STRING_KINDS,
-            Self::TypeScript | Self::Tsx => JS_TS_COMMENT_AND_STRING_KINDS,
+            Self::TypeScript | Self::Tsx | Self::JavaScript | Self::Jsx => {
+                JS_TS_COMMENT_AND_STRING_KINDS
+            }
             Self::Html => HTML_COMMENT_AND_STRING_KINDS,
             Self::Css => CSS_COMMENT_AND_STRING_KINDS,
             Self::Dotenv => &[],
@@ -1281,6 +1406,32 @@ mod tests {
         );
         assert_eq!(Language::from_path("src/App.tsx"), Some(Language::Tsx));
         assert_eq!(Language::from_path("SRC/APP.TSX"), Some(Language::Tsx));
+        assert_eq!(
+            Language::from_path("src/index.js"),
+            Some(Language::JavaScript)
+        );
+        assert_eq!(
+            Language::from_path("src/mod.mjs"),
+            Some(Language::JavaScript)
+        );
+        assert_eq!(
+            Language::from_path("src/mod.cjs"),
+            Some(Language::JavaScript)
+        );
+        assert_eq!(
+            Language::from_path("SRC/INDEX.JS"),
+            Some(Language::JavaScript)
+        );
+        assert_eq!(
+            Language::from_path("SRC/MOD.MJS"),
+            Some(Language::JavaScript)
+        );
+        assert_eq!(
+            Language::from_path("SRC/MOD.CJS"),
+            Some(Language::JavaScript)
+        );
+        assert_eq!(Language::from_path("src/App.jsx"), Some(Language::Jsx));
+        assert_eq!(Language::from_path("SRC/APP.JSX"), Some(Language::Jsx));
         assert_eq!(Language::from_path("index.html"), Some(Language::Html));
         assert_eq!(Language::from_path("legacy/page.htm"), Some(Language::Html));
         assert_eq!(Language::from_path("INDEX.HTML"), Some(Language::Html));
@@ -1309,9 +1460,14 @@ mod tests {
             "JAVASCRIPT"
         );
         assert_eq!(
-            Language::display_label_for_path("src/App.jsx"),
+            Language::display_label_for_path("src/mod.mjs"),
             "JAVASCRIPT"
         );
+        assert_eq!(
+            Language::display_label_for_path("src/mod.cjs"),
+            "JAVASCRIPT"
+        );
+        assert_eq!(Language::display_label_for_path("src/App.jsx"), "JSX");
         assert_eq!(Language::display_label_for_path("index.html"), "HTML");
         assert_eq!(Language::display_label_for_path("page.htm"), "HTML");
         assert_eq!(Language::display_label_for_path("styles/app.css"), "CSS");
@@ -1337,6 +1493,16 @@ mod tests {
                 Language::Tsx,
                 "typescript-language-server",
             ),
+            (
+                "javascript",
+                Language::JavaScript,
+                "typescript-language-server",
+            ),
+            (
+                "javascriptreact",
+                Language::Jsx,
+                "typescript-language-server",
+            ),
         ] {
             let lang = Language::from_id(id).expect("known language id");
             assert_eq!(lang, expected_lang, "id {id:?}");
@@ -1358,6 +1524,8 @@ mod tests {
         assert_eq!(Language::Go.server_args(), &[] as &[&str]);
         assert_eq!(Language::TypeScript.server_args(), &["--stdio"]);
         assert_eq!(Language::Tsx.server_args(), &["--stdio"]);
+        assert_eq!(Language::JavaScript.server_args(), &["--stdio"]);
+        assert_eq!(Language::Jsx.server_args(), &["--stdio"]);
         assert_eq!(Language::Html.server_args(), &[] as &[&str]);
         assert_eq!(Language::Css.server_args(), &[] as &[&str]);
         assert_eq!(Language::Dotenv.server_args(), &[] as &[&str]);
@@ -1456,6 +1624,8 @@ mod tests {
         assert!(Language::Go.tree_sitter_grammar().is_some());
         assert!(Language::TypeScript.tree_sitter_grammar().is_some());
         assert!(Language::Tsx.tree_sitter_grammar().is_some());
+        assert!(Language::JavaScript.tree_sitter_grammar().is_some());
+        assert!(Language::Jsx.tree_sitter_grammar().is_some());
         assert!(Language::Html.tree_sitter_grammar().is_some());
         assert!(Language::Css.tree_sitter_grammar().is_some());
         assert!(Language::Cpp.tree_sitter_grammar().is_none());
@@ -1591,6 +1761,11 @@ mod tests {
                 "/mono/packages/web/src/App.tsx",
                 "export const App = () => <div />;\n",
             );
+            fs.add_file("/mono/packages/web/src/util.js", "export const y = 2;\n");
+            fs.add_file(
+                "/mono/packages/web/src/Widget.jsx",
+                "export const Widget = () => <span />;\n",
+            );
 
             assert_eq!(
                 Language::TypeScript.find_project_root(Path::new("packages/web/src/index.ts"), &fs),
@@ -1601,6 +1776,17 @@ mod tests {
                 Language::Tsx.find_project_root(Path::new("/mono/packages/web/src/App.tsx"), &fs),
                 Some(PathBuf::from("/mono/packages/web")),
                 "marker {marker} for Tsx"
+            );
+            assert_eq!(
+                Language::JavaScript.find_project_root(Path::new("packages/web/src/util.js"), &fs),
+                Some(PathBuf::from("/mono/packages/web")),
+                "marker {marker} for JavaScript"
+            );
+            assert_eq!(
+                Language::Jsx
+                    .find_project_root(Path::new("/mono/packages/web/src/Widget.jsx"), &fs),
+                Some(PathBuf::from("/mono/packages/web")),
+                "marker {marker} for Jsx"
             );
         }
     }
@@ -1625,6 +1811,8 @@ mod tests {
         let fs = MemoryFs::with_cwd("/scratch");
         fs.add_file("/scratch/index.ts", "export const x = 1;\n");
         fs.add_file("/scratch/App.tsx", "export const App = () => <div />;\n");
+        fs.add_file("/scratch/index.js", "export const y = 2;\n");
+        fs.add_file("/scratch/App.jsx", "export const App = () => <div />;\n");
 
         assert_eq!(
             Language::TypeScript.find_project_root(Path::new("/scratch/index.ts"), &fs),
@@ -1632,6 +1820,14 @@ mod tests {
         );
         assert_eq!(
             Language::Tsx.find_project_root(Path::new("/scratch/App.tsx"), &fs),
+            None
+        );
+        assert_eq!(
+            Language::JavaScript.find_project_root(Path::new("/scratch/index.js"), &fs),
+            None
+        );
+        assert_eq!(
+            Language::Jsx.find_project_root(Path::new("/scratch/App.jsx"), &fs),
             None
         );
     }

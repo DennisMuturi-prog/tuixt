@@ -157,6 +157,8 @@ fn compiled_highlights(language: Language) -> Option<&'static CompiledHighlights
     static GO: OnceLock<Option<CompiledHighlights>> = OnceLock::new();
     static TYPESCRIPT: OnceLock<Option<CompiledHighlights>> = OnceLock::new();
     static TSX: OnceLock<Option<CompiledHighlights>> = OnceLock::new();
+    static JAVASCRIPT: OnceLock<Option<CompiledHighlights>> = OnceLock::new();
+    static JSX: OnceLock<Option<CompiledHighlights>> = OnceLock::new();
     static HTML: OnceLock<Option<CompiledHighlights>> = OnceLock::new();
     static CSS: OnceLock<Option<CompiledHighlights>> = OnceLock::new();
 
@@ -166,6 +168,8 @@ fn compiled_highlights(language: Language) -> Option<&'static CompiledHighlights
         Language::Go => &GO,
         Language::TypeScript => &TYPESCRIPT,
         Language::Tsx => &TSX,
+        Language::JavaScript => &JAVASCRIPT,
+        Language::Jsx => &JSX,
         Language::Html => &HTML,
         Language::Css => &CSS,
         Language::Cpp | Language::Dotenv => return None,
@@ -1388,6 +1392,26 @@ mod tests {
             compiled_highlights_ptr(&ts_first),
             compiled_highlights_ptr(&tsx_first)
         );
+        let js_first = SyntaxHighlighter::new(Language::JavaScript, "const a = 1;\n").unwrap();
+        let js_second = SyntaxHighlighter::new(Language::JavaScript, "const b = \"x\";\n").unwrap();
+        assert_eq!(
+            compiled_highlights_ptr(&js_first),
+            compiled_highlights_ptr(&js_second)
+        );
+        let jsx_first = SyntaxHighlighter::new(Language::Jsx, "const a = <div />;\n").unwrap();
+        let jsx_second = SyntaxHighlighter::new(Language::Jsx, "const b = <span />;\n").unwrap();
+        assert_eq!(
+            compiled_highlights_ptr(&jsx_first),
+            compiled_highlights_ptr(&jsx_second)
+        );
+        assert_ne!(
+            compiled_highlights_ptr(&js_first),
+            compiled_highlights_ptr(&jsx_first)
+        );
+        assert_ne!(
+            compiled_highlights_ptr(&js_first),
+            compiled_highlights_ptr(&ts_first)
+        );
         assert!(SyntaxHighlighter::new(Language::Dotenv, "A=1\n").is_some());
         assert!(SyntaxHighlighter::new(Language::Cpp, "int main() {}\n").is_none());
     }
@@ -1676,8 +1700,293 @@ mod tests {
     }
 
     #[test]
-    fn typescript_and_tsx_detect_comments_strings_templates_and_regexes() {
-        let ts_source = concat!(
+    fn javascript_highlighter_styles_tokens_caches_and_invalidates_on_edit() {
+        let source = concat!(
+            "#!/usr/bin/env node\n",
+            "// line comment\n",
+            "/* block comment */\n",
+            "import { format } from \"./fmt.js\";\n",
+            "const MAX_RETRIES = 3;\n",
+            "export class Client extends Base {\n",
+            "  #secret = 0;\n",
+            "  active = true;\n",
+            "  empty = null;\n",
+            "  send = async (url, { timeout = 500, ...opts }, ...extra) => {\n",
+            "    const greet = who => `hi ${who.trim()}\\n`;\n",
+            "    const pat = /^abc\\d+$/gi;\n",
+            "    const check = this.active && void 0 === undefined;\n",
+            "    const maybe = opts?.header ?? false;\n",
+            "    return super.dispatch(new Request(url), greet(format(url)), pat, check, maybe, extra, MAX_RETRIES);\n",
+            "  };\n",
+            "  reset(count = 0) {\n",
+            "    this.#secret = count;\n",
+            "  }\n",
+            "}\n",
+            "function helper(first, [second, ...rest]) {\n",
+            "  return first + second + rest.length;\n",
+            "}\n",
+        );
+        let mut tree = PieceTree::new(source);
+        let mut hl = SyntaxHighlighter::for_path("client.js", source).unwrap();
+        assert!(!hl.has_parse_error(), "JS sample must parse cleanly");
+
+        let first = hl.prepare_window(&tree, 0..source.len()).highlight(&tree);
+        let second = hl.prepare_window(&tree, 0..source.len()).highlight(&tree);
+        assert!(Rc::ptr_eq(&first, &second));
+
+        let style_at = |needle: &str| {
+            resolved_style_at(&first, source, needle)
+                .unwrap_or_else(|| panic!("expected syntax style for JS token {needle:?}"))
+        };
+
+        assert_eq!(style_at("#!/usr/bin/env"), style_for_capture("comment"));
+        assert_eq!(style_at("// line"), style_for_capture("comment"));
+        assert_eq!(style_at("/* block"), style_for_capture("comment"));
+        assert_eq!(style_at("import { format"), style_for_capture("keyword"));
+        assert_eq!(style_at("from \"./fmt.js\""), style_for_capture("keyword"));
+        assert_eq!(style_at("\"./fmt.js\""), style_for_capture("string"));
+        assert_eq!(style_at("MAX_RETRIES = 3"), style_for_capture("constant"));
+        assert_eq!(style_at("3;\n"), style_for_capture("number"));
+        assert_eq!(style_at("export class"), style_for_capture("keyword"));
+        assert_eq!(style_at("class Client"), style_for_capture("keyword"));
+        assert_eq!(style_at("Client extends"), style_for_capture("type"));
+        assert_eq!(style_at("extends Base"), style_for_capture("keyword"));
+        assert_eq!(style_at("#secret = 0"), style_for_capture("property"));
+        assert_eq!(style_at("active = true"), style_for_capture("property"));
+        assert_eq!(style_at("true;"), style_for_capture("constant.builtin"));
+        assert_eq!(style_at("null;"), style_for_capture("constant.builtin"));
+        assert_eq!(
+            style_at("send = async"),
+            style_for_capture("function.method")
+        );
+        assert_eq!(style_at("async (url"), style_for_capture("keyword"));
+        assert_eq!(style_at("url, {"), style_for_capture("variable.parameter"));
+        assert_eq!(
+            style_at("timeout = 500"),
+            style_for_capture("variable.parameter")
+        );
+        assert_eq!(style_at("opts },"), style_for_capture("variable.parameter"));
+        assert_eq!(
+            style_at("extra) =>"),
+            style_for_capture("variable.parameter")
+        );
+        assert_eq!(style_at("=> {\n"), style_for_capture("operator"));
+        assert_eq!(style_at("greet = who"), style_for_capture("function"));
+        assert_eq!(style_at("who =>"), style_for_capture("variable.parameter"));
+        assert_eq!(style_at("`hi "), style_for_capture("string"));
+        assert_eq!(style_at("${who"), style_for_capture("punctuation.special"));
+        assert_eq!(style_at("trim()"), style_for_capture("function.method"));
+        assert_eq!(style_at("}\\n`"), style_for_capture("punctuation.special"));
+        assert_eq!(style_at("\\n`"), style_for_capture("escape"));
+        assert_eq!(style_at("/^abc"), style_for_capture("escape"));
+        assert_eq!(
+            style_at("this.active"),
+            style_for_capture("variable.builtin")
+        );
+        assert_eq!(style_at("void 0"), style_for_capture("keyword"));
+        assert_eq!(
+            style_at("undefined;"),
+            style_for_capture("constant.builtin")
+        );
+        assert_eq!(style_at("?.header"), style_for_capture("operator"));
+        assert_eq!(style_at("header ??"), style_for_capture("property"));
+        assert_eq!(style_at("?? false"), style_for_capture("operator"));
+        assert_eq!(style_at("false;"), style_for_capture("constant.builtin"));
+        assert_eq!(
+            style_at("super.dispatch"),
+            style_for_capture("variable.builtin")
+        );
+        assert_eq!(
+            style_at("dispatch(new"),
+            style_for_capture("function.method")
+        );
+        assert_eq!(style_at("new Request"), style_for_capture("keyword"));
+        assert_eq!(style_at("Request(url)"), style_for_capture("constructor"));
+        assert_eq!(style_at("greet(format"), style_for_capture("function"));
+        assert_eq!(style_at("format(url)"), style_for_capture("function"));
+        assert_eq!(
+            style_at("reset(count"),
+            style_for_capture("function.method")
+        );
+        assert_eq!(
+            style_at("count = 0"),
+            style_for_capture("variable.parameter")
+        );
+        assert_eq!(style_at("helper(first"), style_for_capture("function"));
+        assert_eq!(
+            style_at("first, ["),
+            style_for_capture("variable.parameter")
+        );
+        assert_eq!(
+            style_at("second, ...rest"),
+            style_for_capture("variable.parameter")
+        );
+        assert_eq!(style_at("rest])"), style_for_capture("variable.parameter"));
+        assert_eq!(
+            style_at("{ format }"),
+            style_for_capture("punctuation.bracket")
+        );
+        assert_eq!(style_at(";"), style_for_capture("punctuation.delimiter"));
+
+        tree.insert("// header\n", 0);
+        hl.apply_edit(
+            &tree,
+            SyntaxEdit {
+                start_byte: 0,
+                old_end_byte: 0,
+                new_end_byte: 10,
+                start_position: Point::new(0, 0),
+                old_end_position: Point::new(0, 0),
+                new_end_position: Point::new(1, 0),
+            },
+        );
+        let after = hl.prepare_window(&tree, 0..tree.len()).highlight(&tree);
+        assert!(!Rc::ptr_eq(&first, &after));
+        assert!(!hl.has_parse_error());
+
+        // Also verify `.mjs` and `.cjs` paths construct a JavaScript highlighter.
+        for path in ["mod.mjs", "mod.cjs"] {
+            let mod_hl = SyntaxHighlighter::for_path(path, "export const n = 1;\n")
+                .unwrap_or_else(|| panic!("expected highlighter for {path}"));
+            assert!(!mod_hl.has_parse_error(), "{path} must parse cleanly");
+        }
+    }
+
+    #[test]
+    fn jsx_highlighter_styles_markup_components_fragments_and_expressions() {
+        use crate::theme::Theme;
+
+        for theme in [Theme::CatppuccinMocha, Theme::EverforestDark] {
+            let palette = theme.palette();
+            assert_ne!(
+                palette.style_for_capture("constructor"),
+                palette.style_for_capture("tag"),
+                "{theme:?}: React components must be distinct from intrinsic HTML tags"
+            );
+        }
+
+        let source = concat!(
+            "// jsx component\n",
+            "export function Card({ label, active = false }) {\n",
+            "  const onClick = ev => ev.preventDefault();\n",
+            "  return (\n",
+            "    <>\n",
+            "      <div className=\"card\" data-active={active}>\n",
+            "        <Button disabled onClick={onClick}>{label.toUpperCase()} &amp;</Button>\n",
+            "        <Icons.Check size={16} />\n",
+            "        <input type=\"text\" />\n",
+            "      </div>\n",
+            "    </>\n",
+            "  );\n",
+            "}\n",
+        );
+        let mut tree = PieceTree::new(source);
+        let mut hl = SyntaxHighlighter::for_path("Card.jsx", source).unwrap();
+        assert!(!hl.has_parse_error(), "JSX sample must parse cleanly");
+
+        let first = hl.prepare_window(&tree, 0..source.len()).highlight(&tree);
+        let second = hl.prepare_window(&tree, 0..source.len()).highlight(&tree);
+        assert!(Rc::ptr_eq(&first, &second));
+
+        let style_at = |needle: &str| {
+            resolved_style_at(&first, source, needle)
+                .unwrap_or_else(|| panic!("expected syntax style for JSX token {needle:?}"))
+        };
+
+        // JavaScript portions inside JSX
+        assert_eq!(style_at("// jsx"), style_for_capture("comment"));
+        assert_eq!(style_at("export function"), style_for_capture("keyword"));
+        assert_eq!(style_at("Card({"), style_for_capture("function"));
+        assert_eq!(
+            style_at("label, active"),
+            style_for_capture("variable.parameter")
+        );
+        assert_eq!(
+            style_at("active = false"),
+            style_for_capture("variable.parameter")
+        );
+        assert_eq!(style_at("false }"), style_for_capture("constant.builtin"));
+        assert_eq!(style_at("ev =>"), style_for_capture("variable.parameter"));
+
+        // Fragment delimiters `<>` and `</>`
+        assert_eq!(style_at("<>\n"), style_for_capture("tag.delimiter"));
+        assert_eq!(
+            style_at(">\n      <div"),
+            style_for_capture("tag.delimiter")
+        );
+        assert_eq!(style_at("</>\n"), style_for_capture("tag.delimiter"));
+
+        // Intrinsic HTML tags, attributes, strings, entities, and delimiters
+        assert_eq!(
+            style_at("<div className"),
+            style_for_capture("tag.delimiter")
+        );
+        assert_eq!(style_at("div className"), style_for_capture("tag"));
+        assert_eq!(style_at("className="), style_for_capture("tag.attribute"));
+        assert_eq!(style_at("\"card\""), style_for_capture("string"));
+        assert_eq!(style_at("data-active="), style_for_capture("tag.attribute"));
+        assert_eq!(
+            style_at("{active}"),
+            style_for_capture("punctuation.special")
+        );
+        assert_eq!(style_at("}>\n"), style_for_capture("punctuation.special"));
+        assert_eq!(style_at("&amp;"), style_for_capture("escape"));
+        assert_eq!(style_at("input type"), style_for_capture("tag"));
+        assert_eq!(style_at("\"text\""), style_for_capture("string"));
+        assert_eq!(
+            style_at("/>\n      </div>"),
+            style_for_capture("tag.delimiter")
+        );
+        assert_eq!(style_at("</div>"), style_for_capture("tag.delimiter"));
+        assert_eq!(style_at("div>\n    </>"), style_for_capture("tag"));
+
+        // PascalCase React components and member-expression components
+        assert_eq!(
+            style_at("Button disabled"),
+            style_for_capture("constructor")
+        );
+        assert_eq!(
+            style_at("disabled onClick"),
+            style_for_capture("tag.attribute")
+        );
+        assert_eq!(
+            style_at("onClick={onClick}"),
+            style_for_capture("tag.attribute")
+        );
+        assert_eq!(
+            style_at("{label.toUpperCase()}"),
+            style_for_capture("punctuation.special")
+        );
+        assert_eq!(
+            style_at("toUpperCase()"),
+            style_for_capture("function.method")
+        );
+        assert_eq!(style_at("Button>\n"), style_for_capture("constructor"));
+        assert_eq!(style_at("Icons.Check"), style_for_capture("constructor"));
+        assert_eq!(style_at("Check size"), style_for_capture("constructor"));
+        assert_eq!(style_at("size={16}"), style_for_capture("tag.attribute"));
+        assert_eq!(style_at("16}"), style_for_capture("number"));
+
+        tree.insert("// top\n", 0);
+        hl.apply_edit(
+            &tree,
+            SyntaxEdit {
+                start_byte: 0,
+                old_end_byte: 0,
+                new_end_byte: 7,
+                start_position: Point::new(0, 0),
+                old_end_position: Point::new(0, 0),
+                new_end_position: Point::new(1, 0),
+            },
+        );
+        let after = hl.prepare_window(&tree, 0..tree.len()).highlight(&tree);
+        assert!(!Rc::ptr_eq(&first, &after));
+        assert!(!hl.has_parse_error());
+    }
+
+    #[test]
+    fn js_ts_family_detects_comments_strings_templates_and_regexes() {
+        let code_source = concat!(
             "// line comment\n",
             "/* block comment */\n",
             "const a = \"double\";\n",
@@ -1686,9 +1995,9 @@ mod tests {
             "const d = /pattern/g;\n",
             "const code = 123;\n",
         );
-        let tsx_source = concat!(
-            "// tsx comment\n",
-            "/* tsx block */\n",
+        let markup_source = concat!(
+            "// jsx comment\n",
+            "/* jsx block */\n",
             "const a = \"double\";\n",
             "const b = 'single';\n",
             "const c = `template`;\n",
@@ -1697,8 +2006,10 @@ mod tests {
         );
 
         for (path, source, code_needle) in [
-            ("demo.ts", ts_source, "code = 123"),
-            ("Demo.tsx", tsx_source, "div className"),
+            ("demo.ts", code_source, "code = 123"),
+            ("Demo.tsx", markup_source, "div className"),
+            ("demo.js", code_source, "code = 123"),
+            ("Demo.jsx", markup_source, "div className"),
         ] {
             let text = ReadOnlyText::new(source);
             let mut hl = SyntaxHighlighter::for_path(path, source).unwrap();
