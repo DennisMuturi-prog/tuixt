@@ -350,13 +350,40 @@ pub enum Language {
     Go,
     Html,
     Css,
+    Dotenv,
+}
+
+fn is_dotenv_filename(name: &str) -> bool {
+    if name.eq_ignore_ascii_case(".env") {
+        return true;
+    }
+    if name.len() > 5
+        && name
+            .get(..5)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(".env."))
+    {
+        return true;
+    }
+    let Some(suffix_start) = name.len().checked_sub(4) else {
+        return false;
+    };
+    suffix_start > 0
+        && name
+            .get(suffix_start..)
+            .is_some_and(|suffix| suffix.eq_ignore_ascii_case(".env"))
 }
 
 impl Language {
-    /// Detects a supported language from a file path extension.
+    /// Detects a supported language from a file path name or extension.
     #[must_use]
     pub fn from_path(path: impl AsRef<Path>) -> Option<Self> {
-        let ext = path.as_ref().extension()?.to_str()?;
+        let path = path.as_ref();
+        if let Some(name) = path.file_name().and_then(|n| n.to_str())
+            && is_dotenv_filename(name)
+        {
+            return Some(Self::Dotenv);
+        }
+        let ext = path.extension()?.to_str()?;
         if ext.eq_ignore_ascii_case("rs") {
             Some(Self::Rust)
         } else if ext.eq_ignore_ascii_case("c") || ext.eq_ignore_ascii_case("h") {
@@ -380,7 +407,7 @@ impl Language {
         }
     }
 
-    /// Parses a language identifier string (e.g. `"rust"`, `"c"`, `"cpp"`, `"go"`, `"html"`, `"css"`).
+    /// Parses a language identifier string (e.g. `"rust"`, `"c"`, `"cpp"`, `"go"`, `"html"`, `"css"`, `"dotenv"`).
     #[must_use]
     pub fn from_id(id: &str) -> Option<Self> {
         match id {
@@ -390,6 +417,7 @@ impl Language {
             "go" => Some(Self::Go),
             "html" => Some(Self::Html),
             "css" => Some(Self::Css),
+            "dotenv" | "env" => Some(Self::Dotenv),
             _ => None,
         }
     }
@@ -402,7 +430,7 @@ impl Language {
             Self::C => Some("c"),
             Self::Cpp => Some("cpp"),
             Self::Go => Some("go"),
-            Self::Html | Self::Css => None,
+            Self::Html | Self::Css | Self::Dotenv => None,
         }
     }
 
@@ -413,7 +441,7 @@ impl Language {
             Self::Rust => Some("rust-analyzer"),
             Self::C | Self::Cpp => Some("clangd"),
             Self::Go => Some("gopls"),
-            Self::Html | Self::Css => None,
+            Self::Html | Self::Css | Self::Dotenv => None,
         }
     }
 
@@ -428,7 +456,7 @@ impl Language {
     pub const fn server_args(self) -> &'static [&'static str] {
         match self {
             Self::C | Self::Cpp => &["--function-arg-placeholders=0"],
-            Self::Rust | Self::Go | Self::Html | Self::Css => &[],
+            Self::Rust | Self::Go | Self::Html | Self::Css | Self::Dotenv => &[],
         }
     }
 
@@ -442,6 +470,7 @@ impl Language {
             Self::Go => "GO",
             Self::Html => "HTML",
             Self::Css => "CSS",
+            Self::Dotenv => "ENV",
         }
     }
 
@@ -487,7 +516,7 @@ impl Language {
             Self::Rust => find_rust_project_root(start_path, fs),
             Self::C | Self::Cpp => find_c_project_root(start_path, fs),
             Self::Go => find_go_project_root(start_path, fs),
-            Self::Html | Self::Css => None,
+            Self::Html | Self::Css | Self::Dotenv => None,
         }
     }
 
@@ -506,8 +535,8 @@ impl Language {
             Self::Go => Some((tree_sitter_go::LANGUAGE.into(), GO_HIGHLIGHTS_QUERY)),
             Self::Html => Some((tree_sitter_html::LANGUAGE.into(), HTML_HIGHLIGHTS_QUERY)),
             Self::Css => Some((tree_sitter_css::LANGUAGE.into(), CSS_HIGHLIGHTS_QUERY)),
-            // No tree-sitter-cpp grammar is bundled yet.
-            Self::Cpp => None,
+            // C++ has no bundled grammar; Dotenv uses a built-in lightweight scanner.
+            Self::Cpp | Self::Dotenv => None,
         }
     }
 
@@ -520,6 +549,7 @@ impl Language {
             Self::Go => GO_COMMENT_AND_STRING_KINDS,
             Self::Html => HTML_COMMENT_AND_STRING_KINDS,
             Self::Css => CSS_COMMENT_AND_STRING_KINDS,
+            Self::Dotenv => &[],
         }
     }
 }
@@ -736,12 +766,15 @@ mod tests {
         }
         assert_eq!(Language::from_id("html"), Some(Language::Html));
         assert_eq!(Language::from_id("css"), Some(Language::Css));
+        assert_eq!(Language::from_id("dotenv"), Some(Language::Dotenv));
+        assert_eq!(Language::from_id("env"), Some(Language::Dotenv));
         assert_eq!(Language::from_id("python"), None);
         assert_eq!(Language::from_id(""), None);
         assert_eq!(Language::Rust.server_args(), &[] as &[&str]);
         assert_eq!(Language::Go.server_args(), &[] as &[&str]);
         assert_eq!(Language::Html.server_args(), &[] as &[&str]);
         assert_eq!(Language::Css.server_args(), &[] as &[&str]);
+        assert_eq!(Language::Dotenv.server_args(), &[] as &[&str]);
         assert_eq!(
             Language::C.server_args(),
             &["--function-arg-placeholders=0"]
@@ -753,17 +786,68 @@ mod tests {
     }
 
     #[test]
+    fn dotenv_filename_detection_and_negative_cases() {
+        for path in [
+            ".env",
+            ".ENV",
+            "config/.env",
+            ".env.local",
+            ".env.production",
+            ".env.example",
+            ".ENV.LOCAL",
+            "deploy/.env.staging",
+            "prod.env",
+            "config/staging.ENV",
+            "日本語.env",
+            ".env.日本語",
+        ] {
+            assert_eq!(
+                Language::from_path(path),
+                Some(Language::Dotenv),
+                "expected Dotenv for {path:?}"
+            );
+            assert_eq!(
+                Language::display_label_for_path(path),
+                "ENV",
+                "expected ENV label for {path:?}"
+            );
+        }
+
+        for path in [
+            ".envrc",
+            ".environment",
+            ".env.",
+            ".gitignore",
+            "env",
+            "myenv",
+            "notes.txt",
+            "foo.env.txt",
+            "日.e",
+        ] {
+            assert_ne!(
+                Language::from_path(path),
+                Some(Language::Dotenv),
+                "unexpected Dotenv detection for {path:?}"
+            );
+        }
+    }
+
+    #[test]
     fn syntax_only_languages_have_no_lsp_metadata_or_project_root() {
         let fs = MemoryFs::with_cwd("/ws");
         fs.add_file("/ws/Cargo.toml", "[package]\nname = \"ws\"\n");
         fs.add_file("/ws/index.html", "<!DOCTYPE html>\n");
         fs.add_file("/ws/page.htm", "<p>hi</p>\n");
         fs.add_file("/ws/app.css", "body { color: red; }\n");
+        fs.add_file("/ws/.env", "PORT=8080\n");
+        fs.add_file("/ws/.env.local", "DEBUG=true\n");
 
         for (lang, label, path) in [
             (Language::Html, "HTML", "/ws/index.html"),
             (Language::Html, "HTML", "/ws/page.htm"),
             (Language::Css, "CSS", "/ws/app.css"),
+            (Language::Dotenv, "ENV", "/ws/.env"),
+            (Language::Dotenv, "ENV", "/ws/.env.local"),
         ] {
             assert_eq!(Language::from_path(path), Some(lang));
             assert_eq!(lang.display_label(), label);
@@ -773,6 +857,10 @@ mod tests {
             assert_eq!(lang.server_args(), &[] as &[&str]);
             assert_eq!(lang.find_project_root(Path::new(path), &fs), None);
         }
+        assert_eq!(
+            Language::Dotenv.comment_and_string_node_kinds(),
+            &[] as &[&str]
+        );
     }
 
     #[test]
@@ -783,6 +871,7 @@ mod tests {
         assert!(Language::Html.tree_sitter_grammar().is_some());
         assert!(Language::Css.tree_sitter_grammar().is_some());
         assert!(Language::Cpp.tree_sitter_grammar().is_none());
+        assert!(Language::Dotenv.tree_sitter_grammar().is_none());
     }
 
     #[test]

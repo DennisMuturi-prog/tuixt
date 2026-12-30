@@ -2536,6 +2536,9 @@ mod tests {
             ("index.html", "<div>hi</div>\n"),
             ("page.htm", "<p>hi</p>\n"),
             ("styles.css", "body { color: red; }\n"),
+            (".env", "PORT=8080\n"),
+            (".env.local", "DEBUG=true\n"),
+            ("prod.env", "API_URL=\"https://example.com\"\n"),
         ] {
             let (_tx, rx) = mpsc::channel();
             let syntax_app = App::with_viewport(content, 80, 24, true, path.to_string(), rx);

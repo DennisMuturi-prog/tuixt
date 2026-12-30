@@ -55,7 +55,8 @@ A terminal-first text editor written from scratch in Rust, built on low-level te
 ### Syntax highlighting
 
 - Rust highlighting is powered by `tree-sitter-rust`, C highlighting by `tree-sitter-c`, Go highlighting by `tree-sitter-go`, HTML (`.html`/`.htm`) highlighting by `tree-sitter-html`, and CSS (`.css`) highlighting by `tree-sitter-css`, all with query-driven capture styles.
-- HTML and CSS are syntax-only languages (highlighted without spawning an LSP server); C++ files use `clangd` for LSP features without a bundled tree-sitter grammar.
+- `.env` files (`.env`, `.env.*`, and `*.env`) use a built-in lightweight pure-Rust windowed scanner (zero external dependencies) that highlights comments, `export`, keys, `=`, quoted and multiline strings, escapes, `${VAR}`/`$VAR` interpolations, numbers, and booleans.
+- HTML, CSS, and `.env` are syntax-only languages (highlighted without spawning an LSP server); C++ files use `clangd` for LSP features without a bundled tree-sitter grammar.
 - Highlighting is recomputed incrementally and cached per viewport/generation.
 
 ## Key reference
@@ -159,7 +160,7 @@ cargo test
 | Views | `src/view/` | `BufferView`, lazy windowed `Viewport`, wrap/no-wrap layout, shared motions, normal-mode key parser, and search input. |
 | Rendering | `src/render/` | Styled read-only text, Markdown docs, layered decorations (syntax, diagnostics, selection), direct editor viewport renderer, and shared text-view drawing. |
 | Surfaces | `src/surface/` | Floating read-only panes with navigation, search, visual selection, and yanking. |
-| Syntax | `src/syntax.rs` | `SyntaxHighlighter` encapsulating tree-sitter parsing, windowed reparsing, and highlight caching. |
+| Syntax | `src/syntax/` | `SyntaxHighlighter` encapsulating tree-sitter parsing, windowed reparsing, the built-in `.env` scanner, and highlight caching. |
 | Filesystem | `src/fs.rs` | `WorkspaceFs` seam with `RealFs` (atomic writes and symlink preservation) and `MemoryFs` test stand-in. |
 | Scheduler | `src/scheduler.rs` | Pure `EventScheduler` for redraw throttling and timed deadlines. |
 | Languages | `src/language.rs` | Language registry, server command mapping, and `WorkspaceFs`-backed project-root discovery. |

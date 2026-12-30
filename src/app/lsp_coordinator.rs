@@ -1733,6 +1733,8 @@ mod tests {
         fs.add_file("/ws/index.html", "<div>hello</div>\n");
         fs.add_file("/ws/legacy.htm", "<p>hello</p>\n");
         fs.add_file("/ws/app.css", "body { color: red; }\n");
+        fs.add_file("/ws/.env", "PORT=8080\n");
+        fs.add_file("/ws/.env.local", "DEBUG=true\n");
 
         // LspRootPolicy::resolve_root returns None for syntax-only languages
         // even when configured with an Inherited root policy.
@@ -1744,6 +1746,8 @@ mod tests {
             (Language::Html, "/ws/index.html"),
             (Language::Html, "/ws/legacy.htm"),
             (Language::Css, "/ws/app.css"),
+            (Language::Dotenv, "/ws/.env"),
+            (Language::Dotenv, "/ws/.env.local"),
         ] {
             assert_eq!(
                 inherited.resolve_root(lang, Some(Path::new(path)), &fs),
@@ -1767,7 +1771,7 @@ mod tests {
             starts_for_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             LspHandle::noop(session_id)
         });
-        for lang in [Language::Html, Language::Css] {
+        for lang in [Language::Html, Language::Css, Language::Dotenv] {
             assert!(!coord.matches_server_command(lang));
             assert_eq!(
                 coord.ensure_session(lang, None),
@@ -1788,6 +1792,8 @@ mod tests {
             (Language::Html, "/ws/index.html"),
             (Language::Html, "/ws/legacy.htm"),
             (Language::Css, "/ws/app.css"),
+            (Language::Dotenv, "/ws/.env"),
+            (Language::Dotenv, "/ws/.env.local"),
         ] {
             assert!(!coord.matches_server_command(lang));
             assert_eq!(
@@ -1828,8 +1834,13 @@ mod tests {
             coord.definition_target_root_policy(Path::new("/ws/app.css")),
             LspRootPolicy::DetectFromPath
         );
+        assert_eq!(
+            coord.definition_target_root_policy(Path::new("/ws/.env")),
+            LspRootPolicy::DetectFromPath
+        );
         assert!(!coord.matches_server_command(Language::Html));
         assert!(!coord.matches_server_command(Language::Css));
+        assert!(!coord.matches_server_command(Language::Dotenv));
         assert!(!coord.matches_server_command(Language::Rust));
     }
 }

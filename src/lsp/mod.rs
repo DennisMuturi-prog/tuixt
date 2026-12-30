@@ -947,7 +947,12 @@ fn build_initialize_params(
                 }
             }
         })),
-        Language::C | Language::Cpp | Language::Go | Language::Html | Language::Css => None,
+        Language::C
+        | Language::Cpp
+        | Language::Go
+        | Language::Html
+        | Language::Css
+        | Language::Dotenv => None,
     };
     InitializeParams {
         process_id: i32::try_from(std::process::id()).ok(),
@@ -979,7 +984,7 @@ impl StderrLogFilter {
         }
         let (raw, severity) = match self.language {
             Language::C | Language::Cpp => self.filter_clangd_line(trimmed)?,
-            Language::Rust | Language::Go | Language::Html | Language::Css => {
+            Language::Rust | Language::Go | Language::Html | Language::Css | Language::Dotenv => {
                 Self::filter_generic_line(trimmed)?
             }
         };

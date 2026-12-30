@@ -938,4 +938,75 @@ mod tests {
         assert!(!app.active_document().lsp.is_open());
         assert!(matches!(lsp_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
     }
+
+    #[test]
+    fn dotenv_files_enable_syntax_without_starting_lsp_or_disrupting_active_session() {
+        let mem = crate::fs::MemoryFs::with_cwd("/ws");
+        mem.add_file("/ws/Cargo.toml", "[package]\nname = \"ws\"\n");
+        mem.add_file("/ws/src/main.rs", "fn main() {}\n");
+        mem.add_file("/ws/.env", "PORT=8080\n");
+        mem.add_file("/ws/.env.local", "DEBUG=true\n");
+
+        let (_tx, rx) = mpsc::channel();
+        let mut app = App::new_init(80, 24, rx);
+        app.set_fs(mem);
+        let started = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(Language, u64)>::new()));
+        let started_for_starter = std::sync::Arc::clone(&started);
+        app.set_lsp_starter(move |language, _root_path, session_id| {
+            started_for_starter
+                .lock()
+                .unwrap()
+                .push((language, session_id));
+            LspHandle::noop(session_id)
+        });
+
+        // Opening `.env` and `.env.local` attaches syntax highlighting and never starts LSP.
+        for path in ["/ws/.env", "/ws/.env.local"] {
+            app.open_file_in_tab(path, OpenMode::ExistingOnly).unwrap();
+            assert!(
+                app.active_document().syntax().is_some(),
+                "expected syntax highlighter for {path}"
+            );
+            assert!(started.lock().unwrap().is_empty());
+            assert!(!app.lsp.has_session());
+        }
+
+        // Opening a Rust file starts rust-analyzer and becomes ready.
+        app.open_file_in_tab("/ws/src/main.rs", OpenMode::ExistingOnly)
+            .unwrap();
+        assert_eq!(*started.lock().unwrap(), vec![(Language::Rust, 1)]);
+        let (lsp_tx, lsp_rx) = mpsc::channel();
+        app.process_ui_event(UIEvent::Lsp(Box::new(LspEvent::Initialized {
+            session_id: 1,
+            sender: lsp_tx,
+            server_capabilities: Box::default(),
+            server_info: None,
+        })))
+        .unwrap();
+        assert!(app.lsp.is_ready());
+        let _ = lsp_rx.try_recv();
+
+        // Switching across `.env` and `.env.local` keeps rust-analyzer alive and sends no LSP messages.
+        for tab_idx in [0, 1] {
+            app.switch_tab(tab_idx);
+            assert_eq!(*started.lock().unwrap(), vec![(Language::Rust, 1)]);
+            assert!(app.lsp.is_active_session(1));
+            assert!(app.lsp.is_ready());
+            assert!(!app.active_document().lsp.is_open());
+            assert!(matches!(lsp_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+
+            app.active_document_mut().mode = Mode::Insert;
+            app.handle_key_event(KeyEvent::new(
+                KeyCode::Char('x'),
+                crossterm::event::KeyModifiers::NONE,
+            ));
+            assert!(matches!(lsp_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        }
+
+        // Switching back to Rust preserves the active session without restarting.
+        app.switch_tab(2);
+        assert_eq!(*started.lock().unwrap(), vec![(Language::Rust, 1)]);
+        assert!(app.lsp.is_active_session(1));
+        assert!(app.lsp.is_ready());
+    }
 }

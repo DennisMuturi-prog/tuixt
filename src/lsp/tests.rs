@@ -584,7 +584,7 @@ fn stderr_filter_for_other_servers_surfaces_only_errors_and_warnings() {
         ))
     );
 
-    for lang in [Language::Html, Language::Css] {
+    for lang in [Language::Html, Language::Css, Language::Dotenv] {
         let mut syntax_only_filter = StderrLogFilter::new(lang);
         assert_eq!(syntax_only_filter.filter_line("INFO idle"), None);
         assert_eq!(
@@ -854,7 +854,13 @@ fn build_client_capabilities_and_initialize_params_advertise_workspace_and_resol
             }
         }))
     );
-    for lang in [Language::C, Language::Go, Language::Html, Language::Css] {
+    for lang in [
+        Language::C,
+        Language::Go,
+        Language::Html,
+        Language::Css,
+        Language::Dotenv,
+    ] {
         assert_eq!(
             build_initialize_params(lang, Some(root_uri.clone()), "workspace".to_string())
                 .initialization_options,
@@ -1740,7 +1746,7 @@ fn parse_initialize_response_debug_impls_and_setup_failure_paths() {
 
 #[test]
 fn process_transport_connect_rejects_language_without_server_command() {
-    for lang in [Language::Html, Language::Css] {
+    for lang in [Language::Html, Language::Css, Language::Dotenv] {
         let err = ProcessTransport
             .connect(lang)
             .expect_err("syntax-only language must fail cleanly without spawning");
