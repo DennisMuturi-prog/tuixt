@@ -874,6 +874,10 @@ fn build_client_capabilities() -> ClientCapabilities {
                         "documentation".to_string(),
                         "detail".to_string(),
                         "additionalTextEdits".to_string(),
+                        "insertText".to_string(),
+                        "insertTextFormat".to_string(),
+                        "insertTextMode".to_string(),
+                        "textEdit".to_string(),
                     ])),
                     label_details_support: Some(true),
                     ..Default::default()
@@ -965,6 +969,25 @@ fn build_initialize_params(
         workspace_folders_initialize_params: WorkspaceFoldersInitializeParams { workspace_folders },
         capabilities: build_client_capabilities(),
         ..Default::default()
+    }
+}
+
+fn build_post_initialize_configuration(language: Language) -> Option<serde_json::Value> {
+    match language {
+        Language::TypeScript | Language::Tsx | Language::JavaScript | Language::Jsx => {
+            Some(serde_json::json!({
+                "completions": {
+                    "completeFunctionCalls": true
+                }
+            }))
+        }
+        Language::Rust
+        | Language::C
+        | Language::Cpp
+        | Language::Go
+        | Language::Html
+        | Language::Css
+        | Language::Dotenv => None,
     }
 }
 
@@ -1223,6 +1246,23 @@ impl<W: Write, R: Read> UninitializedLspWire<W, R> {
                                 });
                                 setup_failed_sent = true;
                                 break;
+                            }
+                            if let Some(settings) = build_post_initialize_configuration(language) {
+                                let config_notification = Notification {
+                                    method: "workspace/didChangeConfiguration".to_string(),
+                                    params: serde_json::json!({ "settings": settings }),
+                                };
+                                if let Err(err) = write_and_flush(
+                                    &mut self.writer,
+                                    &Message::Notification(config_notification),
+                                ) {
+                                    sink(LspEvent::SetupFailed {
+                                        session_id: lifecycle.session_id,
+                                        message: err.to_string(),
+                                    });
+                                    setup_failed_sent = true;
+                                    break;
+                                }
                             }
                             init_result = Some(parsed);
                             break;

@@ -6415,3 +6415,101 @@ fn remove_unused_imports_preserves_diagnostics_jumplist_and_multiline_replacemen
         0
     );
 }
+
+#[test]
+fn js_ts_resolved_function_completions_insert_parens_and_position_cursor() {
+    use gen_lsp_types::InsertTextFormat;
+
+    for (file_path, prefix, label, resolved_snippet, expected_line, expected_cursor_col) in [
+        // 0-arg function: cursor lands after `)`.
+        (
+            "/ws/src/app.ts",
+            "res",
+            "resetAll",
+            "resetAll()$0",
+            "resetAll()\n",
+            "resetAll()".len(),
+        ),
+        // 1-arg function in .js: cursor lands inside `()`.
+        (
+            "/ws/src/util.js",
+            "gre",
+            "greet",
+            "greet(${1:name})$0",
+            "greet()\n",
+            "greet(".len(),
+        ),
+        // Multi-arg function in .tsx: collapses empty placeholders to `()` with cursor inside.
+        (
+            "/ws/resources/pages/Home.tsx",
+            "ren",
+            "renderCard",
+            "renderCard(${1:title}, ${2:count})$0",
+            "renderCard()\n",
+            "renderCard(".len(),
+        ),
+        // Multi-arg function in .jsx: collapses empty placeholders to `()` with cursor inside.
+        (
+            "/ws/resources/pages/Card.jsx",
+            "jsx",
+            "jsxFn",
+            "jsxFn(${1:label}, ${2:active})$0",
+            "jsxFn()\n",
+            "jsxFn(".len(),
+        ),
+    ] {
+        let initial = format!("{prefix}\n");
+        let (_ui_tx, ui_rx) = mpsc::channel();
+        let (lsp_tx, lsp_rx) = mpsc::channel();
+        let mut app = App::with_viewport(&initial, 80, 24, false, file_path.to_string(), ui_rx);
+        app.active_document_mut().compute_line_starts_with_no_wrap();
+        app.active_viewport_mut().set_cursor_index(prefix.len());
+        app.active_document_mut().mode = Mode::Insert;
+        app.lsp.attach_channel_for_test(lsp_tx);
+        app.lsp.set_capabilities_for_test(ServerCapabilities {
+            completion_provider: Some(gen_lsp_types::CompletionOptions {
+                resolve_provider: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        app.active_document_mut().lsp.mark_opened();
+
+        // Simulate initial completion list from typescript-language-server (insertText not yet attached).
+        app.active_document_mut()
+            .completion
+            .open_for_test(vec![CompletionItem {
+                label: label.to_string(),
+                kind: Some(CompletionItemKind::Function),
+                insert_text_format: Some(InsertTextFormat::Snippet),
+                ..Default::default()
+            }]);
+        app.request_resolve_selected_completion();
+        assert!(
+            matches!(
+                lsp_rx.try_recv().ok(),
+                Some(ToLspMessage::Request { ref method, .. }) if method == "completionItem/resolve"
+            ),
+            "expected completionItem/resolve for {file_path}"
+        );
+
+        // Simulate resolved response from typescript-language-server with completeFunctionCalls: true.
+        app.handle_lsp_completion_item_resolved(CompletionItem {
+            label: label.to_string(),
+            kind: Some(CompletionItemKind::Function),
+            insert_text: Some(resolved_snippet.to_string()),
+            insert_text_format: Some(InsertTextFormat::Snippet),
+            ..Default::default()
+        });
+
+        app.accept_selected_completion();
+        let mut text = String::new();
+        app.active_document().tree().get_text(&mut text);
+        assert_eq!(text, expected_line, "buffer text mismatch for {file_path}");
+        assert_eq!(
+            app.active_viewport().cursor_index(),
+            expected_cursor_col,
+            "cursor position mismatch for {file_path}"
+        );
+    }
+}

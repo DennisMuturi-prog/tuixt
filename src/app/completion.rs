@@ -569,6 +569,22 @@ impl CompletionSession {
             item.additional_text_edits = resolved.additional_text_edits;
             changed = true;
         }
+        if resolved.insert_text.is_some() {
+            item.insert_text = resolved.insert_text;
+            changed = true;
+        }
+        if resolved.insert_text_format.is_some() {
+            item.insert_text_format = resolved.insert_text_format;
+            changed = true;
+        }
+        if resolved.insert_text_mode.is_some() {
+            item.insert_text_mode = resolved.insert_text_mode;
+            changed = true;
+        }
+        if resolved.text_edit.is_some() {
+            item.text_edit = resolved.text_edit;
+            changed = true;
+        }
         list.resolved_indices.insert(item_idx);
         changed
     }
@@ -1460,6 +1476,26 @@ impl SnippetCursor {
             .or(self.final_stop)
             .unwrap_or(fallback_end)
     }
+
+    fn clamp_from(&mut self, min_offset: usize) {
+        if let Some((_, offset)) = &mut self.first_positive
+            && *offset > min_offset
+        {
+            *offset = min_offset;
+        }
+        if let Some(offset) = &mut self.final_stop
+            && *offset > min_offset
+        {
+            *offset = min_offset;
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ParenGroup {
+    content_start: usize,
+    had_tabstop: bool,
+    only_separators: bool,
 }
 
 struct SnippetParser<'a> {
@@ -1467,6 +1503,7 @@ struct SnippetParser<'a> {
     pos: usize,
     out: String,
     cursor: SnippetCursor,
+    paren_groups: Vec<ParenGroup>,
 }
 
 impl<'a> SnippetParser<'a> {
@@ -1476,6 +1513,49 @@ impl<'a> SnippetParser<'a> {
             pos: 0,
             out: String::with_capacity(src.len()),
             cursor: SnippetCursor::default(),
+            paren_groups: Vec::new(),
+        }
+    }
+
+    fn record_tabstop(&mut self, index: u32) {
+        self.cursor.record(index, self.out.len());
+        if let Some(group) = self.paren_groups.last_mut() {
+            group.had_tabstop = true;
+        }
+    }
+
+    fn push_char(&mut self, ch: char) {
+        match ch {
+            '(' => {
+                if let Some(outer) = self.paren_groups.last_mut() {
+                    outer.only_separators = false;
+                }
+                self.out.push('(');
+                self.paren_groups.push(ParenGroup {
+                    content_start: self.out.len(),
+                    had_tabstop: false,
+                    only_separators: true,
+                });
+            }
+            ')' => {
+                if let Some(group) = self.paren_groups.pop()
+                    && group.had_tabstop
+                    && group.only_separators
+                    && self.out.len() > group.content_start
+                {
+                    self.out.truncate(group.content_start);
+                    self.cursor.clamp_from(group.content_start);
+                }
+                self.out.push(')');
+            }
+            _ => {
+                if !(ch == ',' || ch.is_ascii_whitespace())
+                    && let Some(group) = self.paren_groups.last_mut()
+                {
+                    group.only_separators = false;
+                }
+                self.out.push(ch);
+            }
         }
     }
 
@@ -1567,6 +1647,7 @@ impl<'a> SnippetParser<'a> {
         let saved_pos = self.pos;
         let saved_out_len = self.out.len();
         let saved_cursor = self.cursor;
+        let saved_paren_groups = self.paren_groups.clone();
 
         if self.bump() != Some('$') {
             return false;
@@ -1574,7 +1655,7 @@ impl<'a> SnippetParser<'a> {
 
         if let Some(index) = self.parse_digits() {
             if emit {
-                self.cursor.record(index, self.out.len());
+                self.record_tabstop(index);
             }
             return true;
         }
@@ -1599,7 +1680,7 @@ impl<'a> SnippetParser<'a> {
                 };
                 if matched {
                     if emit {
-                        self.cursor.record(index, self.out.len());
+                        self.record_tabstop(index);
                     }
                     return true;
                 }
@@ -1630,6 +1711,7 @@ impl<'a> SnippetParser<'a> {
         self.pos = saved_pos;
         self.out.truncate(saved_out_len);
         self.cursor = saved_cursor;
+        self.paren_groups = saved_paren_groups;
         false
     }
 
@@ -1646,22 +1728,22 @@ impl<'a> SnippetParser<'a> {
                 {
                     self.bump();
                     if emit {
-                        self.out.push(next);
+                        self.push_char(next);
                     }
                 } else if emit {
-                    self.out.push('\\');
+                    self.push_char('\\');
                 }
             } else if ch == '$' {
                 if !self.try_parse_dollar(emit) {
                     self.bump();
                     if emit {
-                        self.out.push('$');
+                        self.push_char('$');
                     }
                 }
             } else {
                 self.bump();
                 if emit {
-                    self.out.push(ch);
+                    self.push_char(ch);
                 }
             }
         }
@@ -2504,6 +2586,81 @@ mod tests {
                 cursor_offset: "foo(".len(),
             }
         );
+        // Multi-argument function snippets (as emitted by typescript-language-server)
+        // collapse empty comma-separated placeholder lists into `()` with cursor inside.
+        assert_eq!(
+            expand_lsp_snippet("renderCard(${1:title}, ${2:count})$0"),
+            ExpandedSnippet {
+                text: "renderCard()".to_string(),
+                cursor_offset: "renderCard(".len(),
+            }
+        );
+        assert_eq!(
+            expand_lsp_snippet("threeArgs(${1:a}, ${2:b}, ${3:c})$0"),
+            ExpandedSnippet {
+                text: "threeArgs()".to_string(),
+                cursor_offset: "threeArgs(".len(),
+            }
+        );
+        assert_eq!(
+            expand_lsp_snippet("optArgs(${1:a}, ${2:b}$3)$0"),
+            ExpandedSnippet {
+                text: "optArgs()".to_string(),
+                cursor_offset: "optArgs(".len(),
+            }
+        );
+        // Non-empty literal arguments inside `()` are preserved.
+        assert_eq!(
+            expand_lsp_snippet("call(fixed, ${1:arg})$0"),
+            ExpandedSnippet {
+                text: "call(fixed, )".to_string(),
+                cursor_offset: "call(fixed, ".len(),
+            }
+        );
+    }
+
+    #[test]
+    fn on_item_resolved_merges_resolved_snippet_insert_text_and_text_edit() {
+        use gen_lsp_types::{
+            CompletionItemTextEdit, InsertTextFormat, InsertTextMode, Position as LspPosition,
+            Range as LspRange, TextEdit,
+        };
+
+        let mut session = CompletionSession::new();
+        session.open_for_test(vec![CompletionItem {
+            label: "renderCard".to_string(),
+            kind: Some(CompletionItemKind::Function),
+            insert_text_format: Some(InsertTextFormat::Snippet),
+            ..Default::default()
+        }]);
+        assert!(matches!(
+            session.plan_resolve_selected(),
+            CompletionResolvePlan::Request { item_idx: 0, .. }
+        ));
+        session.begin_resolve(0);
+
+        let edit = CompletionItemTextEdit::TextEdit(TextEdit::new(
+            LspRange::new(LspPosition::new(0, 0), LspPosition::new(0, 6)),
+            "renderCard(${1:title}, ${2:count})$0".to_string(),
+        ));
+        let changed = session.on_item_resolved(CompletionItem {
+            label: "renderCard".to_string(),
+            insert_text: Some("renderCard(${1:title}, ${2:count})$0".to_string()),
+            insert_text_format: Some(InsertTextFormat::Snippet),
+            insert_text_mode: Some(InsertTextMode::AsIs),
+            text_edit: Some(edit.clone()),
+            ..Default::default()
+        });
+        assert!(changed);
+
+        let accepted = session.accept_selected().item.expect("selected item");
+        assert_eq!(
+            accepted.insert_text.as_deref(),
+            Some("renderCard(${1:title}, ${2:count})$0")
+        );
+        assert_eq!(accepted.insert_text_format, Some(InsertTextFormat::Snippet));
+        assert_eq!(accepted.insert_text_mode, Some(InsertTextMode::AsIs));
+        assert_eq!(accepted.text_edit, Some(edit));
     }
 
     #[test]

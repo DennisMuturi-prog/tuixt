@@ -867,6 +867,10 @@ fn build_client_capabilities_and_initialize_params_advertise_workspace_and_resol
     assert!(resolve_props.iter().any(|p| p == "additionalTextEdits"));
     assert!(resolve_props.iter().any(|p| p == "documentation"));
     assert!(resolve_props.iter().any(|p| p == "detail"));
+    assert!(resolve_props.iter().any(|p| p == "insertText"));
+    assert!(resolve_props.iter().any(|p| p == "insertTextFormat"));
+    assert!(resolve_props.iter().any(|p| p == "insertTextMode"));
+    assert!(resolve_props.iter().any(|p| p == "textEdit"));
 
     let root_uri = Uri::from("file:///tmp/workspace");
     let params = build_initialize_params(
@@ -1789,5 +1793,79 @@ fn process_transport_connect_rejects_language_without_server_command() {
             err.contains("no LSP server"),
             "expected descriptive error message for {lang:?}, got: {err:?}"
         );
+    }
+}
+
+#[test]
+fn js_ts_handshake_sends_did_change_configuration_enabling_complete_function_calls() {
+    for lang in [
+        Language::TypeScript,
+        Language::Tsx,
+        Language::JavaScript,
+        Language::Jsx,
+    ] {
+        let (client_to_server_w, client_to_server_r) = in_memory_pipe();
+        let (server_to_client_w, server_to_client_r) = in_memory_pipe();
+        let transport = InMemoryTransport::new(client_to_server_w, server_to_client_r);
+
+        let (events_tx, events_rx) = mpsc::channel();
+        let handle = start_lsp_with_transport(
+            1,
+            lang,
+            Some(Uri::from("file:///tmp/web")),
+            "web",
+            transport,
+            move |ev| {
+                let _ = events_tx.send(ev);
+            },
+        );
+
+        let mut server_reader = BufReader::new(client_to_server_r);
+        let mut server_writer = BufWriter::new(server_to_client_w);
+
+        let init_req = match Message::read(&mut server_reader).unwrap().unwrap() {
+            Message::Request(req) => req,
+            other => panic!("expected initialize request for {lang:?}, got {other:?}"),
+        };
+        assert_eq!(init_req.method, "initialize");
+
+        let init_resp = Response::new_ok(
+            init_req.id,
+            serde_json::to_value(InitializeResult::default()).unwrap(),
+        );
+        write_and_flush(&mut server_writer, &Message::Response(init_resp)).unwrap();
+
+        let initialized = match Message::read(&mut server_reader).unwrap().unwrap() {
+            Message::Notification(n) => n,
+            other => panic!("expected initialized notification for {lang:?}, got {other:?}"),
+        };
+        assert_eq!(initialized.method, "initialized");
+
+        let config_notif = match Message::read(&mut server_reader).unwrap().unwrap() {
+            Message::Notification(n) => n,
+            other => panic!(
+                "expected workspace/didChangeConfiguration notification for {lang:?}, got {other:?}"
+            ),
+        };
+        assert_eq!(config_notif.method, "workspace/didChangeConfiguration");
+        assert_eq!(
+            config_notif.params,
+            json!({
+                "settings": {
+                    "completions": {
+                        "completeFunctionCalls": true
+                    }
+                }
+            }),
+            "unexpected config payload for {lang:?}"
+        );
+
+        let init_ev = events_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("expected Initialized event");
+        assert!(matches!(init_ev, LspEvent::Initialized { .. }));
+
+        drop(server_writer);
+        handle.shutdown();
     }
 }
