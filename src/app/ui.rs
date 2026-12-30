@@ -1586,12 +1586,8 @@ impl App {
             if !spans.is_empty() {
                 spans.push(Span::raw(" | "));
             }
-            let color = match diag.severity.unwrap_or(DiagnosticSeverity::Error) {
-                DiagnosticSeverity::Error => theme::RED,
-                DiagnosticSeverity::Warning => theme::YELLOW,
-                DiagnosticSeverity::Information => theme::CYAN,
-                DiagnosticSeverity::Hint | DiagnosticSeverity::Custom(_) => theme::TEXT_MUTED,
-            };
+            let color =
+                diagnostics::severity_color(diag.severity.unwrap_or(DiagnosticSeverity::Error));
             let msg_text = diagnostics::message_text(diag);
             let single_line_msg = Self::sanitize_single_line(msg_text);
             spans.push(Span::styled(single_line_msg, Style::default().fg(color)));
@@ -2660,5 +2656,63 @@ mod tests {
             !footer.contains("LSP starting..."),
             "stopped/failed LSP session must not revert to 'LSP starting...', got: {footer:?}"
         );
+    }
+
+    #[test]
+    fn hint_and_warning_diagnostics_render_with_teal_and_yellow_colors() {
+        let mut app = ui_test_app("const unused = 1;\nconst warn = 2;\n", 80, 12);
+        app.active_document_mut().diagnostics.replace(vec![
+            Diagnostic {
+                range: LspRange::new(LspPosition::new(0, 6), LspPosition::new(0, 12)),
+                severity: Some(DiagnosticSeverity::Hint),
+                message: gen_lsp_types::Message::String(
+                    "'unused' is declared but its value is never read.".to_string(),
+                ),
+                ..Default::default()
+            },
+            Diagnostic {
+                range: LspRange::new(LspPosition::new(1, 6), LspPosition::new(1, 10)),
+                severity: Some(DiagnosticSeverity::Warning),
+                message: gen_lsp_types::Message::String("warning diagnostic".to_string()),
+                ..Default::default()
+            },
+        ]);
+
+        // Cursor on line 0 (Hint): footer span uses theme::TEAL.
+        let hint_footer = app.build_logs_footer();
+        let hint_span = hint_footer
+            .spans
+            .iter()
+            .find(|s| s.content.contains("never read"))
+            .expect("hint diagnostic message should appear in footer");
+        assert_eq!(hint_span.style.fg, Some(theme::TEAL));
+
+        // Rendered gutter and underline colors use TEAL on line 0 and YELLOW on line 1.
+        let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let buf = terminal.backend().buffer();
+        let (gutter_rect, text_rect) = app.rendered_editor_rects(buf.area);
+        assert_eq!(buf[(gutter_rect.x, gutter_rect.y)].fg, theme::TEAL);
+        assert_eq!(buf[(gutter_rect.x, gutter_rect.y + 1)].fg, theme::YELLOW);
+        assert_eq!(
+            buf[(text_rect.x + 6, text_rect.y)].underline_color,
+            theme::TEAL
+        );
+        assert_eq!(
+            buf[(text_rect.x + 6, text_rect.y + 1)].underline_color,
+            theme::YELLOW
+        );
+
+        // Move cursor to line 1 (Warning): footer span uses theme::YELLOW.
+        let cursor_mode = app.active_document().cursor_mode();
+        let (viewport, tree) = app.active_document_mut().viewport_and_tree_mut();
+        viewport.move_down(tree, cursor_mode);
+        let warn_footer = app.build_logs_footer();
+        let warn_span = warn_footer
+            .spans
+            .iter()
+            .find(|s| s.content.contains("warning diagnostic"))
+            .expect("warning diagnostic message should appear in footer");
+        assert_eq!(warn_span.style.fg, Some(theme::YELLOW));
     }
 }

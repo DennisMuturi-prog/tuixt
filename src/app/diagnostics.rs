@@ -49,7 +49,8 @@ pub(super) fn severity_color(severity: DiagnosticSeverity) -> Color {
         DiagnosticSeverity::Error => theme::RED,
         DiagnosticSeverity::Warning => theme::YELLOW,
         DiagnosticSeverity::Information => theme::CYAN,
-        DiagnosticSeverity::Hint | DiagnosticSeverity::Custom(_) => theme::TEXT_MUTED,
+        DiagnosticSeverity::Hint => theme::TEAL,
+        DiagnosticSeverity::Custom(_) => theme::TEXT_MUTED,
     }
 }
 
@@ -1038,6 +1039,18 @@ mod tests {
         assert_eq!(store.counts(), (0, 0));
         assert!(store.on_external_check_finished());
         assert_eq!(store.counts(), (1, 0));
+    }
+
+    #[test]
+    fn severity_color_maps_standard_severities_to_distinct_theme_colors() {
+        assert_eq!(severity_color(DiagnosticSeverity::Error), theme::RED);
+        assert_eq!(severity_color(DiagnosticSeverity::Warning), theme::YELLOW);
+        assert_eq!(severity_color(DiagnosticSeverity::Information), theme::CYAN);
+        assert_eq!(severity_color(DiagnosticSeverity::Hint), theme::TEAL);
+        assert_eq!(
+            severity_color(DiagnosticSeverity::Custom(99)),
+            theme::TEXT_MUTED
+        );
     }
 
     #[test]
