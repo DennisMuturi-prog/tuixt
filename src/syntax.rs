@@ -42,6 +42,21 @@ pub struct SyntaxEdit {
     pub new_end_position: Point,
 }
 
+impl SyntaxEdit {
+    /// Returns the inverse edit, swapping pre-edit and post-edit endpoints.
+    #[must_use]
+    pub const fn inverted(self) -> Self {
+        Self {
+            start_byte: self.start_byte,
+            old_end_byte: self.new_end_byte,
+            new_end_byte: self.old_end_byte,
+            start_position: self.start_position,
+            old_end_position: self.new_end_position,
+            new_end_position: self.old_end_position,
+        }
+    }
+}
+
 impl From<SyntaxEdit> for InputEdit {
     fn from(edit: SyntaxEdit) -> Self {
         Self {
@@ -754,5 +769,74 @@ mod tests {
         let go_second = SyntaxHighlighter::new(Language::Go, "package b\n").unwrap();
         assert!(std::ptr::eq(go_first.highlights, go_second.highlights));
         assert!(SyntaxHighlighter::new(Language::Cpp, "int main() {}\n").is_none());
+    }
+
+    #[test]
+    fn syntax_edit_inverted_swaps_endpoints_and_round_trips() {
+        let insert = SyntaxEdit {
+            start_byte: 4,
+            old_end_byte: 4,
+            new_end_byte: 10,
+            start_position: Point::new(1, 2),
+            old_end_position: Point::new(1, 2),
+            new_end_position: Point::new(1, 8),
+        };
+        let insert_inv = insert.inverted();
+        assert_eq!(
+            insert_inv,
+            SyntaxEdit {
+                start_byte: 4,
+                old_end_byte: 10,
+                new_end_byte: 4,
+                start_position: Point::new(1, 2),
+                old_end_position: Point::new(1, 8),
+                new_end_position: Point::new(1, 2),
+            }
+        );
+        assert_eq!(insert_inv.inverted(), insert);
+
+        let delete = SyntaxEdit {
+            start_byte: 12,
+            old_end_byte: 25,
+            new_end_byte: 12,
+            start_position: Point::new(2, 0),
+            old_end_position: Point::new(3, 5),
+            new_end_position: Point::new(2, 0),
+        };
+        let delete_inv = delete.inverted();
+        assert_eq!(
+            delete_inv,
+            SyntaxEdit {
+                start_byte: 12,
+                old_end_byte: 12,
+                new_end_byte: 25,
+                start_position: Point::new(2, 0),
+                old_end_position: Point::new(2, 0),
+                new_end_position: Point::new(3, 5),
+            }
+        );
+        assert_eq!(delete_inv.inverted(), delete);
+
+        let multiline_replace = SyntaxEdit {
+            start_byte: 7,
+            old_end_byte: 30,
+            new_end_byte: 52,
+            start_position: Point::new(1, 3),
+            old_end_position: Point::new(3, 1),
+            new_end_position: Point::new(5, 9),
+        };
+        let replace_inv = multiline_replace.inverted();
+        assert_eq!(
+            replace_inv,
+            SyntaxEdit {
+                start_byte: 7,
+                old_end_byte: 52,
+                new_end_byte: 30,
+                start_position: Point::new(1, 3),
+                old_end_position: Point::new(5, 9),
+                new_end_position: Point::new(3, 1),
+            }
+        );
+        assert_eq!(replace_inv.inverted(), multiline_replace);
     }
 }

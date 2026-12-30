@@ -198,40 +198,46 @@ pub(in crate::app) fn byte_offset_to_lsp_position(
     lsp_position_on_line(tree, line, line_start, clamped)
 }
 
+/// Computes the pre-transition UTF-16 LSP range covered by `edit.start_byte..edit.old_end_byte`.
+///
+/// Returns `None` if `edit`'s pre-transition byte span is inverted or out of bounds.
 #[must_use]
 pub(super) fn pre_transition_lsp_range(
     tree: &PieceTree,
-    start_byte: usize,
-    old_end_byte: usize,
+    edit: SyntaxEdit,
 ) -> Option<(LspPosition, LspPosition)> {
     let len = tree.get_tree_len();
-    if start_byte > old_end_byte || old_end_byte > len {
+    if edit.start_byte > edit.old_end_byte || edit.old_end_byte > len {
         return None;
     }
-    let start = byte_offset_to_lsp_position(tree, start_byte);
-    if start_byte == old_end_byte {
+    let start = byte_offset_to_lsp_position(tree, edit.start_byte);
+    if edit.start_byte == edit.old_end_byte {
         return Some((start, start));
     }
-    Some((start, byte_offset_to_lsp_position(tree, old_end_byte)))
+    Some((start, byte_offset_to_lsp_position(tree, edit.old_end_byte)))
 }
 
+/// Extracts an incremental LSP delta from `tree` after applying `edit`, pairing
+/// `pre_range` with the post-transition text in `edit.start_byte..edit.new_end_byte`.
+///
+/// Returns `None` if `edit`'s post-transition byte span is inverted or out of bounds.
 #[must_use]
-pub(super) fn finish_transition_lsp_delta(
+pub(super) fn post_transition_lsp_delta(
     tree: &PieceTree,
-    pre_range: Option<(LspPosition, LspPosition)>,
-    start_byte: usize,
-    new_end_byte: usize,
-) -> DocumentEditDelta {
-    let Some((start, end)) = pre_range else {
-        return DocumentEditDelta::Full;
-    };
+    (start, end): (LspPosition, LspPosition),
+    edit: SyntaxEdit,
+) -> Option<DocumentEditDelta> {
     let len = tree.get_tree_len();
-    if start_byte > new_end_byte || new_end_byte > len {
-        return DocumentEditDelta::Full;
+    if edit.start_byte > edit.new_end_byte || edit.new_end_byte > len {
+        return None;
     }
-    let mut text = String::with_capacity(new_end_byte - start_byte);
-    if new_end_byte > start_byte {
-        tree.get_sub_text(&mut text, start_byte, new_end_byte - start_byte);
+    let mut text = String::with_capacity(edit.new_end_byte - edit.start_byte);
+    if edit.new_end_byte > edit.start_byte {
+        tree.get_sub_text(
+            &mut text,
+            edit.start_byte,
+            edit.new_end_byte - edit.start_byte,
+        );
     }
-    DocumentEditDelta::Incremental { start, end, text }
+    Some(DocumentEditDelta::Incremental { start, end, text })
 }

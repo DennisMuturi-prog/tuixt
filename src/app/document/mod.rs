@@ -33,9 +33,24 @@ pub(super) use lsp::DocumentLspState;
 pub(super) use lsp::file_path_to_uri;
 
 use edits::{
-    byte_offset_to_ts_point, finish_transition_lsp_delta, lsp_position_on_line,
+    byte_offset_to_ts_point, lsp_position_on_line, post_transition_lsp_delta,
     pre_transition_lsp_range,
 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HistoryDirection {
+    Undo,
+    Redo,
+}
+
+impl HistoryDirection {
+    const fn opposite(self) -> Self {
+        match self {
+            Self::Undo => Self::Redo,
+            Self::Redo => Self::Undo,
+        }
+    }
+}
 
 struct UndoRedoState {
     top_visible_line: TopVisibleLine,
@@ -242,18 +257,45 @@ impl EditorDocument {
         }
     }
 
-    fn push_undo_state(&mut self, state: UndoRedoState) {
-        if self.undo_states.len() >= MAX_UNDO_HISTORY {
-            self.undo_states.pop_front();
+    fn push_history(&mut self, direction: HistoryDirection, state: UndoRedoState) {
+        let stack = match direction {
+            HistoryDirection::Undo => &mut self.undo_states,
+            HistoryDirection::Redo => &mut self.redo_states,
+        };
+        if stack.len() >= MAX_UNDO_HISTORY {
+            stack.pop_front();
         }
-        self.undo_states.push_back(state);
+        stack.push_back(state);
     }
 
-    fn push_redo_state(&mut self, state: UndoRedoState) {
-        if self.redo_states.len() >= MAX_UNDO_HISTORY {
-            self.redo_states.pop_front();
+    /// Runs `mutate` against the document buffer and, when LSP is open and
+    /// `mutate` reports a committed change, captures the [`DocumentEditDelta`]
+    /// for `edit`.
+    ///
+    /// `edit` must be oriented in the direction of the transition:
+    /// `start_byte..old_end_byte` describes the pre-transition span and
+    /// `start_byte..new_end_byte` describes the post-transition span.
+    fn capture_lsp_transition(
+        &mut self,
+        edit: SyntaxEdit,
+        mutate: impl FnOnce(&mut Buffer<Editable>) -> bool,
+    ) -> (bool, Option<DocumentEditDelta>) {
+        if !self.lsp.is_open() {
+            return (mutate(&mut self.buffer), None);
         }
-        self.redo_states.push_back(state);
+        let pre_len = self.buffer.tree().get_tree_len();
+        let pre_range = pre_transition_lsp_range(self.buffer.tree(), edit);
+        if !mutate(&mut self.buffer) {
+            return (false, None);
+        }
+        let delta =
+            pre_range.and_then(|range| post_transition_lsp_delta(self.buffer.tree(), range, edit));
+        debug_assert!(
+            delta.is_some(),
+            "LSP transition coordinates out of bounds: edit={edit:?}, pre_len={pre_len}, post_len={}",
+            self.buffer.tree().get_tree_len(),
+        );
+        (true, Some(delta.unwrap_or(DocumentEditDelta::Full)))
     }
 
     fn reparse_syntax(&mut self, edit: SyntaxEdit) {
@@ -362,7 +404,7 @@ impl EditorDocument {
         self.reparse_syntax(edit);
         let line_edits = LineEdits::Single(LineEdit::from_syntax_edit(edit));
         snapshot.removed_diagnostics = self.apply_diagnostics_line_edits(&line_edits);
-        self.push_undo_state(snapshot);
+        self.push_history(HistoryDirection::Undo, snapshot);
         Some(DocumentMutation {
             lsp_delta: lsp_opened.then(|| DocumentEditDelta::Incremental {
                 start: start_pos,
@@ -428,7 +470,7 @@ impl EditorDocument {
         self.reparse_syntax(edit);
         let line_edits = LineEdits::Single(LineEdit::from_syntax_edit(edit));
         snapshot.removed_diagnostics = self.apply_diagnostics_line_edits(&line_edits);
-        self.push_undo_state(snapshot);
+        self.push_history(HistoryDirection::Undo, snapshot);
         Some(DocumentMutation {
             lsp_delta: lsp_opened.then(|| DocumentEditDelta::Incremental {
                 start: start_pos,
@@ -639,120 +681,74 @@ impl EditorDocument {
             unreachable!("just constructed LineEdits::Batch");
         };
         snapshot.batch_line_edits.clone_from(&batch_line_edits);
-        self.push_undo_state(snapshot);
+        self.push_history(HistoryDirection::Undo, snapshot);
         ApplyByteEditsResult::Applied(batch_line_edits)
+    }
+
+    fn apply_history_step(&mut self, direction: HistoryDirection) -> Option<DocumentMutation> {
+        let entry = match direction {
+            HistoryDirection::Undo => self.undo_states.pop_back()?,
+            HistoryDirection::Redo => self.redo_states.pop_back()?,
+        };
+        let mut opposite_snapshot = self.snapshot(entry.edit);
+        let applied_edit = match direction {
+            HistoryDirection::Undo => entry.edit.inverted(),
+            HistoryDirection::Redo => entry.edit,
+        };
+        let (stepped, lsp_delta) =
+            self.capture_lsp_transition(applied_edit, |buffer| match direction {
+                HistoryDirection::Undo => buffer.undo(),
+                HistoryDirection::Redo => buffer.redo(),
+            });
+        debug_assert!(
+            stepped,
+            "history lockstep violated on {direction:?}: metadata stack had an entry but buffer history could not step"
+        );
+        if !stepped {
+            return None;
+        }
+        self.viewport.restore_top_and_cursor(
+            self.buffer.tree(),
+            entry.top_visible_line,
+            entry.index,
+        );
+        self.reparse_syntax(applied_edit);
+        let line_edits = if entry.batch_line_edits.is_empty() {
+            LineEdits::Single(LineEdit::from_syntax_edit(applied_edit))
+        } else {
+            match direction {
+                HistoryDirection::Undo => LineEdits::Batch(
+                    entry
+                        .batch_line_edits
+                        .iter()
+                        .rev()
+                        .map(|e| e.inverted())
+                        .collect(),
+                ),
+                HistoryDirection::Redo => LineEdits::Batch(entry.batch_line_edits.clone()),
+            }
+        };
+        let opposite_removed = self.apply_diagnostics_line_edits(&line_edits);
+        self.diagnostics.restore(entry.removed_diagnostics);
+        opposite_snapshot.removed_diagnostics = opposite_removed;
+        opposite_snapshot.batch_line_edits = entry.batch_line_edits;
+        self.push_history(direction.opposite(), opposite_snapshot);
+        Some(DocumentMutation {
+            lsp_delta,
+            line_edits,
+        })
     }
 
     /// Reverts the most recent edit, keeping undo/redo metadata, viewport,
     /// syntax tree, and diagnostics in lockstep.
     pub(super) fn undo(&mut self) -> Option<DocumentMutation> {
-        let previous = self.undo_states.pop_back()?;
-        let mut redo_snapshot = self.snapshot(previous.edit);
-        let lsp_opened = self.lsp.is_open();
-        let pre_range = lsp_opened
-            .then(|| {
-                pre_transition_lsp_range(
-                    self.buffer.tree(),
-                    previous.edit.start_byte,
-                    previous.edit.new_end_byte,
-                )
-            })
-            .flatten();
-        let undone = self.buffer.undo();
-        if !undone {
-            // Preserve dirty state if UI undo history ever outlived tree history.
-            self.buffer.mark_dirty();
-        }
-        let lsp_delta = lsp_opened.then(|| {
-            finish_transition_lsp_delta(
-                self.buffer.tree(),
-                undone.then_some(pre_range).flatten(),
-                previous.edit.start_byte,
-                previous.edit.old_end_byte,
-            )
-        });
-        self.viewport.restore_top_and_cursor(
-            self.buffer.tree(),
-            previous.top_visible_line,
-            previous.index,
-        );
-        let inverse_edit = SyntaxEdit {
-            start_byte: previous.edit.start_byte,
-            old_end_byte: previous.edit.new_end_byte,
-            new_end_byte: previous.edit.old_end_byte,
-            start_position: previous.edit.start_position,
-            old_end_position: previous.edit.new_end_position,
-            new_end_position: previous.edit.old_end_position,
-        };
-        self.reparse_syntax(inverse_edit);
-        let line_edits = if previous.batch_line_edits.is_empty() {
-            LineEdits::Single(LineEdit::from_syntax_edit(inverse_edit))
-        } else {
-            LineEdits::Batch(
-                previous
-                    .batch_line_edits
-                    .iter()
-                    .rev()
-                    .map(|e| e.inverted())
-                    .collect(),
-            )
-        };
-        let redo_removed = self.apply_diagnostics_line_edits(&line_edits);
-        self.diagnostics.restore(previous.removed_diagnostics);
-        redo_snapshot.removed_diagnostics = redo_removed;
-        redo_snapshot.batch_line_edits = previous.batch_line_edits;
-        self.push_redo_state(redo_snapshot);
-        Some(DocumentMutation {
-            lsp_delta,
-            line_edits,
-        })
+        self.apply_history_step(HistoryDirection::Undo)
     }
 
     /// Reapplies the most recently undone edit, keeping undo/redo metadata,
     /// viewport, syntax tree, and diagnostics in lockstep.
     pub(super) fn redo(&mut self) -> Option<DocumentMutation> {
-        let next = self.redo_states.pop_back()?;
-        let mut undo_snapshot = self.snapshot(next.edit);
-        let lsp_opened = self.lsp.is_open();
-        let pre_range = lsp_opened
-            .then(|| {
-                pre_transition_lsp_range(
-                    self.buffer.tree(),
-                    next.edit.start_byte,
-                    next.edit.old_end_byte,
-                )
-            })
-            .flatten();
-        let redone = self.buffer.redo();
-        if !redone {
-            // Preserve dirty state if UI redo history ever outlived tree history.
-            self.buffer.mark_dirty();
-        }
-        let lsp_delta = lsp_opened.then(|| {
-            finish_transition_lsp_delta(
-                self.buffer.tree(),
-                redone.then_some(pre_range).flatten(),
-                next.edit.start_byte,
-                next.edit.new_end_byte,
-            )
-        });
-        self.viewport
-            .restore_top_and_cursor(self.buffer.tree(), next.top_visible_line, next.index);
-        self.reparse_syntax(next.edit);
-        let line_edits = if next.batch_line_edits.is_empty() {
-            LineEdits::Single(LineEdit::from_syntax_edit(next.edit))
-        } else {
-            LineEdits::Batch(next.batch_line_edits.clone())
-        };
-        let undo_removed = self.apply_diagnostics_line_edits(&line_edits);
-        self.diagnostics.restore(next.removed_diagnostics);
-        undo_snapshot.removed_diagnostics = undo_removed;
-        undo_snapshot.batch_line_edits = next.batch_line_edits;
-        self.push_undo_state(undo_snapshot);
-        Some(DocumentMutation {
-            lsp_delta,
-            line_edits,
-        })
+        self.apply_history_step(HistoryDirection::Redo)
     }
 
     #[cfg(test)]
