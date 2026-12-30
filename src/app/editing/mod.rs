@@ -385,6 +385,7 @@ impl App {
         }
         if is_active {
             self.lsp_did_save(content);
+            self.refresh_git_branch();
         } else if let Some(ref uri) = doc_open_uri {
             self.lsp_did_save_document(uri, content);
         }
@@ -591,7 +592,7 @@ impl App {
         self.active_document_mut().mode = Mode::Normal;
     }
 
-    fn exit_visual_mode(&mut self) {
+    pub(super) fn exit_visual_mode(&mut self) {
         self.active_viewport_mut().clear_visual_anchor();
         self.active_document_mut().input.clear();
         self.enter_normal_mode();
@@ -785,6 +786,7 @@ impl App {
             }
             EditorInputAction::DeleteLine => {
                 self.delete_current_line();
+                self.autosave_on_normal_mode();
                 None
             }
             EditorInputAction::YankLine => {
@@ -877,6 +879,7 @@ impl App {
                 }
                 KeyCode::Char('p') => {
                     self.paste_yank();
+                    self.autosave_on_normal_mode();
                 }
                 KeyCode::Char('o') => {
                     self.open_line_below();

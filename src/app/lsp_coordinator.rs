@@ -516,6 +516,31 @@ pub(super) enum LspCapability {
     Hover,
 }
 
+/// Lifecycle transitions for save-triggered external diagnostic checks
+/// (for example, rust-analyzer's `cargo check` / `clippy` flycheck).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ExternalCheckEvent {
+    Started,
+    Finished,
+}
+
+fn external_check_event(
+    token: &ProgressToken,
+    kind: &LspProgressKind,
+) -> Option<ExternalCheckEvent> {
+    let ProgressToken::String(name) = token else {
+        return None;
+    };
+    if !name.starts_with("rust-analyzer/flycheck/") {
+        return None;
+    }
+    match kind {
+        LspProgressKind::Begin { .. } => Some(ExternalCheckEvent::Started),
+        LspProgressKind::End { .. } => Some(ExternalCheckEvent::Finished),
+        LspProgressKind::Report { .. } => None,
+    }
+}
+
 pub(super) enum LspEventOutcome {
     Ignored,
     Initialized,
@@ -524,7 +549,10 @@ pub(super) enum LspEventOutcome {
     },
     LogUpdated,
     ShowMessageRequestOpened,
-    ProgressUpdated,
+    ProgressUpdated {
+        ui_changed: bool,
+        external_check: Option<ExternalCheckEvent>,
+    },
     Diagnostics {
         uri: Uri,
         version: Option<i32>,
@@ -990,8 +1018,13 @@ impl LspCoordinator {
                 else {
                     return LspEventOutcome::Ignored;
                 };
-                if ready.update_progress(token, kind) {
-                    LspEventOutcome::ProgressUpdated
+                let external_check = external_check_event(&token, &kind);
+                let ui_changed = ready.update_progress(token, kind);
+                if ui_changed || external_check.is_some() {
+                    LspEventOutcome::ProgressUpdated {
+                        ui_changed,
+                        external_check,
+                    }
                 } else {
                     LspEventOutcome::Ignored
                 }

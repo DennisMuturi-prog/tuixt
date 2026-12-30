@@ -159,6 +159,7 @@ impl App {
         self.sync_active_document_size();
         self.maybe_start_lsp();
         self.lsp_did_open();
+        self.refresh_git_branch();
     }
 
     pub(super) fn next_tab(&mut self) {
@@ -277,6 +278,7 @@ impl App {
         self.sync_active_document_size();
         self.maybe_start_lsp();
         self.lsp_did_open();
+        self.refresh_git_branch();
         Ok(())
     }
 
@@ -339,12 +341,14 @@ impl App {
                 None => {
                     self.stop_lsp();
                     self.explorer.reset();
+                    self.refresh_git_branch();
                 }
                 Some(next_ws) => {
                     self.screen = AppScreen::Editor(next_ws);
                     self.sync_active_document_size();
                     self.maybe_start_lsp();
                     self.lsp_did_open();
+                    self.refresh_git_branch();
                 }
             },
         }

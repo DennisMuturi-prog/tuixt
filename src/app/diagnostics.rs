@@ -1,6 +1,8 @@
 use std::ops::Range;
 
-use gen_lsp_types::{Diagnostic, DiagnosticSeverity, Message, Position as LspPosition};
+use gen_lsp_types::{
+    Diagnostic, DiagnosticSeverity, Message, Position as LspPosition, Range as LspRange,
+};
 use ratatui::style::Color;
 
 use crate::{piece_tree::PieceTree, theme};
@@ -72,6 +74,46 @@ fn diagnostics_match(a: &Diagnostic, b: &Diagnostic) -> bool {
         && message_text(a) == message_text(b)
 }
 
+fn diagnostics_match_ignoring_range(a: &Diagnostic, b: &Diagnostic) -> bool {
+    a.severity == b.severity
+        && a.code == b.code
+        && a.source == b.source
+        && message_text(a) == message_text(b)
+}
+
+fn diagnostics_match_exact(a: &Diagnostic, b: &Diagnostic) -> bool {
+    a.range == b.range && diagnostics_match_ignoring_range(a, b)
+}
+
+/// Returns `true` for diagnostics produced by save-triggered external checks
+/// (such as `cargo check` / `clippy` via rust-analyzer flycheck) that servers
+/// may replay unchanged on `textDocument/didChange` until the next save check
+/// completes.
+fn is_save_triggered_diagnostic(diag: &Diagnostic) -> bool {
+    matches!(diag.source.as_deref(), Some("rustc" | "clippy"))
+}
+
+struct DiagnosticEntry {
+    diagnostic: Diagnostic,
+    /// Original range last published by the LSP server before local line shifts.
+    raw_range: LspRange,
+}
+
+struct SuppressedDiagnostic {
+    /// Latest diagnostic payload published by the server (at server coordinates).
+    raw: Diagnostic,
+    /// Diagnostic range at the moment it was removed locally (used by `restore`).
+    removed_range: LspRange,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ExternalCheckState {
+    #[default]
+    Idle,
+    AwaitingBegin,
+    Running,
+}
+
 /// Sorted diagnostics with a prefix-max-end index and cached severity counts.
 ///
 /// Invariants maintained by construction:
@@ -80,9 +122,13 @@ fn diagnostics_match(a: &Diagnostic, b: &Diagnostic) -> bool {
 ///   `range.end.line` across `entries[..=i]`.
 /// - `error_count` counts `Error` and unspecified (`None`) diagnostics; `warning_count`
 ///   counts `Warning` diagnostics.
+/// - `suppressed` tracks save-triggered diagnostics optimistically cleared by local
+///   edits or code actions until a fresh external check completes or drops them.
 #[derive(Default)]
 pub(super) struct DiagnosticsStore {
-    entries: Vec<Diagnostic>,
+    entries: Vec<DiagnosticEntry>,
+    suppressed: Vec<SuppressedDiagnostic>,
+    external_check: ExternalCheckState,
     prefix_max_end: Vec<u32>,
     error_count: usize,
     warning_count: usize,
@@ -100,7 +146,8 @@ impl DiagnosticsStore {
         let mut max_end = 0u32;
         let mut error_count = 0usize;
         let mut warning_count = 0usize;
-        for diagnostic in &self.entries {
+        for entry in &self.entries {
+            let diagnostic = &entry.diagnostic;
             max_end = max_end.max(diagnostic.range.end.line);
             self.prefix_max_end.push(max_end);
             match diagnostic.severity {
@@ -113,17 +160,99 @@ impl DiagnosticsStore {
         self.warning_count = warning_count;
     }
 
-    pub(super) fn replace(&mut self, mut diagnostics: Vec<Diagnostic>) {
-        diagnostics.sort_by(|a, b| {
-            a.range
+    fn sort_and_rebuild(&mut self) {
+        self.entries.sort_by(|a, b| {
+            a.diagnostic
+                .range
                 .start
                 .line
-                .cmp(&b.range.start.line)
-                .then_with(|| a.range.start.character.cmp(&b.range.start.character))
-                .then_with(|| severity_rank(a.severity).cmp(&severity_rank(b.severity)))
+                .cmp(&b.diagnostic.range.start.line)
+                .then_with(|| {
+                    a.diagnostic
+                        .range
+                        .start
+                        .character
+                        .cmp(&b.diagnostic.range.start.character)
+                })
+                .then_with(|| {
+                    severity_rank(a.diagnostic.severity).cmp(&severity_rank(b.diagnostic.severity))
+                })
         });
-        self.entries = diagnostics;
         self.rebuild_index();
+    }
+
+    fn suppress_entry(&mut self, entry: &DiagnosticEntry) {
+        if !is_save_triggered_diagnostic(&entry.diagnostic) {
+            return;
+        }
+        let mut raw = entry.diagnostic.clone();
+        raw.range = entry.raw_range;
+        let removed_range = entry.diagnostic.range;
+        if !self
+            .suppressed
+            .iter()
+            .any(|s| s.removed_range == removed_range && diagnostics_match_exact(&s.raw, &raw))
+        {
+            self.suppressed
+                .push(SuppressedDiagnostic { raw, removed_range });
+        }
+        self.external_check = ExternalCheckState::AwaitingBegin;
+    }
+
+    pub(super) fn replace(&mut self, diagnostics: Vec<Diagnostic>) {
+        if self.suppressed.is_empty() {
+            self.entries = diagnostics
+                .into_iter()
+                .map(|diagnostic| DiagnosticEntry {
+                    raw_range: diagnostic.range,
+                    diagnostic,
+                })
+                .collect();
+            self.sort_and_rebuild();
+            return;
+        }
+
+        let mut incoming_suppressed = vec![false; diagnostics.len()];
+        let mut matched_suppressed: Vec<Option<usize>> = vec![None; self.suppressed.len()];
+
+        // 1-to-1 exact match against the server-published coordinates (`raw.range`).
+        for (sup_idx, sup) in self.suppressed.iter().enumerate() {
+            if let Some((inc_idx, _)) = diagnostics.iter().enumerate().find(|(i, d)| {
+                !incoming_suppressed[*i]
+                    && is_save_triggered_diagnostic(d)
+                    && diagnostics_match_exact(&sup.raw, d)
+            }) {
+                incoming_suppressed[inc_idx] = true;
+                matched_suppressed[sup_idx] = Some(inc_idx);
+            }
+        }
+
+        let mut next_suppressed = Vec::with_capacity(self.suppressed.len());
+        let mut next_entries = Vec::with_capacity(diagnostics.len());
+        let mut incoming_slots: Vec<Option<Diagnostic>> =
+            diagnostics.into_iter().map(Some).collect();
+
+        for (sup_idx, mut sup) in self.suppressed.drain(..).enumerate() {
+            if let Some(inc_idx) = matched_suppressed[sup_idx]
+                && let Some(fresh) = incoming_slots[inc_idx].take()
+            {
+                sup.raw = fresh;
+                next_suppressed.push(sup);
+            }
+        }
+        for diagnostic in incoming_slots.into_iter().flatten() {
+            next_entries.push(DiagnosticEntry {
+                raw_range: diagnostic.range,
+                diagnostic,
+            });
+        }
+
+        self.suppressed = next_suppressed;
+        if self.suppressed.is_empty() {
+            self.external_check = ExternalCheckState::Idle;
+        }
+        self.entries = next_entries;
+        self.sort_and_rebuild();
     }
 
     /// Removes diagnostics overlapping `[start_line, old_end_line]`, shifts
@@ -135,31 +264,39 @@ impl DiagnosticsStore {
         old_end_line: u32,
         new_end_line: u32,
     ) -> Vec<Diagnostic> {
-        if self.entries.is_empty() {
+        if self.entries.is_empty() && self.suppressed.is_empty() {
             return Vec::new();
         }
         let line_delta = i64::from(new_end_line) - i64::from(old_end_line);
+        if !self.suppressed.is_empty() {
+            // Any edit invalidates an in-flight external check until a fresh check starts.
+            self.external_check = ExternalCheckState::AwaitingBegin;
+        }
         let mut removed = Vec::new();
         let mut changed = false;
         let mut i = 0;
         while i < self.entries.len() {
-            let d = &mut self.entries[i];
-            if d.range.start.line <= old_end_line && d.range.end.line >= start_line {
-                removed.push(self.entries.remove(i));
+            let range = self.entries[i].diagnostic.range;
+            if range.start.line <= old_end_line && range.end.line >= start_line {
+                let entry = self.entries.remove(i);
+                self.suppress_entry(&entry);
+                removed.push(entry.diagnostic);
                 changed = true;
                 continue;
             }
-            if d.range.start.line > old_end_line && line_delta != 0 {
+            if range.start.line > old_end_line && line_delta != 0 {
                 let (Some(new_start), Some(new_end)) = (
-                    shift_line(d.range.start.line, line_delta),
-                    shift_line(d.range.end.line, line_delta),
+                    shift_line(range.start.line, line_delta),
+                    shift_line(range.end.line, line_delta),
                 ) else {
-                    removed.push(self.entries.remove(i));
+                    let entry = self.entries.remove(i);
+                    self.suppress_entry(&entry);
+                    removed.push(entry.diagnostic);
                     changed = true;
                     continue;
                 };
-                d.range.start.line = new_start;
-                d.range.end.line = new_end;
+                self.entries[i].diagnostic.range.start.line = new_start;
+                self.entries[i].diagnostic.range.end.line = new_end;
                 changed = true;
             }
             i += 1;
@@ -180,9 +317,11 @@ impl DiagnosticsStore {
         while i < self.entries.len() {
             if targets
                 .iter()
-                .any(|target| diagnostics_match(&self.entries[i], target))
+                .any(|target| diagnostics_match(&self.entries[i].diagnostic, target))
             {
-                removed.push(self.entries.remove(i));
+                let entry = self.entries.remove(i);
+                self.suppress_entry(&entry);
+                removed.push(entry.diagnostic);
             } else {
                 i += 1;
             }
@@ -193,18 +332,95 @@ impl DiagnosticsStore {
         removed
     }
 
-    /// Reinserts diagnostics previously removed by [`Self::take_matching`].
+    /// Removes and returns diagnostics overlapping `[start_line, end_line]`.
+    pub(super) fn take_lines(&mut self, start_line: u32, end_line: u32) -> Vec<Diagnostic> {
+        if self.entries.is_empty() {
+            return Vec::new();
+        }
+        let mut removed = Vec::new();
+        let mut i = 0;
+        while i < self.entries.len() {
+            let range = self.entries[i].diagnostic.range;
+            if range.start.line <= end_line && range.end.line >= start_line {
+                let entry = self.entries.remove(i);
+                self.suppress_entry(&entry);
+                removed.push(entry.diagnostic);
+            } else {
+                i += 1;
+            }
+        }
+        if !removed.is_empty() {
+            self.rebuild_index();
+        }
+        removed
+    }
+
+    /// Reinserts diagnostics previously removed by local edits or code actions,
+    /// lifting suppression for any restored save-triggered diagnostics without
+    /// discarding other active suppressions.
     pub(super) fn restore(&mut self, diagnostics: Vec<Diagnostic>) {
         if diagnostics.is_empty() {
             return;
         }
-        let mut entries = std::mem::take(&mut self.entries);
-        entries.extend(diagnostics);
-        self.replace(entries);
+        for diagnostic in diagnostics {
+            if is_save_triggered_diagnostic(&diagnostic)
+                && let Some(pos) = self.suppressed.iter().position(|sup| {
+                    diagnostics_match_exact(&sup.raw, &diagnostic)
+                        || (sup.removed_range == diagnostic.range
+                            && diagnostics_match_ignoring_range(&sup.raw, &diagnostic))
+                })
+            {
+                let sup = self.suppressed.swap_remove(pos);
+                self.entries.push(DiagnosticEntry {
+                    raw_range: sup.raw.range,
+                    diagnostic,
+                });
+            } else {
+                self.entries.push(DiagnosticEntry {
+                    raw_range: diagnostic.range,
+                    diagnostic,
+                });
+            }
+        }
+        if self.suppressed.is_empty() {
+            self.external_check = ExternalCheckState::Idle;
+        }
+        self.sort_and_rebuild();
+    }
+
+    /// Marks that a save-triggered external check (e.g. rust-analyzer flycheck)
+    /// has begun for the current saved document state.
+    pub(super) fn on_external_check_started(&mut self) {
+        if !self.suppressed.is_empty() && self.external_check == ExternalCheckState::AwaitingBegin {
+            self.external_check = ExternalCheckState::Running;
+        }
+    }
+
+    /// Promotes any remaining suppressed diagnostics back into the active set once
+    /// the in-flight external check finishes, returning `true` if visible diagnostics
+    /// changed.
+    pub(super) fn on_external_check_finished(&mut self) -> bool {
+        if self.external_check != ExternalCheckState::Running {
+            return false;
+        }
+        self.external_check = ExternalCheckState::Idle;
+        if self.suppressed.is_empty() {
+            return false;
+        }
+        for sup in self.suppressed.drain(..) {
+            self.entries.push(DiagnosticEntry {
+                raw_range: sup.raw.range,
+                diagnostic: sup.raw,
+            });
+        }
+        self.sort_and_rebuild();
+        true
     }
 
     pub(super) fn clear(&mut self) {
         self.entries.clear();
+        self.suppressed.clear();
+        self.external_check = ExternalCheckState::Idle;
         self.prefix_max_end.clear();
         self.error_count = 0;
         self.warning_count = 0;
@@ -221,8 +437,8 @@ impl DiagnosticsStore {
         self.entries.len()
     }
 
-    pub(super) fn iter(&self) -> std::slice::Iter<'_, Diagnostic> {
-        self.entries.iter()
+    pub(super) fn iter(&self) -> impl Iterator<Item = &Diagnostic> {
+        self.entries.iter().map(|entry| &entry.diagnostic)
     }
 
     #[must_use]
@@ -243,6 +459,7 @@ impl DiagnosticsStore {
         let first_candidate = self.first_candidate(line);
         self.entries[first_candidate..]
             .iter()
+            .map(|entry| &entry.diagnostic)
             .take_while(|d| d.range.start.line <= line)
             .filter(|d| d.range.end.line >= line)
             .map(|d| d.severity.unwrap_or(DiagnosticSeverity::Error))
@@ -257,6 +474,7 @@ impl DiagnosticsStore {
         let first_candidate = self.first_candidate(cursor_pos.line);
         self.entries[first_candidate..]
             .iter()
+            .map(|entry| &entry.diagnostic)
             .take_while(|d| d.range.start.line <= cursor_pos.line)
             .filter(|d| d.range.end.line >= cursor_pos.line)
             .min_by_key(|d| {
@@ -287,6 +505,7 @@ impl DiagnosticsStore {
         let mut ranges = Vec::new();
         for d in self.entries[first_candidate..]
             .iter()
+            .map(|entry| &entry.diagnostic)
             .take_while(|d| d.range.start.line <= end_line)
             .filter(|d| d.range.end.line >= start_line)
         {
@@ -339,6 +558,7 @@ impl DiagnosticsStore {
                 let mut positions = self
                     .entries
                     .iter()
+                    .map(|entry| &entry.diagnostic)
                     .filter(|d| filter.matches(d))
                     .map(|d| d.range.start);
                 let first = positions.next()?;
@@ -355,6 +575,7 @@ impl DiagnosticsStore {
                     .entries
                     .iter()
                     .rev()
+                    .map(|entry| &entry.diagnostic)
                     .filter(|d| filter.matches(d))
                     .map(|d| d.range.start);
                 let last = positions.next()?;
@@ -753,5 +974,96 @@ mod tests {
         )]);
         assert_eq!(store.counts(), (2, 1));
         assert_eq!(store.line_severity(0), Some(DiagnosticSeverity::Error));
+    }
+
+    #[test]
+    fn suppressed_save_triggered_diagnostics_survive_stale_republish_and_promote_after_check() {
+        let mut rustc_err = diag(2, 4, 2, 10, Some(DiagnosticSeverity::Error), "missing `;`");
+        rustc_err.source = Some("rustc".to_string());
+        let mut clippy_warn = diag(
+            5,
+            0,
+            5,
+            4,
+            Some(DiagnosticSeverity::Warning),
+            "needless borrow",
+        );
+        clippy_warn.source = Some("clippy".to_string());
+        let mut ra_err = diag(
+            2,
+            4,
+            2,
+            10,
+            Some(DiagnosticSeverity::Error),
+            "Syntax Error: expected SEMICOLON",
+        );
+        ra_err.source = Some("rust-analyzer".to_string());
+
+        let mut store = DiagnosticsStore::new();
+        store.replace(vec![rustc_err.clone(), clippy_warn.clone(), ra_err.clone()]);
+        assert_eq!(store.counts(), (2, 1));
+
+        // Insert a blank line at line 0 (shifts line 2 -> 3, line 5 -> 6), then edit line 3.
+        assert!(store.apply_line_edit(0, 0, 1).is_empty());
+        assert_eq!(store.line_severity(3), Some(DiagnosticSeverity::Error));
+        let removed = store.apply_line_edit(3, 3, 3);
+        assert_eq!(removed.len(), 2);
+        assert_eq!(store.counts(), (0, 1));
+
+        // Stale server republish replays `rustc_err` at its original pre-shift line 2:
+        // must stay suppressed while `clippy_warn` remains visible and live `ra_err` is NOT suppressed.
+        store.replace(vec![rustc_err.clone(), clippy_warn]);
+        assert_eq!(store.counts(), (0, 1));
+        assert_eq!(store.line_severity(2), None);
+
+        // Live `rust-analyzer` diagnostic is never suppressed.
+        store.replace(vec![rustc_err.clone(), ra_err]);
+        assert_eq!(store.counts(), (1, 0));
+        assert_eq!(store.line_severity(2), Some(DiagnosticSeverity::Error));
+
+        // Stale End without Begin is ignored.
+        assert!(!store.on_external_check_finished());
+        store.replace(vec![rustc_err.clone()]);
+        assert_eq!(store.counts(), (0, 0));
+
+        // Begin -> edit invalidates in-flight check -> stale End ignored.
+        store.on_external_check_started();
+        assert!(store.apply_line_edit(0, 0, 0).is_empty());
+        assert!(!store.on_external_check_finished());
+        assert_eq!(store.counts(), (0, 0));
+
+        // Fresh Begin -> server still reports unfixed `rustc_err` -> End promotes it back.
+        store.on_external_check_started();
+        store.replace(vec![rustc_err]);
+        assert_eq!(store.counts(), (0, 0));
+        assert!(store.on_external_check_finished());
+        assert_eq!(store.counts(), (1, 0));
+    }
+
+    #[test]
+    fn suppression_is_one_to_one_and_prunes_fixed_diagnostics() {
+        let mut err_a = diag(1, 0, 1, 4, Some(DiagnosticSeverity::Error), "missing `;`");
+        err_a.source = Some("rustc".to_string());
+        let mut err_b = diag(2, 0, 2, 4, Some(DiagnosticSeverity::Error), "missing `;`");
+        err_b.source = Some("rustc".to_string());
+
+        let mut store = DiagnosticsStore::new();
+        store.replace(vec![err_a.clone(), err_b.clone()]);
+
+        // Clear line 1, then insert a line at 0 so suppressed `err_a.current_range` shifts to line 2.
+        assert_eq!(store.apply_line_edit(1, 1, 1).len(), 1);
+        assert!(store.apply_line_edit(0, 0, 1).is_empty());
+
+        // Non-remapping server replays both line 1 and line 2: only line 1 is suppressed.
+        store.replace(vec![err_a, err_b.clone()]);
+        assert_eq!(store.counts(), (1, 0));
+        assert_eq!(store.line_severity(1), None);
+        assert_eq!(store.line_severity(2), Some(DiagnosticSeverity::Error));
+
+        // Fresh flycheck omits line 1: suppression is pruned so End promotes nothing.
+        store.on_external_check_started();
+        store.replace(vec![err_b]);
+        assert!(!store.on_external_check_finished());
+        assert_eq!(store.counts(), (1, 0));
     }
 }

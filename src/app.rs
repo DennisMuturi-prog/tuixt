@@ -5,10 +5,10 @@ use std::{
     cell::RefCell,
     error::Error,
     fmt, io,
-    path::Path,
+    path::{Path, PathBuf},
     rc::Rc,
     sync::mpsc::{Receiver, RecvTimeoutError},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use crossterm::{
@@ -53,6 +53,7 @@ use tabs::OpenMode;
 use crate::{
     buffer::Buffer,
     fs::{RealFs, WorkspaceFs},
+    git::{GitHead, detect_head},
     language::Language,
     lsp::{LspEvent, LspHandle, LspRequestKind},
     render::EditorRenderScratch,
@@ -63,6 +64,22 @@ use crate::{
 };
 
 const SPACES_POOL: &str = "                                                                                                                                                                                                                                                                ";
+
+/// Minimum interval between periodic `.git/HEAD` refreshes when the active project path has not changed.
+const GIT_BRANCH_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GitLookupKey {
+    file_path: String,
+    fallback_root: Option<PathBuf>,
+}
+
+#[derive(Debug, Default)]
+struct GitBranchCache {
+    key: Option<GitLookupKey>,
+    head: Option<GitHead>,
+    last_checked: Option<Instant>,
+}
 
 #[inline]
 fn spaces(count: usize) -> Cow<'static, str> {
@@ -84,6 +101,7 @@ pub struct App {
     lsp: LspCoordinator,
     fs: Box<dyn WorkspaceFs>,
     explorer: FileExplorer,
+    git_branch: GitBranchCache,
     last_cursor_style: Option<SetCursorStyle>,
     render_scratch: RefCell<EditorRenderScratch>,
 }
@@ -99,7 +117,8 @@ impl fmt::Debug for App {
             .field("screen", &self.screen)
             .field("has_lsp_session", &self.lsp.has_session())
             .field("pending_lsp_requests", &self.lsp.pending_request_count())
-            .field("explorer_open", &self.explorer.open);
+            .field("explorer_open", &self.explorer.open)
+            .field("git_head", &self.git_branch.head);
         s.finish_non_exhaustive()
     }
 }
@@ -424,7 +443,7 @@ impl App {
         terminal_height: u16,
         ui_event_rx: Receiver<UIEvent>,
     ) -> Self {
-        Self {
+        let mut app = Self {
             exit: false,
             terminal_width,
             terminal_height,
@@ -433,9 +452,12 @@ impl App {
             lsp: LspCoordinator::new(),
             fs: Box::new(RealFs),
             explorer: FileExplorer::default(),
+            git_branch: GitBranchCache::default(),
             last_cursor_style: None,
             render_scratch: RefCell::new(EditorRenderScratch::default()),
-        }
+        };
+        app.refresh_git_branch();
+        app
     }
 
     /// Creates a new [`App`] opened directly on an editor buffer for `file_path`.
@@ -517,6 +539,81 @@ impl App {
     /// Replaces the filesystem implementation used for explorer and tab I/O.
     pub fn set_fs(&mut self, fs: impl WorkspaceFs + 'static) {
         self.fs = Box::new(fs);
+        self.refresh_git_branch();
+    }
+
+    /// Returns the currently detected Git `HEAD` for the active project, if any.
+    #[must_use]
+    pub fn git_head(&self) -> Option<&GitHead> {
+        self.git_branch.head.as_ref()
+    }
+
+    fn git_lookup_matches(&self, key: &GitLookupKey) -> bool {
+        match &self.screen {
+            AppScreen::Init(_) => key.file_path.is_empty() && key.fallback_root.is_none(),
+            AppScreen::Editor(ws) => {
+                let doc = ws.active();
+                let fallback = match doc.lsp_root_policy() {
+                    LspRootPolicy::Inherited { root_path, .. } => root_path.as_deref(),
+                    LspRootPolicy::DetectFromPath => None,
+                };
+                key.file_path == doc.file_path && key.fallback_root.as_deref() == fallback
+            }
+        }
+    }
+
+    pub(super) fn refresh_git_branch(&mut self) {
+        self.refresh_git_branch_now(Instant::now());
+    }
+
+    pub(super) fn refresh_git_branch_if_stale(&mut self, now: Instant) {
+        if let Some(last_checked) = self.git_branch.last_checked
+            && now.saturating_duration_since(last_checked) < GIT_BRANCH_REFRESH_INTERVAL
+            && self
+                .git_branch
+                .key
+                .as_ref()
+                .is_some_and(|key| self.git_lookup_matches(key))
+        {
+            return;
+        }
+        self.refresh_git_branch_now(now);
+    }
+
+    fn refresh_git_branch_now(&mut self, now: Instant) {
+        let (file_path, fallback_root) = match &self.screen {
+            AppScreen::Init(_) => (String::new(), None),
+            AppScreen::Editor(ws) => {
+                let doc = ws.active();
+                let fallback = match doc.lsp_root_policy() {
+                    LspRootPolicy::Inherited { root_path, .. } => root_path.clone(),
+                    LspRootPolicy::DetectFromPath => None,
+                };
+                (doc.file_path.clone(), fallback)
+            }
+        };
+
+        let head = if !file_path.is_empty() {
+            detect_head(Path::new(&file_path), &*self.fs).or_else(|| {
+                fallback_root
+                    .as_deref()
+                    .and_then(|root| detect_head(root, &*self.fs))
+            })
+        } else {
+            self.fs
+                .current_dir()
+                .ok()
+                .and_then(|cwd| detect_head(&cwd, &*self.fs))
+        };
+
+        self.git_branch = GitBranchCache {
+            key: Some(GitLookupKey {
+                file_path,
+                fallback_root,
+            }),
+            head,
+            last_checked: Some(now),
+        };
     }
 
     /// Registers the factory used to spawn language server sessions and starts
@@ -707,8 +804,19 @@ impl App {
             LspEventOutcome::ShowMessageRequestOpened => {
                 return EventRedrawKind::Immediate;
             }
-            LspEventOutcome::ProgressUpdated => {
-                return EventRedrawKind::Throttled;
+            LspEventOutcome::ProgressUpdated {
+                ui_changed,
+                external_check,
+            } => {
+                let active_diags_changed =
+                    external_check.is_some_and(|event| self.handle_external_check_event(event));
+                return if active_diags_changed {
+                    EventRedrawKind::Immediate
+                } else if ui_changed {
+                    EventRedrawKind::Throttled
+                } else {
+                    EventRedrawKind::None
+                };
             }
             LspEventOutcome::Diagnostics {
                 uri,

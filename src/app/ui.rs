@@ -31,6 +31,29 @@ pub(super) const HOVER_MAX_HEIGHT: usize = 14;
 pub(super) const HELP_MAX_INNER_WIDTH: usize = 78;
 /// Maximum height in rows for the help popup.
 pub(super) const HELP_MAX_HEIGHT: usize = 30;
+/// Maximum terminal column width for a displayed Git branch name (including any `…`).
+pub(super) const MAX_BRANCH_DISPLAY_WIDTH: usize = 24;
+
+/// Formats a [`GitHead`] into borrowed `(prefix, shown_name, truncated, color)` parts
+/// without heap allocation, truncating the name to at most `max_name_width` display columns.
+pub(super) fn git_head_display_parts(
+    head: &GitHead,
+    max_name_width: usize,
+) -> (&'static str, &str, bool, Color) {
+    let (prefix, raw_name, color) = match head {
+        GitHead::Branch(name) => ("⎇ ", name.as_str(), theme::TEAL),
+        GitHead::Detached(oid) => ("⎇ @", oid.as_str(), theme::YELLOW),
+    };
+    if fast_str_width(raw_name) <= max_name_width {
+        (prefix, raw_name, false, color)
+    } else if max_name_width >= 2 {
+        let (shown, _) = fast_unicode_truncate(raw_name, max_name_width - 1);
+        (prefix, shown, true, color)
+    } else {
+        let (shown, _) = fast_unicode_truncate(raw_name, max_name_width);
+        (prefix, shown, false, color)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum CursorVisibility {
@@ -185,11 +208,11 @@ impl PreparedFrame<'_> {
                             area.height,
                         );
                         app.explorer.draw(frame, exp_rect);
-                        init.draw(frame, init_rect);
+                        init.draw(frame, init_rect, app.git_head());
                         return;
                     }
                 }
-                init.draw(frame, area);
+                init.draw(frame, area, app.git_head());
                 return;
             }
             FramePlan::Editor {
@@ -529,6 +552,7 @@ impl App {
             self.terminal_width = area.width;
             self.terminal_height = area.height;
         }
+        self.refresh_git_branch_if_stale(Instant::now());
         if matches!(self.screen, AppScreen::Init(_)) {
             let plan = match &self.screen {
                 AppScreen::Init(init) => FramePlan::Init(init),
@@ -803,6 +827,25 @@ impl App {
             ),
             Span::styled("  ", Style::default().bg(theme::BG_HEADER)),
         ];
+        if let Some(head) = self.git_head() {
+            let (prefix, shown, truncated, branch_color) =
+                git_head_display_parts(head, MAX_BRANCH_DISPLAY_WIDTH);
+            if !shown.is_empty() {
+                let branch_style = Style::default()
+                    .fg(branch_color)
+                    .bg(theme::BG_HEADER)
+                    .add_modifier(Modifier::BOLD);
+                left.push(Span::styled(prefix, branch_style));
+                left.push(Span::styled(shown, branch_style));
+                if truncated {
+                    left.push(Span::styled("…", branch_style));
+                }
+                left.push(Span::styled(
+                    "  │  ",
+                    Style::default().fg(theme::BORDER).bg(theme::BG_HEADER),
+                ));
+            }
+        }
         let file_name: &str = if self.active_document().file_path.is_empty() {
             "untitled"
         } else {
@@ -1492,6 +1535,22 @@ impl App {
         Self::write_progress_item(&mut out, item);
         out
     }
+    fn is_passive_save_status(msg: &str, severity: MessageType) -> bool {
+        severity == MessageType::Info && msg == "Saved"
+    }
+    fn push_lsp_status_span<'a>(spans: &mut Vec<Span<'a>>, msg: &'a str, severity: MessageType) {
+        if !spans.is_empty() {
+            spans.push(Span::raw(" | "));
+        }
+        let color = match severity {
+            MessageType::Error => theme::RED,
+            MessageType::Warning => theme::YELLOW,
+            MessageType::Info | MessageType::Log | MessageType::Custom(_) => theme::GREEN,
+            MessageType::Debug => theme::ACCENT,
+        };
+        let single_line_msg = Self::sanitize_single_line(msg);
+        spans.push(Span::styled(single_line_msg, Style::default().fg(color)));
+    }
     pub(super) fn build_logs_footer(&self) -> Line<'_> {
         let mut spans = Vec::with_capacity(6);
         let (errors, warnings) = self.active_document().diagnostics.counts();
@@ -1515,24 +1574,15 @@ impl App {
             }
         }
 
-        if let Some((ref msg, severity)) = self.active_document().lsp_status_message {
-            if !spans.is_empty() {
-                spans.push(Span::raw(" | "));
-            }
-            let color = match severity {
-                MessageType::Error => theme::RED,
-                MessageType::Warning => theme::YELLOW,
-                MessageType::Info | MessageType::Log | MessageType::Custom(_) => theme::GREEN,
-                MessageType::Debug => theme::ACCENT,
-            };
-            let single_line_msg = Self::sanitize_single_line(msg);
-            spans.push(Span::styled(single_line_msg, Style::default().fg(color)));
+        let status = self.active_document().lsp_status_message.as_ref();
+        if let Some((msg, severity)) = status
+            && !Self::is_passive_save_status(msg, *severity)
+        {
+            Self::push_lsp_status_span(&mut spans, msg, *severity);
             return Line::from(spans);
         }
 
-        if self.lsp.is_progress_empty()
-            && let Some(diag) = self.diagnostic_at_cursor_or_line()
-        {
+        if let Some(diag) = self.diagnostic_at_cursor_or_line() {
             if !spans.is_empty() {
                 spans.push(Span::raw(" | "));
             }
@@ -1545,6 +1595,11 @@ impl App {
             let msg_text = diagnostics::message_text(diag);
             let single_line_msg = Self::sanitize_single_line(msg_text);
             spans.push(Span::styled(single_line_msg, Style::default().fg(color)));
+            return Line::from(spans);
+        }
+
+        if let Some((msg, severity)) = status {
+            Self::push_lsp_status_span(&mut spans, msg, *severity);
             return Line::from(spans);
         }
 
@@ -1850,7 +1905,8 @@ mod tests {
 
     #[test]
     fn top_bar_and_footer_render_right_section_on_exact_fit() {
-        let app = ui_test_app("hello\n", 80, 24);
+        let mut app = ui_test_app("hello\n", 80, 24);
+        app.set_fs(crate::fs::MemoryFs::with_cwd("/no_git"));
 
         // Compute exact widths for top bar tab strip and breadcrumb strip
         let tab_left_w = "  ◆ tuixt  │  ".chars().count()
@@ -1886,7 +1942,8 @@ mod tests {
             "expected right section on exact-fit breadcrumb strip (w={exact_crumb_w}), got: {crumb_row:?}"
         );
 
-        // Exact fit for footer status row: " NORMAL   main.rs" + "✓ clean  │  Ln 1, Col 1  │  RUST  "
+        // Exact fit for footer status row without git branch:
+        // " NORMAL   main.rs" + "✓ clean  │  Ln 1, Col 1  │  RUST  "
         let status_left_w = fast_str_width(" NORMAL ") + 2 + fast_str_width("main.rs");
         let status_right_w = fast_str_width("✓ clean  │  Ln 1, Col 1  │  RUST  ");
         let exact_footer_w = (status_left_w + status_right_w) as u16;
@@ -1898,6 +1955,189 @@ mod tests {
         assert!(
             status_row.contains("✓ clean") && status_row.contains("RUST"),
             "expected right section on exact-fit footer (w={exact_footer_w}), got: {status_row:?}"
+        );
+
+        // Exact fit for footer status row WITH git branch:
+        // " NORMAL   ⎇ main  │  main.rs" + "✓ clean  │  Ln 1, Col 1  │  RUST  "
+        let mem = crate::fs::MemoryFs::with_cwd("/repo");
+        mem.add_file("/repo/.git/HEAD", "ref: refs/heads/main\n");
+        mem.add_file("/repo/src/main.rs", "hello\n");
+        app.set_fs(mem);
+        let branch_left_w = fast_str_width(" NORMAL   ⎇ main  │  main.rs");
+        let exact_branch_footer_w = (branch_left_w + status_right_w) as u16;
+        let mut branch_term = Terminal::new(TestBackend::new(exact_branch_footer_w, 3)).unwrap();
+        branch_term
+            .draw(|frame| app.draw_footer(frame, frame.area(), 1, 1))
+            .unwrap();
+        let branch_row = buffer_row_text(branch_term.backend().buffer(), 0);
+        assert!(
+            branch_row.contains("⎇ main")
+                && branch_row.contains("✓ clean")
+                && branch_row.contains("RUST"),
+            "expected branch and right section on exact-fit footer (w={exact_branch_footer_w}), got: {branch_row:?}"
+        );
+    }
+
+    #[test]
+    fn footer_renders_git_branch_detached_head_truncation_and_absence() {
+        let mut app = ui_test_app("fn main() {}\n", 100, 24);
+
+        // 1. Attached branch
+        let mem = crate::fs::MemoryFs::with_cwd("/repo");
+        mem.add_file("/repo/.git/HEAD", "ref: refs/heads/thermo_nuclear\n");
+        mem.add_file("/repo/src/main.rs", "fn main() {}\n");
+        app.set_fs(mem);
+        let mut term = Terminal::new(TestBackend::new(100, 3)).unwrap();
+        term.draw(|frame| app.draw_footer(frame, frame.area(), 1, 1))
+            .unwrap();
+        let buf = term.backend().buffer();
+        let row = buffer_row_text(buf, 0);
+        assert!(
+            row.contains("⎇ thermo_nuclear  │  main.rs"),
+            "expected branch segment in footer, got: {row:?}"
+        );
+        let icon_col = row.find('⎇').expect("branch icon present");
+        let icon_x = row[..icon_col].chars().count() as u16;
+        assert_eq!(buf[(icon_x, 0)].fg, theme::TEAL);
+
+        // 2. Detached HEAD uses @short-oid and YELLOW accent
+        let detached_mem = crate::fs::MemoryFs::with_cwd("/repo");
+        detached_mem.add_file(
+            "/repo/.git/HEAD",
+            "1a56cd2f09a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4\n",
+        );
+        detached_mem.add_file("/repo/src/main.rs", "fn main() {}\n");
+        app.set_fs(detached_mem);
+        term.draw(|frame| app.draw_footer(frame, frame.area(), 1, 1))
+            .unwrap();
+        let detached_buf = term.backend().buffer();
+        let detached_row = buffer_row_text(detached_buf, 0);
+        assert!(
+            detached_row.contains("⎇ @1a56cd2  │  main.rs"),
+            "expected detached HEAD in footer, got: {detached_row:?}"
+        );
+        let detached_col = detached_row.find('⎇').expect("detached icon present");
+        let detached_x = detached_row[..detached_col].chars().count() as u16;
+        assert_eq!(detached_buf[(detached_x, 0)].fg, theme::YELLOW);
+
+        // 3. Long branch name truncates with ellipsis within MAX_BRANCH_DISPLAY_WIDTH
+        let long_mem = crate::fs::MemoryFs::with_cwd("/repo");
+        long_mem.add_file(
+            "/repo/.git/HEAD",
+            "ref: refs/heads/feature/extremely-long-branch-name-that-overflows\n",
+        );
+        long_mem.add_file("/repo/src/main.rs", "fn main() {}\n");
+        app.set_fs(long_mem);
+        term.draw(|frame| app.draw_footer(frame, frame.area(), 1, 1))
+            .unwrap();
+        let long_row = buffer_row_text(term.backend().buffer(), 0);
+        assert!(
+            long_row.contains("⎇ feature/extremely-long-…  │  main.rs"),
+            "expected truncated branch in footer, got: {long_row:?}"
+        );
+
+        // 4. Outside a git repository, no branch segment is rendered
+        app.set_fs(crate::fs::MemoryFs::with_cwd("/plain"));
+        term.draw(|frame| app.draw_footer(frame, frame.area(), 1, 1))
+            .unwrap();
+        let plain_row = buffer_row_text(term.backend().buffer(), 0);
+        assert!(
+            !plain_row.contains('⎇'),
+            "unexpected branch icon: {plain_row:?}"
+        );
+        assert!(plain_row.contains("NORMAL   main.rs"), "got: {plain_row:?}");
+    }
+
+    #[test]
+    fn git_branch_tracks_tab_switches_inherited_root_and_ttl_refresh() {
+        let mem = crate::fs::MemoryFs::with_cwd("/repo_a");
+        mem.add_file("/repo_a/.git/HEAD", "ref: refs/heads/alpha\n");
+        mem.add_file("/repo_a/src/a.rs", "fn a() {}\n");
+        mem.add_file("/repo_b/.git/HEAD", "ref: refs/heads/beta\n");
+        mem.add_file("/repo_b/src/b.rs", "fn b() {}\n");
+        mem.add_file("/external_crate/src/lib.rs", "pub fn ext() {}\n");
+        mem.add_file("/tmp_plain/scratch.txt", "scratch\n");
+
+        let (_tx, rx) = mpsc::channel();
+        let mut app = App::new_init(100, 24, rx);
+        app.set_fs(mem);
+
+        // Init screen reflects cwd's branch.
+        assert_eq!(app.git_head(), Some(&GitHead::Branch("alpha".to_string())));
+
+        // Opening a file in repo B updates the branch to beta.
+        app.open_file_in_tab("/repo_b/src/b.rs", OpenMode::ExistingOnly)
+            .unwrap();
+        assert_eq!(app.git_head(), Some(&GitHead::Branch("beta".to_string())));
+
+        // Opening a file in repo A switches branch to alpha.
+        app.open_file_in_tab("/repo_a/src/a.rs", OpenMode::ExistingOnly)
+            .unwrap();
+        assert_eq!(app.git_head(), Some(&GitHead::Branch("alpha".to_string())));
+
+        // Switching back to tab 0 updates branch back to beta.
+        app.switch_tab(0);
+        assert_eq!(app.git_head(), Some(&GitHead::Branch("beta".to_string())));
+
+        // External file opened with inherited workspace root keeps the workspace's branch.
+        app.open_file_in_tab_with_root_policy(
+            "/external_crate/src/lib.rs",
+            OpenMode::ExistingOnly,
+            LspRootPolicy::Inherited {
+                server_command: "rust-analyzer",
+                root_path: Some(std::path::PathBuf::from("/repo_a")),
+            },
+        )
+        .unwrap();
+        assert_eq!(app.git_head(), Some(&GitHead::Branch("alpha".to_string())));
+
+        // Standalone file outside any git repo shows no branch.
+        app.open_file_in_tab("/tmp_plain/scratch.txt", OpenMode::ExistingOnly)
+            .unwrap();
+        assert_eq!(app.git_head(), None);
+
+        // Closing all tabs returns to Init screen and restores cwd's branch.
+        while app.editor().is_some() {
+            app.close_current_tab();
+        }
+        assert_eq!(app.git_head(), Some(&GitHead::Branch("alpha".to_string())));
+
+        // Periodic refresh: mutating `.git/HEAD` on disk is picked up once TTL elapses.
+        let dir = crate::fs::TempDir::new("git-ttl-refresh");
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        let head_file = dir.join(".git/HEAD");
+        std::fs::write(&head_file, "ref: refs/heads/initial\n").unwrap();
+        let file = dir.join("main.rs");
+        std::fs::write(&file, "fn main() {}\n").unwrap();
+
+        let (_tx2, rx2) = mpsc::channel();
+        let mut live_app = App::new(
+            "fn main() {}\n",
+            100,
+            24,
+            true,
+            file.to_string_lossy().into_owned(),
+            rx2,
+        );
+        assert_eq!(
+            live_app.git_head(),
+            Some(&GitHead::Branch("initial".to_string()))
+        );
+        let t0 = Instant::now();
+        live_app.refresh_git_branch_now(t0);
+
+        std::fs::write(&head_file, "ref: refs/heads/switched\n").unwrap();
+        // Before TTL elapses, cache stays at `initial`.
+        live_app.refresh_git_branch_if_stale(t0 + Duration::from_millis(500));
+        assert_eq!(
+            live_app.git_head(),
+            Some(&GitHead::Branch("initial".to_string()))
+        );
+        // Once TTL elapses, cache refreshes to `switched`.
+        live_app.refresh_git_branch_if_stale(t0 + GIT_BRANCH_REFRESH_INTERVAL);
+        assert_eq!(
+            live_app.git_head(),
+            Some(&GitHead::Branch("switched".to_string()))
         );
     }
 

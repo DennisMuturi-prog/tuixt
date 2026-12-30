@@ -1,13 +1,14 @@
 use std::time::Instant;
 
 use gen_lsp_types::{
-    CodeAction, CodeActionContext, CodeActionParams, CodeActionResponse, CodeActionTriggerKind,
-    Command, CompletionContext, CompletionItem, CompletionParams, CompletionTriggerKind, Contents,
-    DefinitionParams, Diagnostic, DidChangeTextDocumentParams, DidCloseTextDocumentParams,
-    DidOpenTextDocumentParams, DidSaveTextDocumentParams, DocumentChange, DocumentFormattingParams,
-    Documentation, Edit, ExecuteCommandParams, FormattingOptions, Hover, HoverParams, Location,
-    MarkupContent, MarkupKind, MessageType, PartialResultParams, Position as LspPosition,
-    Range as LspRange, TextDocumentContentChangeEvent, TextDocumentContentChangePartial,
+    CodeAction, CodeActionContext, CodeActionKind, CodeActionParams, CodeActionResponse,
+    CodeActionTriggerKind, Command, CompletionContext, CompletionItem, CompletionParams,
+    CompletionTriggerKind, Contents, DefinitionParams, Diagnostic, DidChangeTextDocumentParams,
+    DidCloseTextDocumentParams, DidOpenTextDocumentParams, DidSaveTextDocumentParams,
+    DocumentChange, DocumentFormattingParams, Documentation, Edit, ExecuteCommandParams,
+    FormattingOptions, Hover, HoverParams, Location, MarkupContent, MarkupKind, MessageType,
+    PartialResultParams, Position as LspPosition, Range as LspRange,
+    TextDocumentContentChangeEvent, TextDocumentContentChangePartial,
     TextDocumentContentChangeWholeDocument, TextDocumentIdentifier, TextDocumentItem,
     TextDocumentPositionParams, TextDocumentSyncKind, TextEdit, Uri,
     VersionedTextDocumentIdentifier, WorkDoneProgressParams, WorkspaceEdit,
@@ -15,9 +16,22 @@ use gen_lsp_types::{
 use url::Url;
 
 use super::{
-    lsp_coordinator::{LspCapability, SaveNotificationMode, ServerLog},
+    lsp_coordinator::{ExternalCheckEvent, LspCapability, SaveNotificationMode, ServerLog},
     *,
 };
+
+fn is_quickfix_kind(kind: Option<&CodeActionKind>) -> bool {
+    match kind {
+        Some(CodeActionKind::QuickFix | CodeActionKind::SourceFixAll) => true,
+        Some(CodeActionKind::Custom(custom)) => {
+            custom == "quickfix"
+                || custom.starts_with("quickfix.")
+                || custom == "source.fixAll"
+                || custom.starts_with("source.fixAll.")
+        }
+        _ => false,
+    }
+}
 
 /// Maximum number of lines scanned when inferring indentation settings for formatting.
 const INDENT_SCAN_MAX_LINES: usize = 200;
@@ -670,7 +684,7 @@ impl App {
             CodeActionResolveOutcome::Execute(action) => {
                 self.execute_code_action(*action);
                 if matches!(self.active_document().mode, Mode::Visual) {
-                    self.enter_normal_mode();
+                    self.exit_visual_mode();
                 }
             }
             CodeActionResolveOutcome::StaleVersion => {
@@ -679,7 +693,7 @@ impl App {
                     MessageType::Warning,
                 );
                 if matches!(self.active_document().mode, Mode::Visual) {
-                    self.enter_normal_mode();
+                    self.exit_visual_mode();
                 }
             }
             CodeActionResolveOutcome::Ignored => {}
@@ -705,6 +719,9 @@ impl App {
         }
         if self.apply_text_edits(edits, CursorPlacement::PreserveLineCol) {
             self.set_lsp_status("Formatted", MessageType::Info);
+            if matches!(self.active_document().mode, Mode::Normal) {
+                self.autosave_on_normal_mode();
+            }
         } else {
             self.set_lsp_status("Already formatted", MessageType::Info);
         }
@@ -765,12 +782,30 @@ impl App {
         let title = action.title;
         // Match pre-edit diagnostic coordinates before `apply_workspace_edit`
         // removes edited lines and shifts lower diagnostics.
-        let removed_diags = action
+        let removed_diags = if let Some(diags) = action
             .diagnostics
             .as_deref()
             .filter(|diags| !diags.is_empty())
-            .map(|diags| self.active_document_mut().diagnostics.take_matching(diags))
-            .unwrap_or_default();
+        {
+            self.active_document_mut().diagnostics.take_matching(diags)
+        } else if is_quickfix_kind(action.kind.as_ref()) {
+            let (start_line, end_line) = if let Some(byte_range) = self.visual_selection_range() {
+                (
+                    self.byte_offset_to_lsp_position(byte_range.start).line,
+                    self.byte_offset_to_lsp_position(byte_range.end).line,
+                )
+            } else {
+                let line = self
+                    .byte_offset_to_lsp_position(self.active_viewport().cursor_index())
+                    .line;
+                (line, line)
+            };
+            self.active_document_mut()
+                .diagnostics
+                .take_lines(start_line, end_line)
+        } else {
+            Vec::new()
+        };
         let applied_edit = action
             .edit
             .as_ref()
@@ -968,6 +1003,23 @@ impl App {
         self.lsp.cancel_unconditionally(cancel_kind);
         self.active_document_mut().lsp_status_message = None;
     }
+    fn clear_completed_info_status_on_cursor_diagnostic(&mut self) {
+        if self.diagnostic_at_cursor_or_line().is_none() {
+            return;
+        }
+        let should_clear = self
+            .active_document()
+            .lsp_status_message
+            .as_ref()
+            .is_some_and(|(msg, severity)| {
+                *severity == MessageType::Info
+                    && (matches!(msg.as_str(), "Saved" | "Formatted" | "Already formatted")
+                        || msg.starts_with("Applied: "))
+            });
+        if should_clear {
+            self.active_document_mut().lsp_status_message = None;
+        }
+    }
     pub(super) fn handle_lsp_diagnostics(
         &mut self,
         uri: &Uri,
@@ -990,7 +1042,36 @@ impl App {
             return false;
         }
         doc.diagnostics.replace(diagnostics);
+        if active {
+            self.clear_completed_info_status_on_cursor_diagnostic();
+        }
         active
+    }
+    pub(super) fn handle_external_check_event(&mut self, event: ExternalCheckEvent) -> bool {
+        let Some(ws) = self.editor_mut() else {
+            return false;
+        };
+        let active_idx = ws.active_index();
+        let mut active_changed = false;
+        for (idx, doc) in ws.documents_mut().iter_mut().enumerate() {
+            if !doc.lsp.is_open() || doc.is_dirty() {
+                continue;
+            }
+            match event {
+                ExternalCheckEvent::Started => {
+                    doc.diagnostics.on_external_check_started();
+                }
+                ExternalCheckEvent::Finished => {
+                    if doc.diagnostics.on_external_check_finished() && idx == active_idx {
+                        active_changed = true;
+                    }
+                }
+            }
+        }
+        if active_changed {
+            self.clear_completed_info_status_on_cursor_diagnostic();
+        }
+        active_changed
     }
     pub(super) fn jump_to_diagnostic(
         &mut self,

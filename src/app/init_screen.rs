@@ -12,11 +12,15 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::{
     fs::WorkspaceFs,
+    git::GitHead,
     text::{fast_str_width, fast_unicode_truncate, fast_unicode_truncate_start},
 };
 
 use super::{
-    App, AppScreen, LeaderToggle, sanitize_single_line_paste, spaces, tabs::OpenMode, theme,
+    App, AppScreen, LeaderToggle, sanitize_single_line_paste, spaces,
+    tabs::OpenMode,
+    theme,
+    ui::{MAX_BRANCH_DISPLAY_WIDTH, git_head_display_parts},
 };
 
 #[derive(Clone, Copy)]
@@ -274,7 +278,7 @@ impl InitScreenState {
         }
     }
 
-    pub(super) fn draw(&self, frame: &mut Frame, area: Rect) {
+    pub(super) fn draw(&self, frame: &mut Frame, area: Rect, git_head: Option<&GitHead>) {
         frame.render_widget(
             Block::default().style(Style::default().bg(theme::BG_DEEP)),
             area,
@@ -322,7 +326,7 @@ impl InitScreenState {
 
         // Hero / wordmark
         lines.push(Line::from(""));
-        lines.push(Line::from(vec![
+        let mut hero_spans = vec![
             Span::styled(
                 "  ◆  ",
                 Style::default()
@@ -338,7 +342,42 @@ impl InitScreenState {
                     .add_modifier(Modifier::BOLD),
             ),
             text("   terminal text editor", theme::TEXT_MUTED),
-        ]));
+        ];
+        if let Some(head) = git_head {
+            let hero_left_w: usize = hero_spans.iter().map(|s| fast_str_width(&s.content)).sum();
+            let avail_badge_w = inner_w.saturating_sub(hero_left_w + 2);
+            let prefix_w = if head.is_detached() { 3 } else { 2 };
+            let max_name_w = avail_badge_w
+                .saturating_sub(prefix_w + 2)
+                .min(MAX_BRANCH_DISPLAY_WIDTH);
+            if max_name_w >= 1 {
+                let (prefix, shown, truncated, branch_color) =
+                    git_head_display_parts(head, max_name_w);
+                if !shown.is_empty() {
+                    let badge_w = 1
+                        + fast_str_width(prefix)
+                        + fast_str_width(shown)
+                        + usize::from(truncated)
+                        + 1;
+                    if hero_left_w + 2 + badge_w <= inner_w {
+                        let gap = inner_w - hero_left_w - badge_w;
+                        let badge_style = Style::default()
+                            .fg(branch_color)
+                            .bg(theme::BADGE_BG)
+                            .add_modifier(Modifier::BOLD);
+                        hero_spans.push(Span::styled(spaces(gap), Style::default().bg(bg)));
+                        hero_spans.push(Span::styled(" ", badge_style));
+                        hero_spans.push(Span::styled(prefix, badge_style));
+                        hero_spans.push(Span::styled(shown, badge_style));
+                        if truncated {
+                            hero_spans.push(Span::styled("…", badge_style));
+                        }
+                        hero_spans.push(Span::styled(" ", badge_style));
+                    }
+                }
+            }
+        }
+        lines.push(Line::from(hero_spans));
         if !compact {
             lines.push(Line::from(vec![
                 text("  ", theme::TEXT),
@@ -849,7 +888,7 @@ mod tests {
         // Standard 80x24 terminal: panel is 64x13 centered at (8, 5), inner is (11, 6, 58, 11).
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
         terminal
-            .draw(|frame| init.draw(frame, frame.area()))
+            .draw(|frame| init.draw(frame, frame.area(), None))
             .unwrap();
 
         let panel_rect = Rect::new(8, 5, 64, 13);
@@ -885,7 +924,7 @@ mod tests {
             *input = format!("{}最終ターゲット.rs", "日本語フォルダ/".repeat(6));
         }
         terminal
-            .draw(|frame| init.draw(frame, frame.area()))
+            .draw(|frame| init.draw(frame, frame.area(), None))
             .unwrap();
         let unicode_row = row_text(terminal.backend().buffer(), input_y, inner.x, inner.width);
         assert!(
@@ -902,7 +941,9 @@ mod tests {
         }
         for (width, height) in [(20u16, 12u16), (12, 10), (10, 10), (6, 6), (4, 4)] {
             let mut narrow = Terminal::new(TestBackend::new(width, height)).unwrap();
-            narrow.draw(|frame| init.draw(frame, frame.area())).unwrap();
+            narrow
+                .draw(|frame| init.draw(frame, frame.area(), None))
+                .unwrap();
 
             let p_w = 64u16.min(width.saturating_sub(4)).max(10).min(width);
             let p_h = 13u16.min(height.saturating_sub(2)).max(8).min(height);
@@ -1033,7 +1074,7 @@ mod tests {
         init.handle_key(key(KeyCode::Char('j')), &MemoryFs::with_cwd("/ws"));
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
         terminal
-            .draw(|frame| init.draw(frame, frame.area()))
+            .draw(|frame| init.draw(frame, frame.area(), None))
             .unwrap();
         let full_text: String = (0..24)
             .map(|y| row_text(terminal.backend().buffer(), y, 0, 80))
@@ -1045,7 +1086,8 @@ mod tests {
         // Compact height (`inner.height < 14`) and narrow width (`inner_w < used`).
         for (w, h) in [(80u16, 12u16), (30, 18)] {
             let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
-            term.draw(|frame| init.draw(frame, frame.area())).unwrap();
+            term.draw(|frame| init.draw(frame, frame.area(), None))
+                .unwrap();
             let rendered: String = (0..h)
                 .map(|y| row_text(term.backend().buffer(), y, 0, w))
                 .collect();
@@ -1055,7 +1097,7 @@ mod tests {
         // Prompt with empty input (OpenFile placeholder), short input, and error message.
         init.start_input_for_test(InitInputMode::OpenFile);
         terminal
-            .draw(|frame| init.draw(frame, frame.area()))
+            .draw(|frame| init.draw(frame, frame.area(), None))
             .unwrap();
         let placeholder_text: String = (0..24)
             .map(|y| row_text(terminal.backend().buffer(), y, 0, 80))
@@ -1066,12 +1108,68 @@ mod tests {
         init.handle_paste("src/lib.rs");
         init.set_error("File not found".to_string());
         terminal
-            .draw(|frame| init.draw(frame, frame.area()))
+            .draw(|frame| init.draw(frame, frame.area(), None))
             .unwrap();
         let err_text: String = (0..24)
             .map(|y| row_text(terminal.backend().buffer(), y, 0, 80))
             .collect();
         assert!(err_text.contains("src/lib.rs"));
         assert!(err_text.contains("File not found"));
+    }
+
+    #[test]
+    fn draw_init_menu_shows_git_branch_badge_and_handles_detached_and_narrow() {
+        let init = InitScreenState::default();
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+
+        // Attached branch badge appears on the hero line.
+        let branch = GitHead::Branch("thermo_nuclear".to_string());
+        terminal
+            .draw(|frame| init.draw(frame, frame.area(), Some(&branch)))
+            .unwrap();
+        let text: String = (0..24)
+            .map(|y| row_text(terminal.backend().buffer(), y, 0, 80))
+            .collect();
+        assert!(
+            text.contains("⎇ thermo_nuclear"),
+            "expected git branch badge on init screen, got:\n{text}"
+        );
+
+        // Detached HEAD badge appears with @ prefix.
+        let detached = GitHead::Detached("1a56cd2".to_string());
+        terminal
+            .draw(|frame| init.draw(frame, frame.area(), Some(&detached)))
+            .unwrap();
+        let detached_text: String = (0..24)
+            .map(|y| row_text(terminal.backend().buffer(), y, 0, 80))
+            .collect();
+        assert!(
+            detached_text.contains("⎇ @1a56cd2"),
+            "expected detached HEAD badge on init screen, got:\n{detached_text}"
+        );
+
+        // Long branch name truncates cleanly with ellipsis.
+        let long = GitHead::Branch("feature/very-long-branch-name-for-init-screen".to_string());
+        terminal
+            .draw(|frame| init.draw(frame, frame.area(), Some(&long)))
+            .unwrap();
+        let long_text: String = (0..24)
+            .map(|y| row_text(terminal.backend().buffer(), y, 0, 80))
+            .collect();
+        assert!(
+            long_text.contains("⎇ feature/very-long-branc…"),
+            "expected truncated branch badge on init screen, got:\n{long_text}"
+        );
+
+        // Narrow terminal omits the badge cleanly without panicking.
+        let mut narrow = Terminal::new(TestBackend::new(30, 18)).unwrap();
+        narrow
+            .draw(|frame| init.draw(frame, frame.area(), Some(&branch)))
+            .unwrap();
+        let narrow_text: String = (0..18)
+            .map(|y| row_text(narrow.backend().buffer(), y, 0, 30))
+            .collect();
+        assert!(narrow_text.contains("tuixt"));
+        assert!(!narrow_text.contains('⎇'));
     }
 }

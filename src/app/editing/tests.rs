@@ -10,6 +10,7 @@ use std::{fmt::Write as _, path::PathBuf, sync::mpsc};
 fn test_app(content: &str) -> App {
     let (_tx, rx) = mpsc::channel();
     let mut app = App::with_viewport(content, 80, 24, false, "test.txt".to_string(), rx);
+    app.set_fs(crate::fs::MemoryFs::new());
     app.active_document_mut().compute_line_starts_with_no_wrap();
     app
 }
@@ -1032,6 +1033,64 @@ fn normal_and_visual_undo_redo_sync_lsp_and_autosave() {
 }
 
 #[test]
+fn normal_dd_and_p_sync_lsp_and_autosave() {
+    let mem = crate::fs::MemoryFs::with_cwd("/ws");
+    let file_path = Path::new("/ws/sample.rs");
+    mem.add_file(file_path, "fn main() {\n    let bad\n}\n");
+
+    let (lsp_tx, lsp_rx) = mpsc::channel();
+    let (_ui_tx, ui_rx) = mpsc::channel();
+    let mut app = App::with_viewport(
+        "fn main() {\n    let bad\n}\n",
+        80,
+        24,
+        false,
+        file_path.to_string_lossy().to_string(),
+        ui_rx,
+    );
+    app.set_fs(mem);
+    app.lsp.attach_channel_for_test(lsp_tx);
+    app.active_document_mut()
+        .lsp
+        .set_open_for_test(path_to_uri(file_path).unwrap(), 0);
+    app.active_document_mut().compute_line_starts_with_no_wrap();
+
+    // Move to line 1 (`let bad`) and delete it with `dd`: must autosave + emit didChange & didSave.
+    press(&mut app, KeyCode::Char('j'));
+    type_chars(&mut app, "dd");
+    assert!(!app.active_document().is_dirty());
+    assert_eq!(
+        app.fs.read_to_string(file_path).unwrap(),
+        "fn main() {\n}\n"
+    );
+    let dd_methods: Vec<String> = drain_lsp_notifications(&lsp_rx)
+        .into_iter()
+        .map(|n| n.method)
+        .collect();
+    assert_eq!(
+        dd_methods,
+        vec!["textDocument/didChange", "textDocument/didSave"]
+    );
+
+    // Paste with `p`: must autosave + emit didChange & didSave.
+    press(&mut app, KeyCode::Char('k'));
+    press(&mut app, KeyCode::Char('p'));
+    assert!(!app.active_document().is_dirty());
+    assert_eq!(
+        app.fs.read_to_string(file_path).unwrap(),
+        "fn main() {\n    let bad\n}\n"
+    );
+    let paste_methods: Vec<String> = drain_lsp_notifications(&lsp_rx)
+        .into_iter()
+        .map(|n| n.method)
+        .collect();
+    assert_eq!(
+        paste_methods,
+        vec!["textDocument/didChange", "textDocument/didSave"]
+    );
+}
+
+#[test]
 fn unified_keymap_handles_find_space_g_k_and_gg_gd_gt() {
     let mut app = test_app("ab gK line0\nline1\nline2\nline3\n");
     // `f ` finds the space instead of entering Leader.
@@ -1231,6 +1290,7 @@ fn paste_yank_handles_last_line_linewise_and_empty_line_charwise() {
     }
     let (_tx, rx) = mpsc::channel();
     let mut scroll_app = App::with_viewport(&many, 40, 5, false, "scroll.txt".to_string(), rx);
+    scroll_app.set_fs(crate::fs::MemoryFs::new());
     scroll_app
         .active_document_mut()
         .compute_line_starts_with_no_wrap();

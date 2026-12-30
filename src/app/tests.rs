@@ -882,6 +882,423 @@ fn code_action_clears_diagnostic_visuals_and_autosaves_with_did_save() {
     assert!(saw_did_save, "expected textDocument/didSave");
 }
 
+#[test]
+fn stale_rustc_republish_on_did_change_does_not_resurrect_cleared_decorations() {
+    let mem = crate::fs::MemoryFs::with_cwd("/ws");
+    let file_path = "/ws/main.rs";
+    let initial = "fn main() {\n    let mut ede = String::with_capacity(2)\n    run();\n}\n";
+    mem.add_file(file_path, initial);
+
+    let (_ui_tx, ui_rx) = mpsc::channel();
+    let (lsp_tx, lsp_rx) = mpsc::channel();
+    let mut app = App::with_viewport(initial, 80, 24, false, file_path.to_string(), ui_rx);
+    app.set_fs(mem);
+    app.active_document_mut().compute_line_starts_with_no_wrap();
+    app.lsp.attach_channel_for_test(lsp_tx);
+    app.lsp_did_open();
+    let _ = lsp_rx.try_recv().unwrap(); // didOpen
+    let doc_uri = app.active_document().lsp.uri().cloned().unwrap();
+
+    let mut rustc_err = make_diag(
+        1,
+        42,
+        42,
+        DiagnosticSeverity::Error,
+        "expected `;`, found `run`",
+    );
+    rustc_err.source = Some("rustc".to_string());
+    let mut ra_err = make_diag(
+        1,
+        42,
+        42,
+        DiagnosticSeverity::Error,
+        "Syntax Error: expected SEMICOLON",
+    );
+    ra_err.source = Some("rust-analyzer".to_string());
+    let mut rustc_warn = make_diag(
+        1,
+        8,
+        15,
+        DiagnosticSeverity::Warning,
+        "variable does not need to be mutable",
+    );
+    rustc_warn.source = Some("rustc".to_string());
+
+    app.handle_lsp_diagnostics(
+        &doc_uri,
+        Some(0),
+        vec![ra_err, rustc_err.clone(), rustc_warn.clone()],
+    );
+    let before = app.render_to_buffer();
+    let (gutter_rect, text_rect) = app.rendered_editor_rects(before.area);
+    assert_eq!(before[(gutter_rect.x, gutter_rect.y + 1)].fg, theme::RED);
+    assert!((text_rect.x..text_rect.right()).any(|x| {
+        before[(x, text_rect.y + 1)]
+            .modifier
+            .contains(ratatui::style::Modifier::UNDERLINED)
+    }));
+
+    // 1. Insert `;` in Insert mode (unsaved): rust-analyzer drops its native syntax error
+    //    but replays stale cached `rustc` diagnostics at the new document version.
+    let semi_off = app.lsp_position_to_byte_offset(LspPosition::new(1, 42));
+    app.active_viewport_mut().set_cursor_index(semi_off);
+    app.active_document_mut().mode = Mode::Insert;
+    press_key(&mut app, KeyCode::Char(';'));
+    let v1 = app.active_document().lsp.version();
+    assert_eq!(v1, 1);
+
+    app.handle_lsp_diagnostics(
+        &doc_uri,
+        Some(v1),
+        vec![rustc_err.clone(), rustc_warn.clone()],
+    );
+    assert_eq!(
+        app.active_document().diagnostics.counts(),
+        (0, 0),
+        "stale rustc diagnostics replayed on didChange must stay suppressed"
+    );
+    let after_insert = app.render_to_buffer();
+    assert_ne!(
+        after_insert[(gutter_rect.x, gutter_rect.y + 1)].fg,
+        theme::RED
+    );
+    assert!(!(text_rect.x..text_rect.right()).any(|x| {
+        after_insert[(x, text_rect.y + 1)]
+            .modifier
+            .contains(ratatui::style::Modifier::UNDERLINED)
+    }));
+
+    // 2. Exit Insert mode (autosave + didSave), then flycheck begins, publishes fresh
+    //    diagnostics (error gone, warning remains), and ends.
+    press_key(&mut app, KeyCode::Esc);
+    assert!(!app.active_document().is_dirty());
+    let session_id = app.lsp.session_id().unwrap();
+    let flycheck_token = gen_lsp_types::ProgressToken::String("rust-analyzer/flycheck/0".into());
+    app.process_lsp_event(LspEvent::Progress {
+        session_id,
+        token: flycheck_token.clone(),
+        kind: LspProgressKind::Begin {
+            title: "cargo check".into(),
+            message: None,
+            percentage: None,
+        },
+    });
+    app.handle_lsp_diagnostics(&doc_uri, Some(v1), vec![rustc_warn.clone()]);
+    let redraw = app.process_lsp_event(LspEvent::Progress {
+        session_id,
+        token: flycheck_token.clone(),
+        kind: LspProgressKind::End { message: None },
+    });
+    assert_eq!(redraw, EventRedrawKind::Immediate);
+    // Fixed error is gone; still-present warning is restored once flycheck finishes.
+    assert_eq!(app.active_document().diagnostics.counts(), (0, 1));
+    assert_eq!(
+        app.active_document().diagnostics.line_severity(1),
+        Some(DiagnosticSeverity::Warning)
+    );
+
+    // 3. Undo (`u`) brings back the broken line and its errors; redo (`Ctrl-r`) fixes it
+    //    again, and stale `rustc` replay before flycheck does not resurrect the error.
+    press_key(&mut app, KeyCode::Char('u'));
+    assert_eq!(app.active_document().diagnostics.counts(), (2, 1));
+    let v2 = app.active_document().lsp.version();
+    app.handle_lsp_diagnostics(
+        &doc_uri,
+        Some(v2),
+        vec![rustc_err.clone(), rustc_warn.clone()],
+    );
+    assert_eq!(app.active_document().diagnostics.counts(), (1, 1));
+
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
+    let v3 = app.active_document().lsp.version();
+    app.handle_lsp_diagnostics(&doc_uri, Some(v3), vec![rustc_err.clone(), rustc_warn]);
+    assert_eq!(
+        app.active_document().diagnostics.counts(),
+        (0, 1),
+        "stale rustc replay after redo must not resurrect cleared error"
+    );
+
+    // 4. Unfixed error edited on the same line (e.g. adding a comment) IS restored once
+    //    flycheck finishes on the saved file.
+    app.handle_lsp_diagnostics(&doc_uri, Some(v3), vec![rustc_err.clone()]);
+    app.process_lsp_event(LspEvent::Progress {
+        session_id,
+        token: flycheck_token.clone(),
+        kind: LspProgressKind::Begin {
+            title: "cargo check".into(),
+            message: None,
+            percentage: None,
+        },
+    });
+    app.process_lsp_event(LspEvent::Progress {
+        session_id,
+        token: flycheck_token.clone(),
+        kind: LspProgressKind::End { message: None },
+    });
+    assert_eq!(app.active_document().diagnostics.counts(), (1, 0));
+
+    let line1_end = app.lsp_position_to_byte_offset(LspPosition::new(1, 43));
+    app.active_viewport_mut().set_cursor_index(line1_end);
+    app.active_document_mut().mode = Mode::Insert;
+    for ch in " // still broken".chars() {
+        press_key(&mut app, KeyCode::Char(ch));
+    }
+    press_key(&mut app, KeyCode::Esc);
+    let v_after_comment = app.active_document().lsp.version();
+    app.process_lsp_event(LspEvent::Progress {
+        session_id,
+        token: flycheck_token.clone(),
+        kind: LspProgressKind::Begin {
+            title: "cargo check".into(),
+            message: None,
+            percentage: None,
+        },
+    });
+    app.handle_lsp_diagnostics(&doc_uri, Some(v_after_comment), vec![rustc_err]);
+    app.process_lsp_event(LspEvent::Progress {
+        session_id,
+        token: flycheck_token,
+        kind: LspProgressKind::End { message: None },
+    });
+    assert_eq!(
+        app.active_document().diagnostics.counts(),
+        (1, 0),
+        "unfixed error confirmed by flycheck must reappear after check finishes"
+    );
+}
+
+#[test]
+fn quickfix_without_attached_diagnostics_clears_cursor_line_and_visual_resolved_exits_visual() {
+    let mem = crate::fs::MemoryFs::with_cwd("/ws");
+    let file_path = "/ws/import_fix.rs";
+    let initial = "fn main() {\n    let _m = HashMap::new();\n}\n";
+    mem.add_file(file_path, initial);
+
+    let (_ui_tx, ui_rx) = mpsc::channel();
+    let (lsp_tx, lsp_rx) = mpsc::channel();
+    let mut app = App::with_viewport(initial, 80, 24, false, file_path.to_string(), ui_rx);
+    app.set_fs(mem);
+    app.active_document_mut().compute_line_starts_with_no_wrap();
+    app.lsp.attach_channel_for_test(lsp_tx);
+    app.lsp_did_open();
+    let _ = lsp_rx.try_recv().unwrap(); // didOpen
+    let doc_uri = app.active_document().lsp.uri().cloned().unwrap();
+
+    let mut rustc_err = make_diag(
+        1,
+        13,
+        20,
+        DiagnosticSeverity::Error,
+        "failed to resolve: use of undeclared type `HashMap`",
+    );
+    rustc_err.source = Some("rustc".to_string());
+    app.handle_lsp_diagnostics(&doc_uri, Some(0), vec![rustc_err.clone()]);
+
+    let off = app.lsp_position_to_byte_offset(LspPosition::new(1, 13));
+    app.active_viewport_mut().set_cursor_index(off);
+
+    // QuickFix with `diagnostics: None` (typical for rust-analyzer) edits line 0 to add `use`.
+    let mut changes = std::collections::HashMap::new();
+    changes.insert(
+        doc_uri.clone(),
+        vec![TextEdit::new(
+            LspRange::new(LspPosition::new(0, 0), LspPosition::new(0, 0)),
+            "use std::collections::HashMap;\n".to_string(),
+        )],
+    );
+    app.execute_code_action(CodeAction {
+        title: "Import `std::collections::HashMap`".to_string(),
+        kind: Some(gen_lsp_types::CodeActionKind::QuickFix),
+        diagnostics: None,
+        edit: Some(WorkspaceEdit {
+            changes: Some(changes),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    assert!(
+        app.active_document().diagnostics.is_empty(),
+        "quickfix with diagnostics: None should optimistically clear cursor-line error"
+    );
+
+    // Stale rustc replay on didChange must not resurrect the cleared error.
+    let v1 = app.active_document().lsp.version();
+    app.handle_lsp_diagnostics(&doc_uri, Some(v1), vec![rustc_err]);
+    assert!(app.active_document().diagnostics.is_empty());
+
+    // Resolved code action triggered in Visual mode clears visual anchor and autosaves.
+    press_key(&mut app, KeyCode::Char('v'));
+    assert!(app.active_viewport().visual_anchor().is_some());
+    app.active_document_mut().code_actions.begin_resolve(v1);
+    let mut changes2 = std::collections::HashMap::new();
+    changes2.insert(
+        doc_uri,
+        vec![TextEdit::new(
+            LspRange::new(LspPosition::new(0, 0), LspPosition::new(0, 0)),
+            "// resolved\n".to_string(),
+        )],
+    );
+    app.handle_lsp_code_action_resolved(CodeAction {
+        title: "Resolved fix".to_string(),
+        kind: Some(gen_lsp_types::CodeActionKind::QuickFix),
+        edit: Some(WorkspaceEdit {
+            changes: Some(changes2),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    assert!(matches!(app.active_document().mode, Mode::Normal));
+    assert!(
+        app.active_viewport().visual_anchor().is_none(),
+        "resolved visual code action must clear visual anchor"
+    );
+    assert!(!app.active_document().is_dirty());
+}
+
+#[test]
+fn formatting_in_normal_mode_autosaves_and_sends_did_save() {
+    let mem = crate::fs::MemoryFs::with_cwd("/ws");
+    let file_path = "/ws/fmt.rs";
+    let original = "fn main(){let x=1;}\n";
+    let formatted = "fn main() {\n    let x = 1;\n}\n";
+    mem.add_file(file_path, original);
+
+    let (_ui_tx, ui_rx) = mpsc::channel();
+    let (lsp_tx, lsp_rx) = mpsc::channel();
+    let mut app = App::with_viewport(original, 80, 24, false, file_path.to_string(), ui_rx);
+    app.set_fs(mem);
+    app.active_document_mut().compute_line_starts_with_no_wrap();
+    app.lsp.attach_channel_for_test(lsp_tx);
+    app.lsp_did_open();
+    let _ = lsp_rx.try_recv().unwrap(); // didOpen
+
+    press_key(&mut app, KeyCode::Char(' '));
+    press_key(&mut app, KeyCode::Char('l'));
+    press_key(&mut app, KeyCode::Char('f'));
+    let _ = lsp_rx.try_recv().unwrap(); // formatting request
+
+    app.handle_lsp_formatting_edits(&[TextEdit::new(
+        LspRange::new(LspPosition::new(0, 0), LspPosition::new(2, 0)),
+        formatted.to_string(),
+    )]);
+    assert!(!app.active_document().is_dirty());
+    assert_eq!(
+        app.fs.read_to_string(Path::new(file_path)).unwrap(),
+        formatted
+    );
+    let methods: Vec<String> = std::iter::from_fn(|| lsp_rx.try_recv().ok())
+        .filter_map(|msg| match msg {
+            ToLspMessage::Notification(n) => Some(n.method),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        methods,
+        vec!["textDocument/didChange", "textDocument/didSave"]
+    );
+}
+
+#[test]
+fn cursor_line_diagnostic_message_shows_without_moving_after_save_or_progress() {
+    let mem = crate::fs::MemoryFs::with_cwd("/ws");
+    let file_path = "/ws/diag_msg.rs";
+    let initial = "fn main() {\n    let x = 1;\n}\n";
+    mem.add_file(file_path, initial);
+
+    let (_ui_tx, ui_rx) = mpsc::channel();
+    let (lsp_tx, lsp_rx) = mpsc::channel();
+    let mut app = App::with_viewport(initial, 80, 24, false, file_path.to_string(), ui_rx);
+    app.set_fs(mem);
+    app.active_document_mut().compute_line_starts_with_no_wrap();
+    app.lsp.attach_channel_for_test(lsp_tx);
+    app.lsp_did_open();
+    let _ = lsp_rx.try_recv().unwrap(); // didOpen
+    let doc_uri = app.active_document().lsp.uri().cloned().unwrap();
+
+    let footer_text = |app: &App| -> String {
+        app.build_logs_footer()
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect()
+    };
+
+    // 1. Break line 1 in Insert mode and press Esc (autosave sets "Saved"), then
+    //    diagnostics arrive while cursor has NOT moved.
+    let semi_after = app.lsp_position_to_byte_offset(LspPosition::new(1, 14));
+    app.active_viewport_mut().set_cursor_index(semi_after);
+    app.active_document_mut().mode = Mode::Insert;
+    press_key(&mut app, KeyCode::Backspace);
+    press_key(&mut app, KeyCode::Esc);
+    assert!(footer_text(&app).contains("Saved"));
+
+    let v1 = app.active_document().lsp.version();
+    let mut rustc_err = make_diag(
+        1,
+        13,
+        13,
+        DiagnosticSeverity::Error,
+        "expected `;`, found `}`",
+    );
+    rustc_err.source = Some("rustc".to_string());
+    let mut ra_err = make_diag(
+        1,
+        13,
+        13,
+        DiagnosticSeverity::Error,
+        "Syntax Error: expected SEMICOLON",
+    );
+    ra_err.source = Some("rust-analyzer".to_string());
+
+    // Even while background progress (e.g. cargo check) is active, the cursor-line
+    // diagnostic message must be visible immediately without moving the cursor.
+    app.lsp.push_progress_for_test(
+        ProgressToken::String("rust-analyzer/flycheck/0".to_string()),
+        "cargo check".to_string(),
+        None,
+        None,
+    );
+    app.handle_lsp_diagnostics(&doc_uri, Some(v1), vec![ra_err, rustc_err.clone()]);
+    let text_after_diag = footer_text(&app);
+    assert!(
+        text_after_diag.contains("E:2"),
+        "expected error count in footer, got: {text_after_diag:?}"
+    );
+    assert!(
+        text_after_diag.contains("Syntax Error: expected SEMICOLON")
+            || text_after_diag.contains("expected `;`, found `}`"),
+        "expected cursor-line diagnostic message immediately without moving, got: {text_after_diag:?}"
+    );
+
+    // 2. Manual Ctrl-s while already sitting on an error line must not hide the diagnostic message.
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+    let text_after_save = footer_text(&app);
+    assert!(
+        text_after_save.contains("Syntax Error: expected SEMICOLON")
+            || text_after_save.contains("expected `;`, found `}`"),
+        "passive Saved status must not hide cursor-line diagnostic, got: {text_after_save:?}"
+    );
+
+    // 3. Completed "Formatted" / "Applied: ..." status yields when diagnostics arrive on cursor line.
+    app.set_lsp_status("Formatted", MessageType::Info);
+    assert!(footer_text(&app).contains("Formatted"));
+    app.handle_lsp_diagnostics(&doc_uri, Some(v1), vec![rustc_err.clone()]);
+    assert!(
+        footer_text(&app).contains("expected `;`, found `}`"),
+        "fresh diagnostic on cursor line should supersede completed Formatted status, got: {:?}",
+        footer_text(&app)
+    );
+
+    // 4. Error/Warning and in-flight statuses still take precedence over diagnostics.
+    app.set_lsp_status("Save failed: disk full", MessageType::Error);
+    assert!(footer_text(&app).contains("Save failed: disk full"));
+    app.handle_lsp_diagnostics(&doc_uri, Some(v1), vec![rustc_err]);
+    assert!(footer_text(&app).contains("Save failed: disk full"));
+
+    app.set_lsp_status("Requesting code actions...", MessageType::Info);
+    assert!(footer_text(&app).contains("Requesting code actions..."));
+}
+
 fn press_key(app: &mut App, code: KeyCode) {
     app.handle_key_event(KeyEvent::new(code, KeyModifiers::NONE));
 }
@@ -1258,7 +1675,10 @@ fn formatting_applies_edits_preserves_cursor_undoes_and_discards_stale() {
     let (lsp_tx, lsp_rx) = mpsc::channel();
     let original = "fn main(){let x=1;}\n";
     let formatted = "fn main() {\n    let x = 1;\n}\n";
+    let mem = crate::fs::MemoryFs::new();
+    mem.add_file("src/main.rs", original);
     let mut app = App::with_viewport(original, 80, 24, false, "src/main.rs".to_string(), ui_rx);
+    app.set_fs(mem);
     app.active_document_mut().compute_line_starts_with_no_wrap();
     app.lsp.attach_channel_for_test(lsp_tx);
     app.lsp_did_open();
@@ -1996,6 +2416,7 @@ fn grapheme_movement_wide_chars_and_crlf_backspace() {
 fn vim_paste_visual_delete_and_repeat_keys() {
     let (_tx, rx) = mpsc::channel();
     let mut app = App::with_viewport("ab", 20, 10, false, "test.txt".to_string(), rx);
+    app.set_fs(crate::fs::MemoryFs::new());
     app.active_document_mut().compute_line_starts_with_no_wrap();
     app.active_document_mut().yank_buffer = "X".to_string();
     app.active_document_mut().yank_is_linewise = false;
@@ -2030,6 +2451,7 @@ fn vim_paste_visual_delete_and_repeat_keys() {
         "test.txt".to_string(),
         rx3,
     );
+    linewise.set_fs(crate::fs::MemoryFs::new());
     linewise
         .active_document_mut()
         .compute_line_starts_with_no_wrap();
@@ -2043,6 +2465,7 @@ fn vim_paste_visual_delete_and_repeat_keys() {
     // dd on the last line removes it and clamps the Normal cursor.
     let (_tx4, rx4) = mpsc::channel();
     let mut last = App::with_viewport("a\nb", 20, 10, false, "test.txt".to_string(), rx4);
+    last.set_fs(crate::fs::MemoryFs::new());
     last.active_document_mut()
         .compute_line_starts_with_no_wrap();
     last.active_viewport_mut().set_cursor_index(2);

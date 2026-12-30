@@ -515,6 +515,7 @@ impl FileExplorer {
 impl App {
     pub(super) fn open_file_explorer(&mut self) {
         self.explorer.open(&*self.fs);
+        self.refresh_git_branch();
     }
 
     pub(super) fn handle_explorer_key(&mut self, key: KeyEvent) {

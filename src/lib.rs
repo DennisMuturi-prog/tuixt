@@ -5,6 +5,7 @@
 pub mod app;
 pub mod buffer;
 pub mod fs;
+pub mod git;
 pub mod language;
 pub mod lsp;
 pub mod piece_tree;

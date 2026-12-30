@@ -323,9 +323,6 @@ impl EditorDocument {
     }
 
     fn apply_diagnostics_line_edits(&mut self, line_edits: &LineEdits) -> Vec<Diagnostic> {
-        if self.diagnostics.is_empty() {
-            return Vec::new();
-        }
         match line_edits {
             LineEdits::Single(line_edit) => {
                 let (start_l, old_end_l, new_end_l) = line_edit.as_u32_triple();
