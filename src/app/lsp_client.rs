@@ -34,11 +34,7 @@ impl App {
             .and_then(|ws| ws.active().completion.loading_deadline())
     }
     pub(super) fn byte_offset_to_lsp_position(&self, byte_offset: usize) -> LspPosition {
-        let tree = self.active_document().tree();
-        let clamped = byte_offset.min(tree.get_tree_len());
-        let (line, line_start) = tree.get_line_and_offset_at(clamped);
-        let col = tree.utf16_len_in_range(line_start, clamped);
-        LspPosition::new(u32::try_from(line).unwrap_or(u32::MAX), col)
+        super::document::byte_offset_to_lsp_position(self.active_document().tree(), byte_offset)
     }
     pub(super) fn lsp_position_to_byte_offset(&self, pos: LspPosition) -> usize {
         self.active_document().tree().utf16_col_to_byte_offset(
