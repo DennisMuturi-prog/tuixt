@@ -153,14 +153,16 @@ fn compiled_highlights(language: Language) -> Option<&'static CompiledHighlights
     static RUST: OnceLock<Option<CompiledHighlights>> = OnceLock::new();
     static C: OnceLock<Option<CompiledHighlights>> = OnceLock::new();
     static GO: OnceLock<Option<CompiledHighlights>> = OnceLock::new();
+    static HTML: OnceLock<Option<CompiledHighlights>> = OnceLock::new();
+    static CSS: OnceLock<Option<CompiledHighlights>> = OnceLock::new();
 
     let cell = match language {
         Language::Rust => &RUST,
         Language::C => &C,
         Language::Go => &GO,
+        Language::Html => &HTML,
+        Language::Css => &CSS,
         Language::Cpp => return None,
-        #[cfg(test)]
-        Language::SyntaxOnlyTest => return None,
     };
     cell.get_or_init(|| {
         let (ts_lang, highlights_query_source) = language.tree_sitter_grammar()?;
@@ -763,6 +765,232 @@ mod tests {
     }
 
     #[test]
+    fn html_highlighter_styles_tokens_probes_strings_and_invalidates_cache() {
+        let source = concat!(
+            "<!DOCTYPE html>\n",
+            "<!-- header comment -->\n",
+            "<div id=\"app\" class='main' data-flag>\n",
+            "  <p>Hello &amp; &#169;</p>\n",
+            "  <br />\n",
+            "</div>\n",
+        );
+        let mut tree = PieceTree::new(source);
+        let mut hl = SyntaxHighlighter::for_path("index.html", source).unwrap();
+        assert!(!hl.has_parse_error());
+
+        let first = hl.prepare_window(&tree, 0..source.len()).highlight(&tree);
+        let second = hl.prepare_window(&tree, 0..source.len()).highlight(&tree);
+        assert!(Rc::ptr_eq(&first, &second));
+
+        let resolved_style_at = |needle: &str| {
+            let start = source.find(needle).expect("needle present in HTML source");
+            let mut resolved: Option<Style> = None;
+            first.for_each_overlapping(start..start + 1, |span| {
+                resolved = Some(match resolved {
+                    Some(existing) => existing.patch(span.style),
+                    None => span.style,
+                });
+            });
+            resolved.expect("expected syntax style for HTML token")
+        };
+
+        assert_eq!(resolved_style_at("<!DOCTYPE"), style_for_capture("keyword"));
+        assert_eq!(resolved_style_at("DOCTYPE"), style_for_capture("keyword"));
+        assert_eq!(
+            resolved_style_at("<!-- header"),
+            style_for_capture("comment")
+        );
+        assert_eq!(
+            resolved_style_at("<div"),
+            style_for_capture("tag.delimiter")
+        );
+        assert_eq!(resolved_style_at("div id"), style_for_capture("tag"));
+        assert_eq!(resolved_style_at("id="), style_for_capture("tag.attribute"));
+        assert_eq!(resolved_style_at("=\"app\""), style_for_capture("operator"));
+        assert_eq!(resolved_style_at("\"app\""), style_for_capture("string"));
+        assert_eq!(resolved_style_at("app\""), style_for_capture("string"));
+        assert_eq!(
+            resolved_style_at("class="),
+            style_for_capture("tag.attribute")
+        );
+        assert_eq!(resolved_style_at("'main'"), style_for_capture("string"));
+        assert_eq!(
+            resolved_style_at("data-flag"),
+            style_for_capture("tag.attribute")
+        );
+        assert_eq!(
+            resolved_style_at(">\n  <p>"),
+            style_for_capture("tag.delimiter")
+        );
+        assert_eq!(resolved_style_at("&amp;"), style_for_capture("escape"));
+        assert_eq!(resolved_style_at("&#169;"), style_for_capture("escape"));
+        assert_eq!(resolved_style_at("br />"), style_for_capture("tag"));
+        assert_eq!(resolved_style_at("/>"), style_for_capture("tag.delimiter"));
+        assert_eq!(
+            resolved_style_at("</div>"),
+            style_for_capture("tag.delimiter")
+        );
+
+        let probe_inside = |needle: &str| source.find(needle).unwrap() + 2;
+        assert!(hl.is_in_comment_or_string(&tree, probe_inside("<!-- header")));
+        assert!(hl.is_in_comment_or_string(&tree, probe_inside("\"app\"")));
+        assert!(hl.is_in_comment_or_string(&tree, probe_inside("'main'")));
+        assert!(!hl.is_in_comment_or_string(&tree, probe_inside("div id")));
+        assert!(!hl.is_in_comment_or_string(&tree, probe_inside("Hello")));
+
+        tree.insert("<!-- top -->\n", 0);
+        hl.apply_edit(
+            &tree,
+            SyntaxEdit {
+                start_byte: 0,
+                old_end_byte: 0,
+                new_end_byte: 13,
+                start_position: Point::new(0, 0),
+                old_end_position: Point::new(0, 0),
+                new_end_position: Point::new(1, 0),
+            },
+        );
+        let after = hl.prepare_window(&tree, 0..tree.len()).highlight(&tree);
+        assert!(!Rc::ptr_eq(&first, &after));
+        assert!(!hl.has_parse_error());
+
+        // Also verify `.htm` files construct an HTML highlighter.
+        let htm_hl = SyntaxHighlighter::for_path("legacy.htm", "<p>ok</p>\n").unwrap();
+        assert!(!htm_hl.has_parse_error());
+    }
+
+    #[test]
+    fn css_highlighter_styles_tokens_probes_strings_and_invalidates_cache() {
+        let source = concat!(
+            "/* theme styles */\n",
+            "@media screen and (min-width: 768px) {\n",
+            "  * { box-sizing: border-box; }\n",
+            "  div.card#hero > a:hover, p::before {\n",
+            "    --accent: #cba6f7;\n",
+            "    color: var(--accent);\n",
+            "    display: flex;\n",
+            "    padding: 16px 1.5rem !important;\n",
+            "    width: calc(100% - 2 * 8px);\n",
+            "    content: \"hi\\n\";\n",
+            "  }\n",
+            "  input[data-kind=\"primary\"] { border: 1px solid #fff; }\n",
+            "}\n",
+        );
+        let mut tree = PieceTree::new(source);
+        let mut hl = SyntaxHighlighter::for_path("app.css", source).unwrap();
+        assert!(!hl.has_parse_error());
+
+        let first = hl.prepare_window(&tree, 0..source.len()).highlight(&tree);
+        let second = hl.prepare_window(&tree, 0..source.len()).highlight(&tree);
+        assert!(Rc::ptr_eq(&first, &second));
+
+        let resolved_style_at = |needle: &str| {
+            let start = source.find(needle).expect("needle present in CSS source");
+            let mut resolved: Option<Style> = None;
+            first.for_each_overlapping(start..start + 1, |span| {
+                resolved = Some(match resolved {
+                    Some(existing) => existing.patch(span.style),
+                    None => span.style,
+                });
+            });
+            resolved.expect("expected syntax style for CSS token")
+        };
+
+        assert_eq!(resolved_style_at("/* theme"), style_for_capture("comment"));
+        assert_eq!(resolved_style_at("@media"), style_for_capture("keyword"));
+        assert_eq!(resolved_style_at("and ("), style_for_capture("operator"));
+        assert_eq!(
+            resolved_style_at("min-width"),
+            style_for_capture("property")
+        );
+        assert_eq!(resolved_style_at("768px"), style_for_capture("number"));
+        assert_eq!(resolved_style_at("px)"), style_for_capture("type"));
+        assert_eq!(resolved_style_at("* {"), style_for_capture("tag"));
+        assert_eq!(resolved_style_at("div.card"), style_for_capture("tag"));
+        assert_eq!(resolved_style_at("card#hero"), style_for_capture("type"));
+        assert_eq!(
+            resolved_style_at("#hero >"),
+            style_for_capture("punctuation.delimiter")
+        );
+        assert_eq!(resolved_style_at("hero >"), style_for_capture("label"));
+        assert_eq!(
+            resolved_style_at("> a:hover"),
+            style_for_capture("operator")
+        );
+        assert_eq!(resolved_style_at("a:hover"), style_for_capture("tag"));
+        assert_eq!(resolved_style_at("hover,"), style_for_capture("attribute"));
+        assert_eq!(resolved_style_at("p::before"), style_for_capture("tag"));
+        assert_eq!(
+            resolved_style_at("before {"),
+            style_for_capture("attribute")
+        );
+        assert_eq!(
+            resolved_style_at("--accent:"),
+            style_for_capture("variable")
+        );
+        assert_eq!(resolved_style_at("#cba6f7"), style_for_capture("constant"));
+        assert_eq!(resolved_style_at("color:"), style_for_capture("property"));
+        assert_eq!(resolved_style_at("var("), style_for_capture("function"));
+        assert_eq!(
+            resolved_style_at("--accent)"),
+            style_for_capture("variable")
+        );
+        assert_eq!(resolved_style_at("display:"), style_for_capture("property"));
+        assert_eq!(resolved_style_at("flex;"), style_for_capture("constant"));
+        assert_eq!(resolved_style_at("16px"), style_for_capture("number"));
+        assert_eq!(resolved_style_at("1.5rem"), style_for_capture("number"));
+        assert_eq!(resolved_style_at("rem "), style_for_capture("type"));
+        assert_eq!(
+            resolved_style_at("!important"),
+            style_for_capture("keyword")
+        );
+        assert_eq!(resolved_style_at("calc("), style_for_capture("function"));
+        assert_eq!(resolved_style_at("% -"), style_for_capture("type"));
+        assert_eq!(resolved_style_at("* 8px"), style_for_capture("operator"));
+        assert_eq!(resolved_style_at("\"hi\\n\""), style_for_capture("string"));
+        assert_eq!(resolved_style_at("\\n\""), style_for_capture("escape"));
+        assert_eq!(
+            resolved_style_at("data-kind"),
+            style_for_capture("attribute")
+        );
+        assert_eq!(
+            resolved_style_at("{ box-sizing"),
+            style_for_capture("punctuation.bracket")
+        );
+        assert_eq!(
+            resolved_style_at("[data-kind"),
+            style_for_capture("punctuation.bracket")
+        );
+        assert_eq!(
+            resolved_style_at("::before"),
+            style_for_capture("punctuation.delimiter")
+        );
+
+        let probe_inside = |needle: &str| source.find(needle).unwrap() + 2;
+        assert!(hl.is_in_comment_or_string(&tree, probe_inside("/* theme")));
+        assert!(hl.is_in_comment_or_string(&tree, probe_inside("\"hi\\n\"")));
+        assert!(hl.is_in_comment_or_string(&tree, probe_inside("\"primary\"")));
+        assert!(!hl.is_in_comment_or_string(&tree, probe_inside("display:")));
+        assert!(!hl.is_in_comment_or_string(&tree, probe_inside("div.card")));
+
+        tree.insert("/* top */\n", 0);
+        hl.apply_edit(
+            &tree,
+            SyntaxEdit {
+                start_byte: 0,
+                old_end_byte: 0,
+                new_end_byte: 10,
+                start_position: Point::new(0, 0),
+                old_end_position: Point::new(0, 0),
+                new_end_position: Point::new(1, 0),
+            },
+        );
+        let after = hl.prepare_window(&tree, 0..tree.len()).highlight(&tree);
+        assert!(!Rc::ptr_eq(&first, &after));
+        assert!(!hl.has_parse_error());
+    }
+
+    #[test]
     fn highlighters_for_same_language_reuse_compiled_query() {
         let first = SyntaxHighlighter::new(Language::Rust, "fn a() {}\n").unwrap();
         let second = SyntaxHighlighter::new(Language::Rust, "fn b() {}\n").unwrap();
@@ -770,6 +998,12 @@ mod tests {
         let go_first = SyntaxHighlighter::new(Language::Go, "package a\n").unwrap();
         let go_second = SyntaxHighlighter::new(Language::Go, "package b\n").unwrap();
         assert!(std::ptr::eq(go_first.highlights, go_second.highlights));
+        let html_first = SyntaxHighlighter::new(Language::Html, "<div>a</div>\n").unwrap();
+        let html_second = SyntaxHighlighter::new(Language::Html, "<p>b</p>\n").unwrap();
+        assert!(std::ptr::eq(html_first.highlights, html_second.highlights));
+        let css_first = SyntaxHighlighter::new(Language::Css, "a { color: red; }\n").unwrap();
+        let css_second = SyntaxHighlighter::new(Language::Css, "p { margin: 0; }\n").unwrap();
+        assert!(std::ptr::eq(css_first.highlights, css_second.highlights));
         assert!(SyntaxHighlighter::new(Language::Cpp, "int main() {}\n").is_none());
     }
 

@@ -583,6 +583,15 @@ fn stderr_filter_for_other_servers_surfaces_only_errors_and_warnings() {
             MessageType::Error,
         ))
     );
+
+    for lang in [Language::Html, Language::Css] {
+        let mut syntax_only_filter = StderrLogFilter::new(lang);
+        assert_eq!(syntax_only_filter.filter_line("INFO idle"), None);
+        assert_eq!(
+            syntax_only_filter.filter_line("ERROR unexpected stderr"),
+            Some(("ERROR unexpected stderr".to_string(), MessageType::Error))
+        );
+    }
 }
 
 #[test]
@@ -845,20 +854,14 @@ fn build_client_capabilities_and_initialize_params_advertise_workspace_and_resol
             }
         }))
     );
-    assert_eq!(
-        build_initialize_params(Language::C, Some(root_uri.clone()), "workspace".to_string())
-            .initialization_options,
-        None
-    );
-    assert_eq!(
-        build_initialize_params(
-            Language::Go,
-            Some(root_uri.clone()),
-            "workspace".to_string()
-        )
-        .initialization_options,
-        None
-    );
+    for lang in [Language::C, Language::Go, Language::Html, Language::Css] {
+        assert_eq!(
+            build_initialize_params(lang, Some(root_uri.clone()), "workspace".to_string())
+                .initialization_options,
+            None,
+            "expected no custom initialization_options for {lang:?}"
+        );
+    }
     match params.workspace_folders_initialize_params.workspace_folders {
         Some(WorkspaceFolders::WorkspaceFolderList(folders)) => {
             assert_eq!(folders.len(), 1);
@@ -1737,11 +1740,13 @@ fn parse_initialize_response_debug_impls_and_setup_failure_paths() {
 
 #[test]
 fn process_transport_connect_rejects_language_without_server_command() {
-    let err = ProcessTransport
-        .connect(Language::SyntaxOnlyTest)
-        .expect_err("syntax-only language must fail cleanly without spawning");
-    assert!(
-        err.contains("no LSP server"),
-        "expected descriptive error message, got: {err:?}"
-    );
+    for lang in [Language::Html, Language::Css] {
+        let err = ProcessTransport
+            .connect(lang)
+            .expect_err("syntax-only language must fail cleanly without spawning");
+        assert!(
+            err.contains("no LSP server"),
+            "expected descriptive error message for {lang:?}, got: {err:?}"
+        );
+    }
 }

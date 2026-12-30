@@ -54,7 +54,8 @@ A terminal-first text editor written from scratch in Rust, built on low-level te
 
 ### Syntax highlighting
 
-- Rust highlighting is powered by `tree-sitter-rust`, C highlighting by `tree-sitter-c`, and Go highlighting by `tree-sitter-go`, all with query-driven capture styles. (C++ files use `clangd` for LSP features without a bundled tree-sitter grammar.)
+- Rust highlighting is powered by `tree-sitter-rust`, C highlighting by `tree-sitter-c`, Go highlighting by `tree-sitter-go`, HTML (`.html`/`.htm`) highlighting by `tree-sitter-html`, and CSS (`.css`) highlighting by `tree-sitter-css`, all with query-driven capture styles.
+- HTML and CSS are syntax-only languages (highlighted without spawning an LSP server); C++ files use `clangd` for LSP features without a bundled tree-sitter grammar.
 - Highlighting is recomputed incrementally and cached per viewport/generation.
 
 ## Key reference

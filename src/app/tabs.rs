@@ -846,12 +846,14 @@ mod tests {
     }
 
     #[test]
-    fn syntax_only_file_never_starts_lsp_sends_did_open_or_tears_down_active_session() {
+    fn html_and_css_files_enable_syntax_without_starting_lsp_or_disrupting_active_session() {
         let mem = crate::fs::MemoryFs::with_cwd("/ws");
         mem.add_file("/ws/Cargo.toml", "[package]\nname = \"ws\"\n");
         mem.add_file("/ws/src/main.rs", "fn main() {}\n");
-        mem.add_file("/ws/view.syntaxonly", "<div>hi</div>\n");
-        mem.add_file("/ws/target.syntaxonly", "<p>target</p>\n");
+        mem.add_file("/ws/index.html", "<div>hi</div>\n");
+        mem.add_file("/ws/legacy.htm", "<p>legacy</p>\n");
+        mem.add_file("/ws/styles.css", "body { color: #cba6f7; }\n");
+        mem.add_file("/ws/target.html", "<p>target</p>\n");
 
         let (_tx, rx) = mpsc::channel();
         let mut app = App::new_init(80, 24, rx);
@@ -866,11 +868,17 @@ mod tests {
             LspHandle::noop(session_id)
         });
 
-        // Opening a syntax-only file first never invokes the LSP starter.
-        app.open_file_in_tab("/ws/view.syntaxonly", OpenMode::ExistingOnly)
-            .unwrap();
-        assert!(started.lock().unwrap().is_empty());
-        assert!(!app.lsp.has_session());
+        // Opening `.html`, `.htm`, and `.css` tabs attaches syntax highlighting
+        // and never invokes the LSP starter.
+        for path in ["/ws/index.html", "/ws/legacy.htm", "/ws/styles.css"] {
+            app.open_file_in_tab(path, OpenMode::ExistingOnly).unwrap();
+            assert!(
+                app.active_document().syntax().is_some(),
+                "expected syntax highlighter for {path}"
+            );
+            assert!(started.lock().unwrap().is_empty());
+            assert!(!app.lsp.has_session());
+        }
 
         // Opening a Rust file starts rust-analyzer and becomes ready.
         app.open_file_in_tab("/ws/src/main.rs", OpenMode::ExistingOnly)
@@ -888,25 +896,32 @@ mod tests {
         // Drain the didOpen sent for main.rs.
         let _ = lsp_rx.try_recv();
 
-        // Switching back to the syntax-only tab keeps rust-analyzer alive and sends no didOpen.
-        app.switch_tab(0);
+        // Switching across `.html`, `.htm`, and `.css` tabs keeps rust-analyzer alive
+        // and sends no didOpen or didChange notifications.
+        for tab_idx in [0, 1, 2] {
+            app.switch_tab(tab_idx);
+            assert_eq!(*started.lock().unwrap(), vec![(Language::Rust, 1)]);
+            assert!(app.lsp.is_active_session(1));
+            assert!(app.lsp.is_ready());
+            assert!(!app.active_document().lsp.is_open());
+            assert!(matches!(lsp_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+
+            app.active_document_mut().mode = Mode::Insert;
+            app.handle_key_event(KeyEvent::new(
+                KeyCode::Char('x'),
+                crossterm::event::KeyModifiers::NONE,
+            ));
+            assert!(matches!(lsp_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        }
+
+        // Switching back to Rust preserves the active session without restarting.
+        app.switch_tab(3);
         assert_eq!(*started.lock().unwrap(), vec![(Language::Rust, 1)]);
         assert!(app.lsp.is_active_session(1));
         assert!(app.lsp.is_ready());
-        assert!(!app.active_document().lsp.is_open());
-        assert!(matches!(lsp_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
 
-        // Editing the syntax-only buffer sends no LSP notifications.
-        app.active_document_mut().mode = Mode::Insert;
-        app.handle_key_event(KeyEvent::new(
-            KeyCode::Char('x'),
-            crossterm::event::KeyModifiers::NONE,
-        ));
-        assert!(matches!(lsp_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
-
-        // Definition navigation from Rust to a syntax-only target does not inherit the workspace root.
-        app.switch_tab(1);
-        let target_uri = gen_lsp_types::Uri::from("file:///ws/target.syntaxonly".to_string());
+        // Definition navigation from Rust to an HTML target does not inherit the workspace root.
+        let target_uri = gen_lsp_types::Uri::from("file:///ws/target.html".to_string());
         app.handle_lsp_definition(&[gen_lsp_types::Location::new(
             target_uri,
             gen_lsp_types::Range::new(
@@ -914,7 +929,7 @@ mod tests {
                 gen_lsp_types::Position::new(0, 0),
             ),
         )]);
-        assert_eq!(app.active_document().file_path, "/ws/target.syntaxonly");
+        assert_eq!(app.active_document().file_path, "/ws/target.html");
         assert_eq!(
             *app.active_document().lsp_root_policy(),
             LspRootPolicy::DetectFromPath

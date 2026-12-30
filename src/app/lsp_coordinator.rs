@@ -1730,30 +1730,30 @@ mod tests {
         let fs = crate::fs::MemoryFs::with_cwd("/ws");
         fs.add_file("/ws/Cargo.toml", "[package]\nname = \"ws\"\n");
         fs.add_file("/ws/src/main.rs", "fn main() {}\n");
-        fs.add_file("/ws/page.syntaxonly", "hello\n");
+        fs.add_file("/ws/index.html", "<div>hello</div>\n");
+        fs.add_file("/ws/legacy.htm", "<p>hello</p>\n");
+        fs.add_file("/ws/app.css", "body { color: red; }\n");
 
-        // LspRootPolicy::resolve_root returns None for a syntax-only language
+        // LspRootPolicy::resolve_root returns None for syntax-only languages
         // even when configured with an Inherited root policy.
         let inherited = LspRootPolicy::Inherited {
             server_command: "rust-analyzer",
             root_path: Some(PathBuf::from("/ws")),
         };
-        assert_eq!(
-            inherited.resolve_root(
-                Language::SyntaxOnlyTest,
-                Some(Path::new("/ws/page.syntaxonly")),
-                &fs
-            ),
-            None
-        );
-        assert_eq!(
-            LspRootPolicy::DetectFromPath.resolve_root(
-                Language::SyntaxOnlyTest,
-                Some(Path::new("/ws/page.syntaxonly")),
-                &fs
-            ),
-            None
-        );
+        for (lang, path) in [
+            (Language::Html, "/ws/index.html"),
+            (Language::Html, "/ws/legacy.htm"),
+            (Language::Css, "/ws/app.css"),
+        ] {
+            assert_eq!(
+                inherited.resolve_root(lang, Some(Path::new(path)), &fs),
+                None
+            );
+            assert_eq!(
+                LspRootPolicy::DetectFromPath.resolve_root(lang, Some(Path::new(path)), &fs),
+                None
+            );
+        }
         assert_eq!(
             inherited.resolve_root(Language::Rust, Some(Path::new("/other/lib.rs")), &fs),
             Some(PathBuf::from("/ws"))
@@ -1767,26 +1767,38 @@ mod tests {
             starts_for_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             LspHandle::noop(session_id)
         });
-        assert!(!coord.matches_server_command(Language::SyntaxOnlyTest));
-        assert_eq!(
-            coord.ensure_session(Language::SyntaxOnlyTest, None),
-            SessionTransition::NoServer
-        );
+        for lang in [Language::Html, Language::Css] {
+            assert!(!coord.matches_server_command(lang));
+            assert_eq!(
+                coord.ensure_session(lang, None),
+                SessionTransition::NoServer
+            );
+        }
         assert_eq!(starts.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert!(!coord.has_session());
 
-        // Active Rust session: syntax-only language does not match, does not inherit root,
+        // Active Rust session: syntax-only languages do not match, do not inherit root,
         // and ensure_session returns NoServer without tearing down the active session or spawning.
         assert_eq!(
             coord.ensure_session(Language::Rust, Some(PathBuf::from("/ws"))),
             SessionTransition::Started
         );
         let rust_id = coord.session_id().expect("active rust session");
-        assert!(!coord.matches_server_command(Language::SyntaxOnlyTest));
-        assert_eq!(
-            coord.definition_target_root_policy(Path::new("/ws/page.syntaxonly")),
-            LspRootPolicy::DetectFromPath
-        );
+        for (lang, path) in [
+            (Language::Html, "/ws/index.html"),
+            (Language::Html, "/ws/legacy.htm"),
+            (Language::Css, "/ws/app.css"),
+        ] {
+            assert!(!coord.matches_server_command(lang));
+            assert_eq!(
+                coord.definition_target_root_policy(Path::new(path)),
+                LspRootPolicy::DetectFromPath
+            );
+            assert_eq!(
+                coord.ensure_session(lang, None),
+                SessionTransition::NoServer
+            );
+        }
         assert_eq!(
             coord.definition_target_root_policy(Path::new("/ws/src/lib.rs")),
             LspRootPolicy::Inherited {
@@ -1794,17 +1806,13 @@ mod tests {
                 root_path: Some(PathBuf::from("/ws")),
             }
         );
-        assert_eq!(
-            coord.ensure_session(Language::SyntaxOnlyTest, None),
-            SessionTransition::NoServer
-        );
         assert_eq!(starts.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert!(coord.is_active_session(rust_id));
 
         // If a session itself has no server command, definition_target_root_policy does not inherit.
         coord.set_session_for_test(
             99,
-            Language::SyntaxOnlyTest,
+            Language::Html,
             Some(PathBuf::from("/ws")),
             LspHandle::noop(99),
         );
@@ -1813,10 +1821,15 @@ mod tests {
             LspRootPolicy::DetectFromPath
         );
         assert_eq!(
-            coord.definition_target_root_policy(Path::new("/ws/page.syntaxonly")),
+            coord.definition_target_root_policy(Path::new("/ws/index.html")),
             LspRootPolicy::DetectFromPath
         );
-        assert!(!coord.matches_server_command(Language::SyntaxOnlyTest));
+        assert_eq!(
+            coord.definition_target_root_policy(Path::new("/ws/app.css")),
+            LspRootPolicy::DetectFromPath
+        );
+        assert!(!coord.matches_server_command(Language::Html));
+        assert!(!coord.matches_server_command(Language::Css));
         assert!(!coord.matches_server_command(Language::Rust));
     }
 }

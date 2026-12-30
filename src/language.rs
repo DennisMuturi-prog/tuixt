@@ -42,6 +42,154 @@ const GO_COMMENT_AND_STRING_KINDS: &[&str] = &[
     "rune_literal",
 ];
 
+const HTML_COMMENT_AND_STRING_KINDS: &[&str] = &["comment", "quoted_attribute_value"];
+
+const CSS_COMMENT_AND_STRING_KINDS: &[&str] = &["comment", "string_value"];
+
+/// HTML tree-sitter highlights query ordered for last-capture-wins patching.
+const HTML_HIGHLIGHTS_QUERY: &str = r#"
+(doctype) @keyword
+(tag_name) @tag
+(erroneous_end_tag_name) @tag
+(attribute_name) @tag.attribute
+(attribute_value) @string
+(quoted_attribute_value) @string
+(entity) @escape
+(comment) @comment
+
+"=" @operator
+
+(start_tag
+  ["<" ">"] @tag.delimiter)
+(end_tag
+  ["</" ">"] @tag.delimiter)
+(self_closing_tag
+  ["<" "/>"] @tag.delimiter)
+(erroneous_end_tag
+  ["</" ">"] @tag.delimiter)
+"#;
+
+/// CSS tree-sitter highlights query ordered for last-capture-wins patching:
+/// general selector and value captures appear before pseudo-selector,
+/// attribute, custom-property, and unit captures so specific roles take
+/// precedence over fallbacks.
+const CSS_HIGHLIGHTS_QUERY: &str = r##"
+; Selectors (general patterns first so specific overrides below win)
+
+(tag_name) @tag
+(nesting_selector) @tag
+(universal_selector) @tag
+(class_name) @type
+(id_name) @label
+(namespace_name) @type
+(keyframes_name) @label
+
+; Properties and values
+
+(property_name) @property
+(feature_name) @property
+(plain_value) @constant
+(keyword_query) @constant
+
+; Specific selector, attribute, and custom-property overrides
+
+(pseudo_element_selector
+  "::"
+  (tag_name) @attribute)
+(pseudo_class_selector
+  ":"
+  (class_name) @attribute)
+(attribute_name) @attribute
+(attribute_selector
+  (plain_value) @string)
+
+((property_name) @variable
+  (#match? @variable "^--"))
+((plain_value) @variable
+  (#match? @variable "^--"))
+
+; Functions
+
+(function_name) @function
+
+; At-rules and keywords
+
+[
+  "@charset"
+  "@import"
+  "@keyframes"
+  "@media"
+  "@namespace"
+  "@scope"
+  "@supports"
+] @keyword
+
+(at_keyword) @keyword
+(from) @keyword
+(to) @keyword
+(important) @keyword
+
+; Literals
+
+(string_value) @string
+(escape_sequence) @escape
+(color_value) @constant
+(integer_value) @number
+(float_value) @number
+(unit) @type
+
+; Operators
+
+[
+  "~"
+  ">"
+  "+"
+  "-"
+  "/"
+  "="
+  "^="
+  "|="
+  "~="
+  "$="
+  "*="
+  "and"
+  "or"
+  "not"
+  "only"
+  "of"
+] @operator
+
+(binary_expression
+  "*" @operator)
+
+; Punctuation
+
+[
+  "("
+  ")"
+  "["
+  "]"
+  "{"
+  "}"
+] @punctuation.bracket
+
+[
+  ","
+  "."
+  ":"
+  "::"
+  ";"
+] @punctuation.delimiter
+
+(id_selector
+  "#" @punctuation.delimiter)
+
+; Comments
+
+(comment) @comment
+(js_comment) @comment
+"##;
+
 /// Go tree-sitter highlights query ordered for last-capture-wins patching:
 /// generic identifier/field captures appear before function/method/parameter
 /// captures so specific roles take precedence over fallbacks.
@@ -200,9 +348,8 @@ pub enum Language {
     C,
     Cpp,
     Go,
-    /// Test-only syntax-only language without an LSP server.
-    #[cfg(test)]
-    SyntaxOnlyTest,
+    Html,
+    Css,
 }
 
 impl Language {
@@ -210,10 +357,6 @@ impl Language {
     #[must_use]
     pub fn from_path(path: impl AsRef<Path>) -> Option<Self> {
         let ext = path.as_ref().extension()?.to_str()?;
-        #[cfg(test)]
-        if ext.eq_ignore_ascii_case("syntaxonly") {
-            return Some(Self::SyntaxOnlyTest);
-        }
         if ext.eq_ignore_ascii_case("rs") {
             Some(Self::Rust)
         } else if ext.eq_ignore_ascii_case("c") || ext.eq_ignore_ascii_case("h") {
@@ -228,12 +371,16 @@ impl Language {
             Some(Self::Cpp)
         } else if ext.eq_ignore_ascii_case("go") {
             Some(Self::Go)
+        } else if ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm") {
+            Some(Self::Html)
+        } else if ext.eq_ignore_ascii_case("css") {
+            Some(Self::Css)
         } else {
             None
         }
     }
 
-    /// Parses a language identifier string (e.g. `"rust"`, `"c"`, `"cpp"`, `"go"`).
+    /// Parses a language identifier string (e.g. `"rust"`, `"c"`, `"cpp"`, `"go"`, `"html"`, `"css"`).
     #[must_use]
     pub fn from_id(id: &str) -> Option<Self> {
         match id {
@@ -241,6 +388,8 @@ impl Language {
             "c" => Some(Self::C),
             "cpp" => Some(Self::Cpp),
             "go" => Some(Self::Go),
+            "html" => Some(Self::Html),
+            "css" => Some(Self::Css),
             _ => None,
         }
     }
@@ -253,8 +402,7 @@ impl Language {
             Self::C => Some("c"),
             Self::Cpp => Some("cpp"),
             Self::Go => Some("go"),
-            #[cfg(test)]
-            Self::SyntaxOnlyTest => None,
+            Self::Html | Self::Css => None,
         }
     }
 
@@ -265,8 +413,7 @@ impl Language {
             Self::Rust => Some("rust-analyzer"),
             Self::C | Self::Cpp => Some("clangd"),
             Self::Go => Some("gopls"),
-            #[cfg(test)]
-            Self::SyntaxOnlyTest => None,
+            Self::Html | Self::Css => None,
         }
     }
 
@@ -281,9 +428,7 @@ impl Language {
     pub const fn server_args(self) -> &'static [&'static str] {
         match self {
             Self::C | Self::Cpp => &["--function-arg-placeholders=0"],
-            Self::Rust | Self::Go => &[],
-            #[cfg(test)]
-            Self::SyntaxOnlyTest => &[],
+            Self::Rust | Self::Go | Self::Html | Self::Css => &[],
         }
     }
 
@@ -295,8 +440,8 @@ impl Language {
             Self::C => "C",
             Self::Cpp => "C++",
             Self::Go => "GO",
-            #[cfg(test)]
-            Self::SyntaxOnlyTest => "SYNTAX_ONLY",
+            Self::Html => "HTML",
+            Self::Css => "CSS",
         }
     }
 
@@ -328,10 +473,6 @@ impl Language {
             "SHELL"
         } else if ext.eq_ignore_ascii_case("yaml") || ext.eq_ignore_ascii_case("yml") {
             "YAML"
-        } else if ext.eq_ignore_ascii_case("html") {
-            "HTML"
-        } else if ext.eq_ignore_ascii_case("css") {
-            "CSS"
         } else if ext.eq_ignore_ascii_case("txt") {
             "TEXT"
         } else {
@@ -346,8 +487,7 @@ impl Language {
             Self::Rust => find_rust_project_root(start_path, fs),
             Self::C | Self::Cpp => find_c_project_root(start_path, fs),
             Self::Go => find_go_project_root(start_path, fs),
-            #[cfg(test)]
-            Self::SyntaxOnlyTest => None,
+            Self::Html | Self::Css => None,
         }
     }
 
@@ -364,10 +504,10 @@ impl Language {
                 tree_sitter_c::HIGHLIGHT_QUERY,
             )),
             Self::Go => Some((tree_sitter_go::LANGUAGE.into(), GO_HIGHLIGHTS_QUERY)),
+            Self::Html => Some((tree_sitter_html::LANGUAGE.into(), HTML_HIGHLIGHTS_QUERY)),
+            Self::Css => Some((tree_sitter_css::LANGUAGE.into(), CSS_HIGHLIGHTS_QUERY)),
             // No tree-sitter-cpp grammar is bundled yet.
             Self::Cpp => None,
-            #[cfg(test)]
-            Self::SyntaxOnlyTest => None,
         }
     }
 
@@ -378,8 +518,8 @@ impl Language {
             Self::Rust => RUST_COMMENT_AND_STRING_KINDS,
             Self::C | Self::Cpp => C_COMMENT_AND_STRING_KINDS,
             Self::Go => GO_COMMENT_AND_STRING_KINDS,
-            #[cfg(test)]
-            Self::SyntaxOnlyTest => &[],
+            Self::Html => HTML_COMMENT_AND_STRING_KINDS,
+            Self::Css => CSS_COMMENT_AND_STRING_KINDS,
         }
     }
 }
@@ -555,6 +695,12 @@ mod tests {
         assert_eq!(Language::from_path("src/main.rs"), Some(Language::Rust));
         assert_eq!(Language::from_path("cmd/main.go"), Some(Language::Go));
         assert_eq!(Language::from_path("MAIN.GO"), Some(Language::Go));
+        assert_eq!(Language::from_path("index.html"), Some(Language::Html));
+        assert_eq!(Language::from_path("legacy/page.htm"), Some(Language::Html));
+        assert_eq!(Language::from_path("INDEX.HTML"), Some(Language::Html));
+        assert_eq!(Language::from_path("PAGE.HTM"), Some(Language::Html));
+        assert_eq!(Language::from_path("styles/app.css"), Some(Language::Css));
+        assert_eq!(Language::from_path("APP.CSS"), Some(Language::Css));
         assert_eq!(Language::from_path("notes.txt"), None);
 
         assert_eq!(Language::display_label_for_path("src/main.cxx"), "C++");
@@ -562,6 +708,9 @@ mod tests {
         assert_eq!(Language::display_label_for_path("src/main.hxx"), "C++");
         assert_eq!(Language::display_label_for_path("src/main.rs"), "RUST");
         assert_eq!(Language::display_label_for_path("cmd/main.go"), "GO");
+        assert_eq!(Language::display_label_for_path("index.html"), "HTML");
+        assert_eq!(Language::display_label_for_path("page.htm"), "HTML");
+        assert_eq!(Language::display_label_for_path("styles/app.css"), "CSS");
         assert_eq!(Language::display_label_for_path("Cargo.toml"), "TOML");
         assert_eq!(Language::display_label_for_path("README.md"), "MARKDOWN");
         assert_eq!(Language::display_label_for_path("data.bin"), "PLAIN");
@@ -585,10 +734,14 @@ mod tests {
                 "server for {lang:?}"
             );
         }
+        assert_eq!(Language::from_id("html"), Some(Language::Html));
+        assert_eq!(Language::from_id("css"), Some(Language::Css));
         assert_eq!(Language::from_id("python"), None);
         assert_eq!(Language::from_id(""), None);
         assert_eq!(Language::Rust.server_args(), &[] as &[&str]);
         assert_eq!(Language::Go.server_args(), &[] as &[&str]);
+        assert_eq!(Language::Html.server_args(), &[] as &[&str]);
+        assert_eq!(Language::Css.server_args(), &[] as &[&str]);
         assert_eq!(
             Language::C.server_args(),
             &["--function-arg-placeholders=0"]
@@ -600,21 +753,35 @@ mod tests {
     }
 
     #[test]
-    fn syntax_only_language_has_no_lsp_metadata() {
-        assert_eq!(
-            Language::from_path("index.syntaxonly"),
-            Some(Language::SyntaxOnlyTest)
-        );
-        assert!(!Language::SyntaxOnlyTest.has_lsp());
-        assert_eq!(Language::SyntaxOnlyTest.lsp_id(), None);
-        assert_eq!(Language::SyntaxOnlyTest.server_command(), None);
+    fn syntax_only_languages_have_no_lsp_metadata_or_project_root() {
+        let fs = MemoryFs::with_cwd("/ws");
+        fs.add_file("/ws/Cargo.toml", "[package]\nname = \"ws\"\n");
+        fs.add_file("/ws/index.html", "<!DOCTYPE html>\n");
+        fs.add_file("/ws/page.htm", "<p>hi</p>\n");
+        fs.add_file("/ws/app.css", "body { color: red; }\n");
+
+        for (lang, label, path) in [
+            (Language::Html, "HTML", "/ws/index.html"),
+            (Language::Html, "HTML", "/ws/page.htm"),
+            (Language::Css, "CSS", "/ws/app.css"),
+        ] {
+            assert_eq!(Language::from_path(path), Some(lang));
+            assert_eq!(lang.display_label(), label);
+            assert!(!lang.has_lsp());
+            assert_eq!(lang.lsp_id(), None);
+            assert_eq!(lang.server_command(), None);
+            assert_eq!(lang.server_args(), &[] as &[&str]);
+            assert_eq!(lang.find_project_root(Path::new(path), &fs), None);
+        }
     }
 
     #[test]
-    fn tree_sitter_grammar_covers_rust_c_and_go() {
+    fn tree_sitter_grammar_covers_supported_grammars() {
         assert!(Language::Rust.tree_sitter_grammar().is_some());
         assert!(Language::C.tree_sitter_grammar().is_some());
         assert!(Language::Go.tree_sitter_grammar().is_some());
+        assert!(Language::Html.tree_sitter_grammar().is_some());
+        assert!(Language::Css.tree_sitter_grammar().is_some());
         assert!(Language::Cpp.tree_sitter_grammar().is_none());
     }
 

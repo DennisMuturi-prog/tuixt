@@ -2532,25 +2532,24 @@ mod tests {
 
     #[test]
     fn footer_never_shows_lsp_starting_for_syntax_only_language() {
-        let (_tx, rx) = mpsc::channel();
-        let syntax_app = App::with_viewport(
-            "<div>hi</div>\n",
-            80,
-            24,
-            true,
-            "index.syntaxonly".to_string(),
-            rx,
-        );
-        let syntax_footer: String = syntax_app
-            .build_logs_footer()
-            .spans
-            .iter()
-            .map(|span| span.content.as_ref())
-            .collect();
-        assert!(
-            !syntax_footer.contains("LSP starting..."),
-            "syntax-only file must not show 'LSP starting...', got: {syntax_footer:?}"
-        );
+        for (path, content) in [
+            ("index.html", "<div>hi</div>\n"),
+            ("page.htm", "<p>hi</p>\n"),
+            ("styles.css", "body { color: red; }\n"),
+        ] {
+            let (_tx, rx) = mpsc::channel();
+            let syntax_app = App::with_viewport(content, 80, 24, true, path.to_string(), rx);
+            let syntax_footer: String = syntax_app
+                .build_logs_footer()
+                .spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect();
+            assert!(
+                !syntax_footer.contains("LSP starting..."),
+                "syntax-only file {path} must not show 'LSP starting...', got: {syntax_footer:?}"
+            );
+        }
 
         let (_tx2, rx2) = mpsc::channel();
         let rust_app =
