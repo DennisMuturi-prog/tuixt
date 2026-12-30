@@ -343,7 +343,7 @@ pub(super) enum DocumentEditDelta {
         end: LspPosition,
         text: String,
     },
-    /// Document changed in a way requiring a full-document sync (undo/redo).
+    /// Fallback full-document sync when an incremental range cannot be derived.
     Full,
 }
 
@@ -376,6 +376,50 @@ fn byte_offset_to_ts_point(tree: &PieceTree, byte_offset: usize) -> Point {
     let clamped = byte_offset.min(tree.get_tree_len());
     let (line, line_start) = tree.get_line_and_offset_at(clamped);
     Point::new(line, clamped.saturating_sub(line_start))
+}
+
+fn byte_offset_to_lsp_position(tree: &PieceTree, byte_offset: usize) -> LspPosition {
+    let clamped = byte_offset.min(tree.get_tree_len());
+    let (line, line_start) = tree.get_line_and_offset_at(clamped);
+    LspPosition::new(
+        u32::try_from(line).unwrap_or(u32::MAX),
+        tree.utf16_len_in_range(line_start, clamped),
+    )
+}
+
+fn pre_transition_lsp_range(
+    tree: &PieceTree,
+    start_byte: usize,
+    old_end_byte: usize,
+) -> Option<(LspPosition, LspPosition)> {
+    let len = tree.get_tree_len();
+    if start_byte > old_end_byte || old_end_byte > len {
+        return None;
+    }
+    Some((
+        byte_offset_to_lsp_position(tree, start_byte),
+        byte_offset_to_lsp_position(tree, old_end_byte),
+    ))
+}
+
+fn finish_transition_lsp_delta(
+    tree: &PieceTree,
+    pre_range: Option<(LspPosition, LspPosition)>,
+    start_byte: usize,
+    new_end_byte: usize,
+) -> DocumentEditDelta {
+    let Some((start, end)) = pre_range else {
+        return DocumentEditDelta::Full;
+    };
+    let len = tree.get_tree_len();
+    if start_byte > new_end_byte || new_end_byte > len {
+        return DocumentEditDelta::Full;
+    }
+    let mut text = String::with_capacity(new_end_byte - start_byte);
+    if new_end_byte > start_byte {
+        tree.get_sub_text(&mut text, start_byte, new_end_byte - start_byte);
+    }
+    DocumentEditDelta::Incremental { start, end, text }
 }
 
 /// Owns all per-tab editor state, including the private [`Buffer`], undo/redo
@@ -987,11 +1031,29 @@ impl EditorDocument {
     pub(super) fn undo(&mut self) -> Option<DocumentMutation> {
         let previous = self.undo_states.pop_back()?;
         let mut redo_snapshot = self.snapshot(previous.edit);
+        let lsp_opened = self.lsp.is_open();
+        let pre_range = lsp_opened
+            .then(|| {
+                pre_transition_lsp_range(
+                    self.buffer.tree(),
+                    previous.edit.start_byte,
+                    previous.edit.new_end_byte,
+                )
+            })
+            .flatten();
         let undone = self.buffer.undo();
         if !undone {
             // Preserve dirty state if UI undo history ever outlived tree history.
             self.buffer.mark_dirty();
         }
+        let lsp_delta = lsp_opened.then(|| {
+            finish_transition_lsp_delta(
+                self.buffer.tree(),
+                undone.then_some(pre_range).flatten(),
+                previous.edit.start_byte,
+                previous.edit.old_end_byte,
+            )
+        });
         self.viewport.restore_top_and_cursor(
             self.buffer.tree(),
             previous.top_visible_line,
@@ -1024,7 +1086,7 @@ impl EditorDocument {
         redo_snapshot.batch_line_edits = previous.batch_line_edits;
         self.push_redo_state(redo_snapshot);
         Some(DocumentMutation {
-            lsp_delta: self.lsp.is_open().then_some(DocumentEditDelta::Full),
+            lsp_delta,
             line_edits,
         })
     }
@@ -1034,11 +1096,29 @@ impl EditorDocument {
     pub(super) fn redo(&mut self) -> Option<DocumentMutation> {
         let next = self.redo_states.pop_back()?;
         let mut undo_snapshot = self.snapshot(next.edit);
+        let lsp_opened = self.lsp.is_open();
+        let pre_range = lsp_opened
+            .then(|| {
+                pre_transition_lsp_range(
+                    self.buffer.tree(),
+                    next.edit.start_byte,
+                    next.edit.old_end_byte,
+                )
+            })
+            .flatten();
         let redone = self.buffer.redo();
         if !redone {
             // Preserve dirty state if UI redo history ever outlived tree history.
             self.buffer.mark_dirty();
         }
+        let lsp_delta = lsp_opened.then(|| {
+            finish_transition_lsp_delta(
+                self.buffer.tree(),
+                redone.then_some(pre_range).flatten(),
+                next.edit.start_byte,
+                next.edit.new_end_byte,
+            )
+        });
         self.viewport
             .restore_top_and_cursor(self.buffer.tree(), next.top_visible_line, next.index);
         self.reparse_syntax(next.edit);
@@ -1053,7 +1133,7 @@ impl EditorDocument {
         undo_snapshot.batch_line_edits = next.batch_line_edits;
         self.push_undo_state(undo_snapshot);
         Some(DocumentMutation {
-            lsp_delta: self.lsp.is_open().then_some(DocumentEditDelta::Full),
+            lsp_delta,
             line_edits,
         })
     }
@@ -1205,20 +1285,41 @@ mod tests {
         assert_eq!(doc_text(&doc), "// 🦀 \nfn main() {}\n");
         assert_eq!(doc.undo_len(), 3);
 
-        // Undo emits Full delta and pushes onto redo stack.
-        assert_eq!(doc.undo().unwrap().lsp_delta, Some(DocumentEditDelta::Full));
+        // Undo restores the deleted text via an incremental delta and pushes onto redo stack.
+        assert_eq!(
+            doc.undo().unwrap().lsp_delta,
+            Some(DocumentEditDelta::Incremental {
+                start: LspPosition::new(0, 6),
+                end: LspPosition::new(0, 6),
+                text: "hi".to_string(),
+            })
+        );
         assert_eq!(doc_text(&doc), "// 🦀 hi\nfn main() {}\n");
         assert_eq!(doc.undo_len(), 2);
         assert_eq!(doc.redo_len(), 1);
 
-        // Redo replays the delete and emits Full delta.
-        assert_eq!(doc.redo().unwrap().lsp_delta, Some(DocumentEditDelta::Full));
+        // Redo replays the delete via an incremental delta.
+        assert_eq!(
+            doc.redo().unwrap().lsp_delta,
+            Some(DocumentEditDelta::Incremental {
+                start: LspPosition::new(0, 6),
+                end: LspPosition::new(0, 8),
+                text: String::new(),
+            })
+        );
         assert_eq!(doc_text(&doc), "// 🦀 \nfn main() {}\n");
         assert_eq!(doc.undo_len(), 3);
         assert_eq!(doc.redo_len(), 0);
 
         // New edit clears redo stack.
-        assert_eq!(doc.undo().unwrap().lsp_delta, Some(DocumentEditDelta::Full));
+        assert_eq!(
+            doc.undo().unwrap().lsp_delta,
+            Some(DocumentEditDelta::Incremental {
+                start: LspPosition::new(0, 6),
+                end: LspPosition::new(0, 6),
+                text: "hi".to_string(),
+            })
+        );
         assert_eq!(doc.redo_len(), 1);
         doc.lsp.mark_closed();
         assert_eq!(doc.insert(0, "/*ok*/").unwrap().lsp_delta, None);
@@ -1373,5 +1474,81 @@ mod tests {
             doc.push_undo_state(state);
         }
         assert_eq!(doc.undo_len(), MAX_UNDO_HISTORY);
+    }
+
+    #[test]
+    fn undo_redo_emit_incremental_deltas_for_multiline_batch_and_late_lsp_open() {
+        // Edit performed before LSP opens still yields exact incremental deltas once opened.
+        let mut doc = make_doc("late.rs", "fn main() {}\n");
+        assert_eq!(
+            doc.insert(0, "// 🦀 line1\n// line2\n").unwrap().lsp_delta,
+            None
+        );
+        doc.lsp.mark_opened();
+
+        assert_eq!(
+            doc.undo().unwrap().lsp_delta,
+            Some(DocumentEditDelta::Incremental {
+                start: LspPosition::new(0, 0),
+                end: LspPosition::new(2, 0),
+                text: String::new(),
+            })
+        );
+        assert_eq!(doc_text(&doc), "fn main() {}\n");
+
+        assert_eq!(
+            doc.redo().unwrap().lsp_delta,
+            Some(DocumentEditDelta::Incremental {
+                start: LspPosition::new(0, 0),
+                end: LspPosition::new(0, 0),
+                text: "// 🦀 line1\n// line2\n".to_string(),
+            })
+        );
+        assert_eq!(doc_text(&doc), "// 🦀 line1\n// line2\nfn main() {}\n");
+
+        // Multi-edit batch undo/redo emits exact bounding-span incremental deltas.
+        let mut batch = make_doc("batch.rs", "alpha beta gamma\n");
+        batch.lsp.mark_opened();
+        assert_eq!(
+            batch
+                .apply_byte_edits(
+                    vec![
+                        ByteEdit {
+                            start: 0,
+                            end: 5,
+                            new_text: "ALPHA".to_string(),
+                        },
+                        ByteEdit {
+                            start: 11,
+                            end: 16,
+                            new_text: "GAMMA".to_string(),
+                        },
+                    ],
+                    CursorPlacement::TrackByteOffset,
+                )
+                .outcome(),
+            ApplyEditsOutcome::Applied
+        );
+        assert_eq!(doc_text(&batch), "ALPHA beta GAMMA\n");
+
+        assert_eq!(
+            batch.undo().unwrap().lsp_delta,
+            Some(DocumentEditDelta::Incremental {
+                start: LspPosition::new(0, 0),
+                end: LspPosition::new(0, 16),
+                text: "alpha beta gamma".to_string(),
+            })
+        );
+        assert_eq!(doc_text(&batch), "alpha beta gamma\n");
+
+        assert_eq!(
+            batch.redo().unwrap().lsp_delta,
+            Some(DocumentEditDelta::Incremental {
+                start: LspPosition::new(0, 0),
+                end: LspPosition::new(0, 16),
+                text: "ALPHA beta GAMMA".to_string(),
+            })
+        );
+        assert_eq!(doc_text(&batch), "ALPHA beta GAMMA\n");
     }
 }

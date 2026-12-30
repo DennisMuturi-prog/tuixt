@@ -145,7 +145,7 @@ impl App {
         let mut delete_range = line_range;
         if line_no + 1 == total_lines && line_no > 0 {
             delete_range.start = delete_range.start.saturating_sub(1);
-            if delete_range.start < /* ~ changed by cargo-mutants ~ */ 0
+            if delete_range.start > 0
                 && self
                     .active_document()
                     .tree()
@@ -2368,34 +2368,54 @@ mod tests {
         press(&mut app, KeyCode::Char('u'));
         assert!(!app.active_document().is_dirty());
         assert_eq!(app.fs.read_to_string(file_path).unwrap(), "fn main() {}\n");
-        let undo_methods: Vec<String> = std::iter::from_fn(|| lsp_rx.try_recv().ok())
+        let undo_notifs: Vec<_> = std::iter::from_fn(|| lsp_rx.try_recv().ok())
             .filter_map(|msg| match msg {
-                ToLspMessage::Notification(n) => Some(n.method),
+                ToLspMessage::Notification(n) => Some(n),
                 _ => None,
             })
             .collect();
+        let undo_methods: Vec<&str> = undo_notifs.iter().map(|n| n.method.as_str()).collect();
         assert_eq!(
             undo_methods,
             vec!["textDocument/didChange", "textDocument/didSave"]
         );
+        let undo_change = &undo_notifs[0].params["contentChanges"][0];
+        assert_eq!(
+            undo_change["range"],
+            serde_json::json!({
+                "start": { "line": 0, "character": 0 },
+                "end": { "line": 1, "character": 0 },
+            })
+        );
+        assert_eq!(undo_change["text"], "");
 
-        // Press `Ctrl-r` in Normal mode -> sends didChange + saves + sends didSave.
+        // Press `Ctrl-r` in Normal mode -> sends incremental didChange + saves + sends didSave.
         press_mod(&mut app, KeyCode::Char('r'), KeyModifiers::CONTROL);
         assert!(!app.active_document().is_dirty());
         assert_eq!(
             app.fs.read_to_string(file_path).unwrap(),
             "// hi\nfn main() {}\n"
         );
-        let redo_methods: Vec<String> = std::iter::from_fn(|| lsp_rx.try_recv().ok())
+        let redo_notifs: Vec<_> = std::iter::from_fn(|| lsp_rx.try_recv().ok())
             .filter_map(|msg| match msg {
-                ToLspMessage::Notification(n) => Some(n.method),
+                ToLspMessage::Notification(n) => Some(n),
                 _ => None,
             })
             .collect();
+        let redo_methods: Vec<&str> = redo_notifs.iter().map(|n| n.method.as_str()).collect();
         assert_eq!(
             redo_methods,
             vec!["textDocument/didChange", "textDocument/didSave"]
         );
+        let redo_change = &redo_notifs[0].params["contentChanges"][0];
+        assert_eq!(
+            redo_change["range"],
+            serde_json::json!({
+                "start": { "line": 0, "character": 0 },
+                "end": { "line": 0, "character": 0 },
+            })
+        );
+        assert_eq!(redo_change["text"], "// hi\n");
 
         // Undo again, enter Visual mode, press `Ctrl-r` -> sends didChange + didSave once.
         press(&mut app, KeyCode::Char('u'));
@@ -2678,5 +2698,14 @@ mod tests {
         press(&mut charwise, KeyCode::Char('p'));
         assert_eq!(charwise.active_document().yank_buffer, "a");
         assert_eq!(buffer_text(&charwise), "aabc");
+    }
+
+    #[test]
+    fn delete_last_line_in_crlf_file_removes_preceding_crlf() {
+        let mut app = test_app("first\r\nsecond");
+        press(&mut app, KeyCode::Char('j'));
+        type_chars(&mut app, "dd");
+        assert_eq!(buffer_text(&app), "first");
+        assert_eq!(app.active_document().yank_buffer, "second\n");
     }
 }
