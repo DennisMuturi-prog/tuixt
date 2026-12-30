@@ -68,12 +68,7 @@ pub(super) fn highlight_range(
 
     let (first_line, _) = text.line_and_offset_at(query_start);
     let (last_line, _) = text.line_and_offset_at(query_end.saturating_sub(1));
-    let scan_start_line = first_line.saturating_sub(LOOKBACK_LINES);
-    let scan_start_byte = text.line_start(scan_start_line);
-    let scan_end_byte = text.line_end(last_line);
-
-    let mut buf = String::with_capacity(scan_end_byte.saturating_sub(scan_start_byte));
-    text.copy_range(scan_start_byte, scan_end_byte, &mut buf);
+    let (scan_start_byte, buf) = copy_lookback_window(text, first_line, last_line);
 
     let mut spans = Vec::with_capacity(query_end.saturating_sub(query_start) / 6);
     scan_dotenv(&buf, scan_start_byte, |range, kind| {
@@ -82,13 +77,7 @@ pub(super) fn highlight_range(
         }
     });
 
-    spans.sort_by(|a, b| {
-        a.range
-            .start
-            .cmp(&b.range.start)
-            .then_with(|| b.range.end.cmp(&a.range.end))
-    });
-    Rc::new(IndexedStyleLayer::from_spans(spans))
+    super::build_highlight_layer(spans)
 }
 
 /// Returns `true` if the byte immediately before `byte_offset` lies in a `.env`
@@ -104,12 +93,7 @@ pub(super) fn is_in_comment_or_string(text: &dyn TextSource, byte_offset: usize)
     }
 
     let (probe_line, _) = text.line_and_offset_at(probe);
-    let scan_start_line = probe_line.saturating_sub(LOOKBACK_LINES);
-    let scan_start_byte = text.line_start(scan_start_line);
-    let scan_end_byte = text.line_end(probe_line);
-
-    let mut buf = String::with_capacity(scan_end_byte.saturating_sub(scan_start_byte));
-    text.copy_range(scan_start_byte, scan_end_byte, &mut buf);
+    let (scan_start_byte, buf) = copy_lookback_window(text, probe_line, probe_line);
 
     let mut in_comment_or_string = false;
     scan_dotenv(&buf, scan_start_byte, |range, kind| {
@@ -121,6 +105,20 @@ pub(super) fn is_in_comment_or_string(text: &dyn TextSource, byte_offset: usize)
         }
     });
     in_comment_or_string
+}
+
+fn copy_lookback_window(
+    text: &dyn TextSource,
+    first_line: usize,
+    last_line: usize,
+) -> (usize, String) {
+    let scan_start_line = first_line.saturating_sub(LOOKBACK_LINES);
+    let scan_start_byte = text.line_start(scan_start_line);
+    let scan_end_byte = text.line_end(last_line);
+
+    let mut buf = String::with_capacity(scan_end_byte.saturating_sub(scan_start_byte));
+    text.copy_range(scan_start_byte, scan_end_byte, &mut buf);
+    (scan_start_byte, buf)
 }
 
 #[inline]
@@ -220,26 +218,58 @@ fn escape_len_at(slice: &str, backslash_idx: usize) -> Option<(usize, bool)> {
     Some((1 + next_ch.len_utf8(), known))
 }
 
-fn find_matching_close_brace(
-    slice: &str,
-    start: usize,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QuoteKind {
+    Single,
+    Double,
+    Backtick,
+}
+
+impl QuoteKind {
+    const fn from_byte(b: u8) -> Option<Self> {
+        match b {
+            b'\'' => Some(Self::Single),
+            b'"' => Some(Self::Double),
+            b'`' => Some(Self::Backtick),
+            _ => None,
+        }
+    }
+
+    const fn delimiter(self) -> u8 {
+        match self {
+            Self::Single => b'\'',
+            Self::Double => b'"',
+            Self::Backtick => b'`',
+        }
+    }
+
+    const fn allows_escapes(self) -> bool {
+        matches!(self, Self::Double)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct InlineScanConfig {
     limit: usize,
     stop_quote: Option<u8>,
     allow_escapes: bool,
-) -> Option<usize> {
+    base: usize,
+}
+
+fn find_matching_close_brace(slice: &str, start: usize, cfg: InlineScanConfig) -> Option<usize> {
     let bytes = slice.as_bytes();
     let mut i = start;
     let mut depth = 1usize;
-    while i < limit {
+    while i < cfg.limit {
         let Some(&b) = bytes.get(i) else {
             break;
         };
         if matches!(b, b'\n' | b'\r') {
             return None;
         }
-        if allow_escapes && b == b'\\' {
+        if cfg.allow_escapes && b == b'\\' {
             if let Some((len, _)) = escape_len_at(slice, i)
-                && i + len <= limit
+                && i + len <= cfg.limit
             {
                 i += len;
                 continue;
@@ -247,7 +277,7 @@ fn find_matching_close_brace(
             i += 1;
             continue;
         }
-        if stop_quote == Some(b) {
+        if cfg.stop_quote == Some(b) {
             return None;
         }
         if b == b'{' {
@@ -261,14 +291,6 @@ fn find_matching_close_brace(
         i += 1;
     }
     None
-}
-
-#[derive(Clone, Copy)]
-struct InlineScanConfig {
-    limit: usize,
-    stop_quote: Option<u8>,
-    allow_escapes: bool,
-    base: usize,
 }
 
 fn scan_interpolation<F>(
@@ -334,13 +356,7 @@ where
             return None;
         };
         let fallback_start = var_end + op_len;
-        let close_brace = find_matching_close_brace(
-            slice,
-            fallback_start,
-            cfg.limit,
-            cfg.stop_quote,
-            cfg.allow_escapes,
-        )?;
+        let close_brace = find_matching_close_brace(slice, fallback_start, cfg)?;
         emit(
             cfg.base + dollar_idx..cfg.base + var_start,
             TokenKind::InterpolationPunct,
@@ -396,7 +412,8 @@ fn scan_inline_segment<F>(
     cfg: InlineScanConfig,
     depth: usize,
     emit: &mut F,
-) where
+) -> usize
+where
     F: FnMut(Range<usize>, TokenKind),
 {
     let bytes = slice.as_bytes();
@@ -405,6 +422,9 @@ fn scan_inline_segment<F>(
         let Some(&b) = bytes.get(i) else {
             break;
         };
+        if cfg.stop_quote == Some(b) {
+            return i + 1;
+        }
         if cfg.allow_escapes && b == b'\\' {
             if let Some((len, highlight)) = escape_len_at(slice, i)
                 && i + len <= cfg.limit
@@ -426,12 +446,13 @@ fn scan_inline_segment<F>(
         }
         i += 1;
     }
+    cfg.limit
 }
 
 fn scan_quoted_value<F>(
     slice: &str,
     quote_start: usize,
-    quote_byte: u8,
+    quote: QuoteKind,
     base: usize,
     emit: &mut F,
 ) -> usize
@@ -439,74 +460,32 @@ where
     F: FnMut(Range<usize>, TokenKind),
 {
     let bytes = slice.as_bytes();
-    let mut i = quote_start + 1;
-    let mut str_end = bytes.len();
-
-    match quote_byte {
-        b'\'' => {
+    let str_end = match quote {
+        QuoteKind::Single => {
+            let mut i = quote_start + 1;
+            let mut end = bytes.len();
             while let Some(&b) = bytes.get(i) {
-                if b == b'\'' {
-                    str_end = i + 1;
+                if b == quote.delimiter() {
+                    end = i + 1;
                     break;
                 }
                 i += 1;
             }
+            end
         }
-        b'"' => {
-            let cfg = InlineScanConfig {
+        QuoteKind::Double | QuoteKind::Backtick => scan_inline_segment(
+            slice,
+            quote_start + 1,
+            InlineScanConfig {
                 limit: bytes.len(),
-                stop_quote: Some(b'"'),
-                allow_escapes: true,
+                stop_quote: Some(quote.delimiter()),
+                allow_escapes: quote.allows_escapes(),
                 base,
-            };
-            while let Some(&b) = bytes.get(i) {
-                if b == b'"' {
-                    str_end = i + 1;
-                    break;
-                }
-                if b == b'\\' {
-                    if let Some((len, highlight)) = escape_len_at(slice, i) {
-                        if highlight {
-                            emit(base + i..base + i + len, TokenKind::Escape);
-                        }
-                        i += len;
-                        continue;
-                    }
-                    i += 1;
-                    continue;
-                }
-                if b == b'$'
-                    && let Some(next) = scan_interpolation(slice, i, cfg, 0, emit)
-                {
-                    i = next;
-                    continue;
-                }
-                i += 1;
-            }
-        }
-        b'`' => {
-            let cfg = InlineScanConfig {
-                limit: bytes.len(),
-                stop_quote: Some(b'`'),
-                allow_escapes: false,
-                base,
-            };
-            while let Some(&b) = bytes.get(i) {
-                if b == b'`' {
-                    str_end = i + 1;
-                    break;
-                }
-                if b == b'$'
-                    && let Some(next) = scan_interpolation(slice, i, cfg, 0, emit)
-                {
-                    i = next;
-                    continue;
-                }
-                i += 1;
-            }
-        }
-        _ => return quote_start,
-    }
+            },
+            0,
+            emit,
+        ),
+    };
 
     emit(base + quote_start..base + str_end, TokenKind::String);
     str_end
@@ -529,7 +508,9 @@ fn find_inline_comment(bytes: &[u8], start: usize, end: usize) -> Option<usize> 
             i += 2;
             continue;
         }
-        if b == b'}' && brace_depth > 0 {
+        if b == b'{' && brace_depth > 0 {
+            brace_depth += 1;
+        } else if b == b'}' && brace_depth > 0 {
             brace_depth -= 1;
         } else if b == b'#'
             && brace_depth == 0
@@ -625,8 +606,8 @@ where
             continue;
         }
 
-        if matches!(val_first, b'"' | b'\'' | b'`') {
-            let after_quote = scan_quoted_value(slice, val_start, val_first, base, &mut emit);
+        if let Some(quote) = QuoteKind::from_byte(val_first) {
+            let after_quote = scan_quoted_value(slice, val_start, quote, base, &mut emit);
             if after_quote >= bytes.len() {
                 break;
             }

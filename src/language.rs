@@ -50,6 +50,8 @@ const CSS_COMMENT_AND_STRING_KINDS: &[&str] = &["comment", "string_value"];
 
 const JS_TS_COMMENT_AND_STRING_KINDS: &[&str] = &["comment", "string", "template_string", "regex"];
 
+const JS_TS_INTERPOLATION_KINDS: &[&str] = &["template_substitution"];
+
 /// HTML tree-sitter highlights query ordered for last-capture-wins patching.
 const HTML_HIGHLIGHTS_QUERY: &str = r#"
 (doctype) @keyword
@@ -579,6 +581,32 @@ macro_rules! js_common_highlights_query {
 (template_substitution
   ["${" "}"] @punctuation.special)
 
+; Decorators (override function/property captures on decorator targets)
+
+(decorator
+  "@" @attribute)
+(decorator
+  (identifier) @attribute)
+(decorator
+  (call_expression
+    function: (identifier) @attribute))
+(decorator
+  (member_expression
+    object: (identifier) @attribute
+    property: (property_identifier) @attribute))
+(decorator
+  (member_expression
+    property: (property_identifier) @attribute))
+(decorator
+  (call_expression
+    function: (member_expression
+      object: (identifier) @attribute
+      property: (property_identifier) @attribute)))
+(decorator
+  (call_expression
+    function: (member_expression
+      property: (property_identifier) @attribute)))
+
 (comment) @comment
 (html_comment) @comment
 (hash_bang_line) @comment
@@ -590,7 +618,7 @@ macro_rules! js_common_highlights_query {
 macro_rules! js_extension_highlights_query {
     () => {
         r#"
-; JavaScript class names, parameters, class fields, and decorators
+; JavaScript class names, parameters, and class fields
 
 (class_declaration
   name: (identifier) @type)
@@ -642,30 +670,6 @@ macro_rules! js_extension_highlights_query {
     (arrow_function)
     (generator_function)
   ])
-
-(decorator
-  "@" @attribute)
-(decorator
-  (identifier) @attribute)
-(decorator
-  (call_expression
-    function: (identifier) @attribute))
-(decorator
-  (member_expression
-    object: (identifier) @attribute
-    property: (property_identifier) @attribute))
-(decorator
-  (member_expression
-    property: (property_identifier) @attribute))
-(decorator
-  (call_expression
-    function: (member_expression
-      object: (identifier) @attribute
-      property: (property_identifier) @attribute)))
-(decorator
-  (call_expression
-    function: (member_expression
-      property: (property_identifier) @attribute)))
 "#
     };
 }
@@ -700,8 +704,28 @@ macro_rules! ts_extension_highlights_query {
   pattern: (object_pattern
     (shorthand_property_identifier_pattern) @variable.parameter))
 (required_parameter
+  pattern: (object_pattern
+    (pair_pattern
+      value: (identifier) @variable.parameter)))
+(required_parameter
+  pattern: (object_pattern
+    (object_assignment_pattern
+      left: (shorthand_property_identifier_pattern) @variable.parameter)))
+(required_parameter
+  pattern: (object_pattern
+    (rest_pattern
+      (identifier) @variable.parameter)))
+(required_parameter
   pattern: (array_pattern
     (identifier) @variable.parameter))
+(required_parameter
+  pattern: (array_pattern
+    (assignment_pattern
+      left: (identifier) @variable.parameter)))
+(required_parameter
+  pattern: (array_pattern
+    (rest_pattern
+      (identifier) @variable.parameter)))
 (optional_parameter
   pattern: (identifier) @variable.parameter)
 (optional_parameter
@@ -710,8 +734,28 @@ macro_rules! ts_extension_highlights_query {
   pattern: (object_pattern
     (shorthand_property_identifier_pattern) @variable.parameter))
 (optional_parameter
+  pattern: (object_pattern
+    (pair_pattern
+      value: (identifier) @variable.parameter)))
+(optional_parameter
+  pattern: (object_pattern
+    (object_assignment_pattern
+      left: (shorthand_property_identifier_pattern) @variable.parameter)))
+(optional_parameter
+  pattern: (object_pattern
+    (rest_pattern
+      (identifier) @variable.parameter)))
+(optional_parameter
   pattern: (array_pattern
     (identifier) @variable.parameter))
+(optional_parameter
+  pattern: (array_pattern
+    (assignment_pattern
+      left: (identifier) @variable.parameter)))
+(optional_parameter
+  pattern: (array_pattern
+    (rest_pattern
+      (identifier) @variable.parameter)))
 
 ; TypeScript signatures and class fields
 
@@ -728,38 +772,15 @@ macro_rules! ts_extension_highlights_query {
     (private_property_identifier)
   ] @function.method)
 (public_field_definition
-  name: (property_identifier) @function.method
+  name: [
+    (property_identifier)
+    (private_property_identifier)
+  ] @function.method
   value: [
     (function_expression)
     (arrow_function)
     (generator_function)
   ])
-
-; Decorators (override function/property captures on decorator targets)
-
-(decorator
-  "@" @attribute)
-(decorator
-  (identifier) @attribute)
-(decorator
-  (call_expression
-    function: (identifier) @attribute))
-(decorator
-  (member_expression
-    object: (identifier) @attribute
-    property: (property_identifier) @attribute))
-(decorator
-  (member_expression
-    property: (property_identifier) @attribute))
-(decorator
-  (call_expression
-    function: (member_expression
-      object: (identifier) @attribute
-      property: (property_identifier) @attribute)))
-(decorator
-  (call_expression
-    function: (member_expression
-      property: (property_identifier) @attribute)))
 
 ; TypeScript keywords & predefined types (predefined_type after "void" so `: void` is @type.builtin)
 
@@ -993,7 +1014,11 @@ impl Language {
         }
     }
 
-    /// Parses a language identifier string (e.g. `"rust"`, `"c"`, `"cpp"`, `"go"`, `"typescript"`, `"typescriptreact"`, `"javascript"`, `"javascriptreact"`, `"html"`, `"css"`, `"dotenv"`).
+    /// Parses a [`Language`] from its string identifier.
+    ///
+    /// Accepted identifiers include `"rust"`, `"c"`, `"cpp"`, `"go"`, `"typescript"`,
+    /// `"typescriptreact"`, `"javascript"`, `"javascriptreact"`, `"html"`, `"css"`,
+    /// and `"dotenv"` (with `"env"` accepted as an alias).
     #[must_use]
     pub fn from_id(id: &str) -> Option<Self> {
         match id {
@@ -1170,6 +1195,20 @@ impl Language {
             Self::Html => HTML_COMMENT_AND_STRING_KINDS,
             Self::Css => CSS_COMMENT_AND_STRING_KINDS,
             Self::Dotenv => &[],
+        }
+    }
+
+    /// Returns tree-sitter node kinds that re-enter code inside a string literal
+    /// (such as template literal `${...}` interpolations).
+    #[must_use]
+    pub(crate) const fn interpolation_node_kinds(self) -> &'static [&'static str] {
+        match self {
+            Self::TypeScript | Self::Tsx | Self::JavaScript | Self::Jsx => {
+                JS_TS_INTERPOLATION_KINDS
+            }
+            Self::Rust | Self::C | Self::Cpp | Self::Go | Self::Html | Self::Css | Self::Dotenv => {
+                &[]
+            }
         }
     }
 }

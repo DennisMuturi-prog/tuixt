@@ -135,7 +135,7 @@ Hover docs, `F1` help, and the completion documentation pane share the same read
   - `rust-analyzer` for Rust files.
   - `clangd` for C/C++ files.
   - `gopls` for Go files.
-  - `typescript-language-server` for TypeScript, TSX, JavaScript, and JSX files.
+  - `typescript-language-server` and `typescript` for TypeScript, TSX, JavaScript, and JSX files (e.g. `npm install -g typescript-language-server typescript`).
 
 Build and run:
 

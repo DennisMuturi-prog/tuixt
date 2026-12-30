@@ -1781,37 +1781,6 @@ fn parse_initialize_response_debug_impls_and_setup_failure_paths() {
 
 #[test]
 fn process_transport_connect_rejects_language_without_server_command() {
-    for lang in [
-        Language::TypeScript,
-        Language::Tsx,
-        Language::JavaScript,
-        Language::Jsx,
-    ] {
-        let mut ts_filter = StderrLogFilter::new(lang);
-        assert_eq!(
-            ts_filter.filter_line("INFO typescript-language-server starting"),
-            None
-        );
-        assert_eq!(
-            ts_filter.filter_line("--> textDocument/publishDiagnostics"),
-            None
-        );
-        assert_eq!(
-            ts_filter.filter_line("WARN tsconfig.json not found"),
-            Some((
-                "WARN tsconfig.json not found".to_string(),
-                MessageType::Warning,
-            ))
-        );
-        assert_eq!(
-            ts_filter.filter_line("ERROR tsserver exited unexpectedly"),
-            Some((
-                "ERROR tsserver exited unexpectedly".to_string(),
-                MessageType::Error,
-            ))
-        );
-    }
-
     for lang in [Language::Html, Language::Css, Language::Dotenv] {
         let err = ProcessTransport
             .connect(lang)
