@@ -77,6 +77,7 @@ impl LineEdit {
         self.old_end_line == self.new_end_line
     }
 
+    #[must_use]
     pub(super) fn as_u32_triple(self) -> (u32, u32, u32) {
         (
             u32::try_from(self.start_line).unwrap_or(u32::MAX),

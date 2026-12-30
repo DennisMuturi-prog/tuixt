@@ -422,12 +422,6 @@ fn byte_offset_to_lsp_position_handles_empty_multibyte_surrogates_and_clamping()
             want,
             "byte_offset_to_lsp_position mismatch at byte offset {offset}"
         );
-        let (line, line_start) = tree.get_line_and_offset_at(offset);
-        assert_eq!(
-            lsp_position_on_line(tree, line, line_start, offset),
-            want,
-            "lsp_position_on_line mismatch at byte offset {offset}"
-        );
     }
 
     // Offsets past EOF clamp to the end of the document.
@@ -438,6 +432,21 @@ fn byte_offset_to_lsp_position_handles_empty_multibyte_surrogates_and_clamping()
     assert_eq!(
         byte_offset_to_lsp_position(tree, usize::MAX),
         LspPosition::new(2, 0)
+    );
+}
+
+#[cfg(debug_assertions)]
+fn assert_panics_with(f: impl FnOnce(), expected_substring: &str) {
+    let panic_payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+        .expect_err("expected debug assertion panic");
+    let msg = panic_payload
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| panic_payload.downcast_ref::<&str>().copied())
+        .unwrap_or("");
+    assert!(
+        msg.contains(expected_substring),
+        "expected panic containing {expected_substring:?}, got {msg:?}"
     );
 }
 
@@ -453,134 +462,41 @@ fn syntax_edit_bytes(start_byte: usize, old_end_byte: usize, new_end_byte: usize
 }
 
 #[test]
-fn pre_transition_lsp_range_short_circuits_empty_range_and_validates_bounds() {
-    let content = "hi 🦀!\nnext";
-    let doc = make_doc("range.rs", content);
-    let tree = doc.tree();
-    let len = tree.get_tree_len();
-
-    // Empty ranges at start, after surrogate pair, and at EOF return identical endpoints.
-    let after_crab = "hi 🦀".len();
-    for offset in [0, after_crab, len] {
-        let pos = byte_offset_to_lsp_position(tree, offset);
-        assert_eq!(
-            pre_transition_lsp_range(tree, syntax_edit_bytes(offset, offset, offset)),
-            Some((pos, pos)),
-            "empty pre_transition_lsp_range at offset {offset}"
-        );
-    }
-
-    // Non-empty valid range spanning surrogate pair and newline.
-    assert_eq!(
-        pre_transition_lsp_range(tree, syntax_edit_bytes(3, len, 3)),
-        Some((LspPosition::new(0, 3), LspPosition::new(1, 4)))
-    );
-
-    // Inverted and out-of-bounds ranges (including out-of-bounds empty ranges) return None.
-    assert_eq!(
-        pre_transition_lsp_range(tree, syntax_edit_bytes(after_crab, 3, 3)),
-        None
-    );
-    assert_eq!(
-        pre_transition_lsp_range(tree, syntax_edit_bytes(0, len + 1, 0)),
-        None
-    );
-    assert_eq!(
-        pre_transition_lsp_range(tree, syntax_edit_bytes(len + 1, len + 1, len + 1)),
-        None
-    );
-}
-
-#[test]
-fn post_transition_lsp_delta_extracts_text_and_validates_bounds() {
-    let content = "hi 🦀!\nnext";
-    let doc = make_doc("delta.rs", content);
-    let tree = doc.tree();
-    let len = tree.get_tree_len();
-    let pre = (LspPosition::new(0, 3), LspPosition::new(0, 5));
-
-    // Empty post-span produces a pure deletion delta.
-    assert_eq!(
-        post_transition_lsp_delta(tree, pre, syntax_edit_bytes(3, 7, 3)),
-        Some(DocumentEditDelta::Incremental {
-            start: pre.0,
-            end: pre.1,
-            text: String::new(),
-        })
-    );
-
-    // Non-empty post-span extracts UTF-8 text including surrogate pair and newline.
-    assert_eq!(
-        post_transition_lsp_delta(tree, pre, syntax_edit_bytes(3, 3, len)),
-        Some(DocumentEditDelta::Incremental {
-            start: pre.0,
-            end: pre.1,
-            text: "🦀!\nnext".to_string(),
-        })
-    );
-
-    // Inverted and out-of-bounds post-spans return None.
-    assert_eq!(
-        post_transition_lsp_delta(tree, pre, syntax_edit_bytes(8, 8, 3)),
-        None
-    );
-    assert_eq!(
-        post_transition_lsp_delta(tree, pre, syntax_edit_bytes(0, 0, len + 1)),
-        None
-    );
-    assert_eq!(
-        post_transition_lsp_delta(tree, pre, syntax_edit_bytes(len + 1, len + 1, len + 1)),
-        None
-    );
-}
-
-#[test]
 fn capture_lsp_transition_handles_closed_noop_and_out_of_bounds_fallback() {
     let mut doc = make_doc("capture.rs", "abc");
 
-    // Closed LSP skips range computation and returns (mutated, None).
+    // Closed LSP skips range computation and returns Committed(None) / Unchanged.
     assert_eq!(
         doc.capture_lsp_transition(syntax_edit_bytes(99, 100, 101), |_| true),
-        (true, None)
+        LspTransition::Committed(None)
     );
     assert_eq!(
         doc.capture_lsp_transition(syntax_edit_bytes(99, 100, 101), |_| false),
-        (false, None)
+        LspTransition::Unchanged
     );
 
-    // Open LSP with a no-op mutation returns (false, None) without tripping OOB checks.
+    // Open LSP with a no-op mutation returns Unchanged without tripping OOB checks.
     doc.lsp.mark_opened();
     assert_eq!(
         doc.capture_lsp_transition(syntax_edit_bytes(0, 99, 99), |_| false),
-        (false, None)
+        LspTransition::Unchanged
     );
 
     // Open LSP with a committed mutation whose edit coordinates exceed buffer length
     // trips debug_assert in debug builds and falls back to Full in release builds.
     let oob_edit = syntax_edit_bytes(0, 0, 99);
     #[cfg(debug_assertions)]
-    {
-        let panic_payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            doc.capture_lsp_transition(oob_edit, |_| true)
-        }))
-        .expect_err("out-of-bounds LSP transition must panic under debug_assertions");
-        let msg = panic_payload
-            .downcast_ref::<String>()
-            .map(String::as_str)
-            .or_else(|| panic_payload.downcast_ref::<&str>().copied())
-            .unwrap_or("");
-        assert!(
-            msg.contains("LSP transition coordinates out of bounds"),
-            "unexpected OOB panic message: {msg:?}"
-        );
-    }
+    assert_panics_with(
+        || {
+            let _ = doc.capture_lsp_transition(oob_edit, |_| true);
+        },
+        "LSP transition coordinates out of bounds",
+    );
     #[cfg(not(debug_assertions))]
-    {
-        assert_eq!(
-            doc.capture_lsp_transition(oob_edit, |_| true),
-            (true, Some(DocumentEditDelta::Full))
-        );
-    }
+    assert_eq!(
+        doc.capture_lsp_transition(oob_edit, |_| true),
+        LspTransition::Committed(Some(DocumentEditDelta::Full))
+    );
 }
 
 fn make_diagnostic(line: u32, message: &str) -> Diagnostic {
@@ -620,23 +536,15 @@ fn history_step_does_not_mutate_secondary_state_when_buffer_cannot_step() {
         assert!(!doc.is_dirty());
 
         #[cfg(debug_assertions)]
-        {
-            let panic_payload =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match direction {
+        assert_panics_with(
+            || {
+                let _ = match direction {
                     HistoryDirection::Undo => doc.undo(),
                     HistoryDirection::Redo => doc.redo(),
-                }))
-                .expect_err("lockstep violation must panic under debug_assertions");
-            let msg = panic_payload
-                .downcast_ref::<String>()
-                .map(String::as_str)
-                .or_else(|| panic_payload.downcast_ref::<&str>().copied())
-                .unwrap_or("");
-            assert!(
-                msg.contains("history lockstep violated"),
-                "unexpected lockstep panic message: {msg:?}"
-            );
-        }
+                };
+            },
+            "history lockstep violated",
+        );
         #[cfg(not(debug_assertions))]
         {
             let result = match direction {

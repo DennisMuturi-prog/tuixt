@@ -109,13 +109,13 @@ impl App {
         line_start..line_end
     }
 
-    fn yank_line_range(&mut self, start: usize, end: usize) {
-        let len = end.saturating_sub(start);
+    fn yank_line_range(&mut self, range: Range<usize>) {
+        let len = range.end.saturating_sub(range.start);
         let mut yanked = String::with_capacity(len.saturating_add(1));
         if len > 0 {
             self.active_document()
                 .tree()
-                .get_sub_text(&mut yanked, start, len);
+                .get_sub_text(&mut yanked, range.start, len);
         }
         if !yanked.ends_with('\n') {
             yanked.push('\n');
@@ -127,14 +127,14 @@ impl App {
 
     pub(super) fn yank_current_line(&mut self) {
         let range = self.current_line_byte_range();
-        self.yank_line_range(range.start, range.end);
+        self.yank_line_range(range);
     }
 
     pub(super) fn delete_current_line(&mut self) {
         let line_no = self.active_document().current_hard_line();
         let total_lines = self.active_document().tree().get_line_feed_count() + 1;
         let line_range = self.current_line_byte_range();
-        self.yank_line_range(line_range.start, line_range.end);
+        self.yank_line_range(line_range.clone());
 
         let mut delete_range = line_range;
         if line_no + 1 == total_lines

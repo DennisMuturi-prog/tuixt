@@ -44,12 +44,19 @@ enum HistoryDirection {
 }
 
 impl HistoryDirection {
+    #[must_use]
     const fn opposite(self) -> Self {
         match self {
             Self::Undo => Self::Redo,
             Self::Redo => Self::Undo,
         }
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum LspTransition {
+    Unchanged,
+    Committed(Option<DocumentEditDelta>),
 }
 
 struct UndoRedoState {
@@ -257,11 +264,15 @@ impl EditorDocument {
         }
     }
 
-    fn push_history(&mut self, direction: HistoryDirection, state: UndoRedoState) {
-        let stack = match direction {
+    fn history_stack_mut(&mut self, direction: HistoryDirection) -> &mut VecDeque<UndoRedoState> {
+        match direction {
             HistoryDirection::Undo => &mut self.undo_states,
             HistoryDirection::Redo => &mut self.redo_states,
-        };
+        }
+    }
+
+    fn push_history(&mut self, direction: HistoryDirection, state: UndoRedoState) {
+        let stack = self.history_stack_mut(direction);
         if stack.len() >= MAX_UNDO_HISTORY {
             stack.pop_front();
         }
@@ -279,23 +290,30 @@ impl EditorDocument {
         &mut self,
         edit: SyntaxEdit,
         mutate: impl FnOnce(&mut Buffer<Editable>) -> bool,
-    ) -> (bool, Option<DocumentEditDelta>) {
+    ) -> LspTransition {
         if !self.lsp.is_open() {
-            return (mutate(&mut self.buffer), None);
+            return if mutate(&mut self.buffer) {
+                LspTransition::Committed(None)
+            } else {
+                LspTransition::Unchanged
+            };
         }
         let pre_len = self.buffer.tree().get_tree_len();
         let pre_range = pre_transition_lsp_range(self.buffer.tree(), edit);
         if !mutate(&mut self.buffer) {
-            return (false, None);
+            return LspTransition::Unchanged;
         }
         let delta =
             pre_range.and_then(|range| post_transition_lsp_delta(self.buffer.tree(), range, edit));
         debug_assert!(
             delta.is_some(),
-            "LSP transition coordinates out of bounds: edit={edit:?}, pre_len={pre_len}, post_len={}",
+            "LSP transition coordinates out of bounds: start_byte={}, old_end_byte={}, new_end_byte={}, pre_len={pre_len}, post_len={}",
+            edit.start_byte,
+            edit.old_end_byte,
+            edit.new_end_byte,
             self.buffer.tree().get_tree_len(),
         );
-        (true, Some(delta.unwrap_or(DocumentEditDelta::Full)))
+        LspTransition::Committed(Some(delta.unwrap_or(DocumentEditDelta::Full)))
     }
 
     fn reparse_syntax(&mut self, edit: SyntaxEdit) {
@@ -605,19 +623,23 @@ impl EditorDocument {
         };
 
         let mut snapshot = self.snapshot(batch_byte_edit);
-        let (_, lsp_delta) = self.capture_lsp_transition(batch_byte_edit, |buffer| {
-            buffer.batch_edit(|tree| {
-                for (start, end, new_text, _) in &normalized {
-                    if end > start {
-                        tree.delete(*start, end - start);
+        let LspTransition::Committed(lsp_delta) =
+            self.capture_lsp_transition(batch_byte_edit, |buffer| {
+                buffer.batch_edit(|tree| {
+                    for (start, end, new_text, _) in &normalized {
+                        if end > start {
+                            tree.delete(*start, end - start);
+                        }
+                        if !new_text.is_empty() {
+                            tree.insert(new_text, *start);
+                        }
                     }
-                    if !new_text.is_empty() {
-                        tree.insert(new_text, *start);
-                    }
-                }
-            });
-            true
-        });
+                });
+                true
+            })
+        else {
+            return ApplyByteEditsResult::NoOp;
+        };
         batch_byte_edit.new_end_position = byte_offset_to_ts_point(self.buffer.tree(), max_new_end);
         snapshot.edit.new_end_position = batch_byte_edit.new_end_position;
         self.redo_states.clear();
@@ -689,27 +711,24 @@ impl EditorDocument {
     }
 
     fn apply_history_step(&mut self, direction: HistoryDirection) -> Option<DocumentMutation> {
-        let entry = match direction {
-            HistoryDirection::Undo => self.undo_states.pop_back()?,
-            HistoryDirection::Redo => self.redo_states.pop_back()?,
-        };
+        let entry = self.history_stack_mut(direction).pop_back()?;
         let mut opposite_snapshot = self.snapshot(entry.edit);
         let applied_edit = match direction {
             HistoryDirection::Undo => entry.edit.inverted(),
             HistoryDirection::Redo => entry.edit,
         };
-        let (stepped, lsp_delta) =
+        let LspTransition::Committed(lsp_delta) =
             self.capture_lsp_transition(applied_edit, |buffer| match direction {
                 HistoryDirection::Undo => buffer.undo(),
                 HistoryDirection::Redo => buffer.redo(),
-            });
-        debug_assert!(
-            stepped,
-            "history lockstep violated on {direction:?}: metadata stack had an entry but buffer history could not step"
-        );
-        if !stepped {
+            })
+        else {
+            debug_assert!(
+                false,
+                "history lockstep violated on {direction:?}: metadata stack had an entry but buffer history could not step"
+            );
             return None;
-        }
+        };
         self.viewport.restore_top_and_cursor(
             self.buffer.tree(),
             entry.top_visible_line,

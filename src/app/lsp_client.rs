@@ -2005,6 +2005,22 @@ mod tests {
         );
     }
 
+    fn recv_did_change(
+        lsp_rx: &mpsc::Receiver<ToLspMessage>,
+        expected_version: i32,
+    ) -> serde_json::Value {
+        match lsp_rx.try_recv().unwrap() {
+            ToLspMessage::Notification(n) => {
+                assert_eq!(n.method, "textDocument/didChange");
+                assert_eq!(n.params["textDocument"]["version"], expected_version);
+                let changes = n.params["contentChanges"].as_array().unwrap();
+                assert_eq!(changes.len(), 1);
+                changes[0].clone()
+            }
+            _ => panic!("expected didChange notification"),
+        }
+    }
+
     #[test]
     fn apply_byte_edits_syncs_incremental_range_and_shifts_jumplist() {
         let content = "// 🦀 alpha\nmiddle\nkeep_me\nomega\ntail\n";
@@ -2047,23 +2063,15 @@ mod tests {
         );
         assert_eq!(outcome, ApplyEditsOutcome::Applied);
 
-        match lsp_rx.try_recv().unwrap() {
-            ToLspMessage::Notification(n) => {
-                assert_eq!(n.method, "textDocument/didChange");
-                assert_eq!(n.params["textDocument"]["version"], 2);
-                let changes = n.params["contentChanges"].as_array().unwrap();
-                assert_eq!(changes.len(), 1);
-                assert_eq!(
-                    changes[0]["range"],
-                    serde_json::json!({
-                        "start": { "line": 0, "character": 6 },
-                        "end": { "line": 3, "character": 5 },
-                    })
-                );
-                assert_eq!(changes[0]["text"], "ALPHA\nextra\nmiddle\nkeep_me\nOMEGA");
-            }
-            _ => panic!("expected incremental didChange notification"),
-        }
+        let change = recv_did_change(&lsp_rx, 2);
+        assert_eq!(
+            change["range"],
+            serde_json::json!({
+                "start": { "line": 0, "character": 6 },
+                "end": { "line": 3, "character": 5 },
+            })
+        );
+        assert_eq!(change["text"], "ALPHA\nextra\nmiddle\nkeep_me\nOMEGA");
         assert!(lsp_rx.try_recv().is_err());
 
         // Jump-list mark on "keep_me" shifted down from line 2 to line 3.
@@ -2077,23 +2085,15 @@ mod tests {
 
         // Undo emits the exact inverted incremental didChange and shifts the mark back.
         app.undo();
-        match lsp_rx.try_recv().unwrap() {
-            ToLspMessage::Notification(n) => {
-                assert_eq!(n.method, "textDocument/didChange");
-                assert_eq!(n.params["textDocument"]["version"], 3);
-                let changes = n.params["contentChanges"].as_array().unwrap();
-                assert_eq!(changes.len(), 1);
-                assert_eq!(
-                    changes[0]["range"],
-                    serde_json::json!({
-                        "start": { "line": 0, "character": 6 },
-                        "end": { "line": 4, "character": 5 },
-                    })
-                );
-                assert_eq!(changes[0]["text"], "alpha\nmiddle\nkeep_me\nomega");
-            }
-            _ => panic!("expected incremental undo didChange notification"),
-        }
+        let undo_change = recv_did_change(&lsp_rx, 3);
+        assert_eq!(
+            undo_change["range"],
+            serde_json::json!({
+                "start": { "line": 0, "character": 6 },
+                "end": { "line": 4, "character": 5 },
+            })
+        );
+        assert_eq!(undo_change["text"], "alpha\nmiddle\nkeep_me\nomega");
         // Undo shifts both recorded marks back: Forward lands on "tail" (line 4),
         // Backward lands back on "keep_me" (line 2).
         app.step_jumplist(JumpDirection::Forward, 1);
@@ -2137,17 +2137,9 @@ mod tests {
             CursorPlacement::TrackByteOffset,
         ));
 
-        match lsp_rx.try_recv().unwrap() {
-            ToLspMessage::Notification(n) => {
-                assert_eq!(n.method, "textDocument/didChange");
-                assert_eq!(n.params["textDocument"]["version"], 2);
-                let changes = n.params["contentChanges"].as_array().unwrap();
-                assert_eq!(changes.len(), 1);
-                assert!(changes[0].get("range").is_none());
-                assert_eq!(changes[0]["text"], "ONE\ntwo\nTHREE\n");
-            }
-            _ => panic!("expected full didChange notification"),
-        }
+        let full_change = recv_did_change(&lsp_rx, 2);
+        assert!(full_change.get("range").is_none());
+        assert_eq!(full_change["text"], "ONE\ntwo\nTHREE\n");
         assert!(lsp_rx.try_recv().is_err());
 
         // TextDocumentSyncKind::None suppresses didChange completely.
