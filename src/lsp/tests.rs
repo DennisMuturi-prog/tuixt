@@ -1734,3 +1734,14 @@ fn parse_initialize_response_debug_impls_and_setup_failure_paths() {
     );
     assert!(rx.try_recv().is_err());
 }
+
+#[test]
+fn process_transport_connect_rejects_language_without_server_command() {
+    let err = ProcessTransport
+        .connect(Language::SyntaxOnlyTest)
+        .expect_err("syntax-only language must fail cleanly without spawning");
+    assert!(
+        err.contains("no LSP server"),
+        "expected descriptive error message, got: {err:?}"
+    );
+}

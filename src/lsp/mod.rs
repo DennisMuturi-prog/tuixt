@@ -427,7 +427,13 @@ pub struct ProcessTransport;
 
 impl LspTransport for ProcessTransport {
     fn connect(self, language: Language) -> Result<LspConnectionIo, String> {
-        let mut cmd = Command::new(language.server_command());
+        let Some(server_command) = language.server_command() else {
+            return Err(format!(
+                "no LSP server configured for {}",
+                language.display_label()
+            ));
+        };
+        let mut cmd = Command::new(server_command);
         cmd.args(language.server_args())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -942,6 +948,8 @@ fn build_initialize_params(
             }
         })),
         Language::C | Language::Cpp | Language::Go => None,
+        #[cfg(test)]
+        Language::SyntaxOnlyTest => None,
     };
     InitializeParams {
         process_id: i32::try_from(std::process::id()).ok(),
@@ -974,6 +982,8 @@ impl StderrLogFilter {
         let (raw, severity) = match self.language {
             Language::C | Language::Cpp => self.filter_clangd_line(trimmed)?,
             Language::Rust | Language::Go => Self::filter_generic_line(trimmed)?,
+            #[cfg(test)]
+            Language::SyntaxOnlyTest => Self::filter_generic_line(trimmed)?,
         };
         let message = truncate_chars(raw, MAX_STDERR_LINE_CHARS);
         (!message.is_empty()).then_some((message, severity))

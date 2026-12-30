@@ -1644,7 +1644,7 @@ impl App {
             let single_line_log = Self::sanitize_single_line(log.message());
             spans.push(Span::styled(single_line_log, Style::default().fg(color)));
         } else if spans.is_empty()
-            && Language::from_path(&self.active_document().file_path).is_some()
+            && Language::from_path(&self.active_document().file_path).is_some_and(Language::has_lsp)
         {
             spans.push(Span::styled(
                 "LSP starting...",
@@ -2528,5 +2528,42 @@ mod tests {
         );
         assert!(hide < show, "Hide must precede Show");
         assert!(show < end_sync, "Show must precede EndSynchronizedUpdate");
+    }
+
+    #[test]
+    fn footer_never_shows_lsp_starting_for_syntax_only_language() {
+        let (_tx, rx) = mpsc::channel();
+        let syntax_app = App::with_viewport(
+            "<div>hi</div>\n",
+            80,
+            24,
+            true,
+            "index.syntaxonly".to_string(),
+            rx,
+        );
+        let syntax_footer: String = syntax_app
+            .build_logs_footer()
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert!(
+            !syntax_footer.contains("LSP starting..."),
+            "syntax-only file must not show 'LSP starting...', got: {syntax_footer:?}"
+        );
+
+        let (_tx2, rx2) = mpsc::channel();
+        let rust_app =
+            App::with_viewport("fn main() {}\n", 80, 24, true, "main.rs".to_string(), rx2);
+        let rust_footer: String = rust_app
+            .build_logs_footer()
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert!(
+            rust_footer.contains("LSP starting..."),
+            "LSP-backed file should still show 'LSP starting...', got: {rust_footer:?}"
+        );
     }
 }

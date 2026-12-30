@@ -65,7 +65,8 @@ impl App {
         };
         let (language, root_path) = {
             let doc = ws.active();
-            let Some(language) = Language::from_path(&doc.file_path) else {
+            let Some(language) = Language::from_path(&doc.file_path).filter(|lang| lang.has_lsp())
+            else {
                 return;
             };
             let file_path = (!doc.file_path.is_empty()).then_some(Path::new(&doc.file_path));
@@ -77,7 +78,8 @@ impl App {
         match self.lsp.ensure_session(language, root_path) {
             SessionTransition::Reused
             | SessionTransition::Started
-            | SessionTransition::NoStarter => {}
+            | SessionTransition::NoStarter
+            | SessionTransition::NoServer => {}
             SessionTransition::Replaced | SessionTransition::Stopped => {
                 self.reset_active_transient_state();
                 self.clear_documents_lsp_state();
@@ -841,5 +843,84 @@ mod tests {
         assert_eq!(err.to_string(), "path is a directory");
         assert_eq!(app.editor().unwrap().len(), 1);
         assert!(app.active_document().file_path.is_empty());
+    }
+
+    #[test]
+    fn syntax_only_file_never_starts_lsp_sends_did_open_or_tears_down_active_session() {
+        let mem = crate::fs::MemoryFs::with_cwd("/ws");
+        mem.add_file("/ws/Cargo.toml", "[package]\nname = \"ws\"\n");
+        mem.add_file("/ws/src/main.rs", "fn main() {}\n");
+        mem.add_file("/ws/view.syntaxonly", "<div>hi</div>\n");
+        mem.add_file("/ws/target.syntaxonly", "<p>target</p>\n");
+
+        let (_tx, rx) = mpsc::channel();
+        let mut app = App::new_init(80, 24, rx);
+        app.set_fs(mem);
+        let started = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(Language, u64)>::new()));
+        let started_for_starter = std::sync::Arc::clone(&started);
+        app.set_lsp_starter(move |language, _root_path, session_id| {
+            started_for_starter
+                .lock()
+                .unwrap()
+                .push((language, session_id));
+            LspHandle::noop(session_id)
+        });
+
+        // Opening a syntax-only file first never invokes the LSP starter.
+        app.open_file_in_tab("/ws/view.syntaxonly", OpenMode::ExistingOnly)
+            .unwrap();
+        assert!(started.lock().unwrap().is_empty());
+        assert!(!app.lsp.has_session());
+
+        // Opening a Rust file starts rust-analyzer and becomes ready.
+        app.open_file_in_tab("/ws/src/main.rs", OpenMode::ExistingOnly)
+            .unwrap();
+        assert_eq!(*started.lock().unwrap(), vec![(Language::Rust, 1)]);
+        let (lsp_tx, lsp_rx) = mpsc::channel();
+        app.process_ui_event(UIEvent::Lsp(Box::new(LspEvent::Initialized {
+            session_id: 1,
+            sender: lsp_tx,
+            server_capabilities: Box::default(),
+            server_info: None,
+        })))
+        .unwrap();
+        assert!(app.lsp.is_ready());
+        // Drain the didOpen sent for main.rs.
+        let _ = lsp_rx.try_recv();
+
+        // Switching back to the syntax-only tab keeps rust-analyzer alive and sends no didOpen.
+        app.switch_tab(0);
+        assert_eq!(*started.lock().unwrap(), vec![(Language::Rust, 1)]);
+        assert!(app.lsp.is_active_session(1));
+        assert!(app.lsp.is_ready());
+        assert!(!app.active_document().lsp.is_open());
+        assert!(matches!(lsp_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+
+        // Editing the syntax-only buffer sends no LSP notifications.
+        app.active_document_mut().mode = Mode::Insert;
+        app.handle_key_event(KeyEvent::new(
+            KeyCode::Char('x'),
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        assert!(matches!(lsp_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+
+        // Definition navigation from Rust to a syntax-only target does not inherit the workspace root.
+        app.switch_tab(1);
+        let target_uri = gen_lsp_types::Uri::from("file:///ws/target.syntaxonly".to_string());
+        app.handle_lsp_definition(&[gen_lsp_types::Location::new(
+            target_uri,
+            gen_lsp_types::Range::new(
+                gen_lsp_types::Position::new(0, 0),
+                gen_lsp_types::Position::new(0, 0),
+            ),
+        )]);
+        assert_eq!(app.active_document().file_path, "/ws/target.syntaxonly");
+        assert_eq!(
+            *app.active_document().lsp_root_policy(),
+            LspRootPolicy::DetectFromPath
+        );
+        assert!(app.lsp.is_active_session(1));
+        assert!(!app.active_document().lsp.is_open());
+        assert!(matches!(lsp_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
     }
 }

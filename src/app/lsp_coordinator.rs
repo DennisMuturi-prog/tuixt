@@ -476,11 +476,12 @@ impl LspRootPolicy {
         file_path: Option<&Path>,
         fs: &dyn WorkspaceFs,
     ) -> Option<PathBuf> {
+        let target_server_command = language.server_command()?;
         match self {
             Self::Inherited {
                 server_command,
                 root_path,
-            } if *server_command == language.server_command() => root_path.clone(),
+            } if *server_command == target_server_command => root_path.clone(),
             Self::DetectFromPath | Self::Inherited { .. } => match file_path {
                 Some(path) => language.find_project_root(path, fs),
                 None => {
@@ -499,6 +500,7 @@ pub(super) enum SessionTransition {
     Replaced,
     Stopped,
     NoStarter,
+    NoServer,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -634,9 +636,12 @@ impl LspCoordinator {
 
     #[must_use]
     pub(super) fn matches_server_command(&self, language: Language) -> bool {
+        let Some(command) = language.server_command() else {
+            return false;
+        };
         self.session
             .meta()
-            .is_none_or(|session| session.language.server_command() == language.server_command())
+            .is_none_or(|session| session.language.server_command() == Some(command))
     }
 
     /// Returns the root policy for a definition target navigated to from the active session.
@@ -649,12 +654,15 @@ impl LspCoordinator {
         let Some(session) = self.session.meta() else {
             return LspRootPolicy::DetectFromPath;
         };
+        let Some(session_cmd) = session.language.server_command() else {
+            return LspRootPolicy::DetectFromPath;
+        };
         let Some(language) = Language::from_path(target_path) else {
             return LspRootPolicy::DetectFromPath;
         };
-        if language.server_command() == session.language.server_command() {
+        if language.server_command() == Some(session_cmd) {
             LspRootPolicy::Inherited {
-                server_command: session.language.server_command(),
+                server_command: session_cmd,
                 root_path: session.root_path.clone(),
             }
         } else {
@@ -667,8 +675,11 @@ impl LspCoordinator {
         language: Language,
         root_path: Option<PathBuf>,
     ) -> SessionTransition {
+        let Some(server_command) = language.server_command() else {
+            return SessionTransition::NoServer;
+        };
         if self.session.meta().is_some_and(|session| {
-            session.language.server_command() == language.server_command()
+            session.language.server_command() == Some(server_command)
                 && session.root_path == root_path
         }) {
             return SessionTransition::Reused;
@@ -1166,7 +1177,9 @@ impl LspCoordinator {
 
     #[cfg(test)]
     pub(super) fn session_server_command(&self) -> Option<&str> {
-        self.session.meta().map(|s| s.language.server_command())
+        self.session
+            .meta()
+            .and_then(|s| s.language.server_command())
     }
 
     #[cfg(test)]
@@ -1710,5 +1723,100 @@ mod tests {
         assert!(coord.check_capability(LspCapability::Formatting).is_err());
         assert!(coord.check_capability(LspCapability::Definition).is_err());
         assert!(coord.check_capability(LspCapability::Hover).is_err());
+    }
+
+    #[test]
+    fn syntax_only_language_never_matches_inherits_or_starts_lsp() {
+        let fs = crate::fs::MemoryFs::with_cwd("/ws");
+        fs.add_file("/ws/Cargo.toml", "[package]\nname = \"ws\"\n");
+        fs.add_file("/ws/src/main.rs", "fn main() {}\n");
+        fs.add_file("/ws/page.syntaxonly", "hello\n");
+
+        // LspRootPolicy::resolve_root returns None for a syntax-only language
+        // even when configured with an Inherited root policy.
+        let inherited = LspRootPolicy::Inherited {
+            server_command: "rust-analyzer",
+            root_path: Some(PathBuf::from("/ws")),
+        };
+        assert_eq!(
+            inherited.resolve_root(
+                Language::SyntaxOnlyTest,
+                Some(Path::new("/ws/page.syntaxonly")),
+                &fs
+            ),
+            None
+        );
+        assert_eq!(
+            LspRootPolicy::DetectFromPath.resolve_root(
+                Language::SyntaxOnlyTest,
+                Some(Path::new("/ws/page.syntaxonly")),
+                &fs
+            ),
+            None
+        );
+        assert_eq!(
+            inherited.resolve_root(Language::Rust, Some(Path::new("/other/lib.rs")), &fs),
+            Some(PathBuf::from("/ws"))
+        );
+
+        // Idle coordinator: matches_server_command is false and ensure_session never invokes starter.
+        let mut coord = LspCoordinator::new();
+        let starts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let starts_for_cb = std::sync::Arc::clone(&starts);
+        coord.set_starter(move |_lang, _root, session_id| {
+            starts_for_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            LspHandle::noop(session_id)
+        });
+        assert!(!coord.matches_server_command(Language::SyntaxOnlyTest));
+        assert_eq!(
+            coord.ensure_session(Language::SyntaxOnlyTest, None),
+            SessionTransition::NoServer
+        );
+        assert_eq!(starts.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(!coord.has_session());
+
+        // Active Rust session: syntax-only language does not match, does not inherit root,
+        // and ensure_session returns NoServer without tearing down the active session or spawning.
+        assert_eq!(
+            coord.ensure_session(Language::Rust, Some(PathBuf::from("/ws"))),
+            SessionTransition::Started
+        );
+        let rust_id = coord.session_id().expect("active rust session");
+        assert!(!coord.matches_server_command(Language::SyntaxOnlyTest));
+        assert_eq!(
+            coord.definition_target_root_policy(Path::new("/ws/page.syntaxonly")),
+            LspRootPolicy::DetectFromPath
+        );
+        assert_eq!(
+            coord.definition_target_root_policy(Path::new("/ws/src/lib.rs")),
+            LspRootPolicy::Inherited {
+                server_command: "rust-analyzer",
+                root_path: Some(PathBuf::from("/ws")),
+            }
+        );
+        assert_eq!(
+            coord.ensure_session(Language::SyntaxOnlyTest, None),
+            SessionTransition::NoServer
+        );
+        assert_eq!(starts.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(coord.is_active_session(rust_id));
+
+        // If a session itself has no server command, definition_target_root_policy does not inherit.
+        coord.set_session_for_test(
+            99,
+            Language::SyntaxOnlyTest,
+            Some(PathBuf::from("/ws")),
+            LspHandle::noop(99),
+        );
+        assert_eq!(
+            coord.definition_target_root_policy(Path::new("/ws/src/main.rs")),
+            LspRootPolicy::DetectFromPath
+        );
+        assert_eq!(
+            coord.definition_target_root_policy(Path::new("/ws/page.syntaxonly")),
+            LspRootPolicy::DetectFromPath
+        );
+        assert!(!coord.matches_server_command(Language::SyntaxOnlyTest));
+        assert!(!coord.matches_server_command(Language::Rust));
     }
 }

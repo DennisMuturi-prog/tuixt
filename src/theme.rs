@@ -50,6 +50,7 @@ pub struct SyntaxPalette {
     pub label: Color,
     pub operator: Color,
     pub punctuation: Color,
+    pub tag: Color,
 }
 
 /// Complete UI and syntax colour palette for the editor.
@@ -145,9 +146,11 @@ impl ThemePalette {
                 .fg(self.syntax.label)
                 .add_modifier(Modifier::ITALIC),
             "operator" => Style::new().fg(self.syntax.operator),
-            "delimiter" | "punctuation.bracket" | "punctuation.delimiter" => {
+            "delimiter" | "punctuation.bracket" | "punctuation.delimiter" | "tag.delimiter" => {
                 Style::new().fg(self.syntax.punctuation)
             }
+            "tag" => Style::new().fg(self.syntax.tag),
+            "tag.attribute" => Style::new().fg(self.syntax.attribute),
             _ => match name.split('.').next() {
                 Some(base) if base != name => self.style_for_capture(base),
                 _ => self.default_syntax_style(),
@@ -227,6 +230,7 @@ pub const CATPPUCCIN_MOCHA: ThemePalette = ThemePalette {
         label: Color::Rgb(0x74, 0xC7, 0xEC),               // Sapphire
         operator: Color::Rgb(0x89, 0xDC, 0xEB),            // Sky
         punctuation: Color::Rgb(0x93, 0x99, 0xB2),         // Overlay 2
+        tag: Color::Rgb(0x89, 0xB4, 0xFA),                 // Blue
     },
 };
 
@@ -301,6 +305,7 @@ pub const EVERFOREST_DARK: ThemePalette = ThemePalette {
         label: Color::Rgb(0xE6, 0x98, 0x75),
         operator: Color::Rgb(0xE6, 0x98, 0x75),
         punctuation: Color::Rgb(0x9D, 0xA9, 0xA0),
+        tag: Color::Rgb(0xE6, 0x98, 0x75),
     },
 };
 
@@ -447,5 +452,50 @@ mod tests {
                 DEFAULT_SYNTAX_STYLE,
             ]
         );
+    }
+
+    #[test]
+    fn markup_tag_capture_styles_are_distinct_and_preserve_dotted_fallback() {
+        for theme in [Theme::CatppuccinMocha, Theme::EverforestDark] {
+            let palette = theme.palette();
+            let default = palette.default_syntax_style();
+            let tag = palette.style_for_capture("tag");
+            let tag_attr = palette.style_for_capture("tag.attribute");
+            let tag_delim = palette.style_for_capture("tag.delimiter");
+
+            assert_eq!(tag, Style::new().fg(palette.syntax.tag), "{theme:?} tag");
+            assert_eq!(
+                tag_attr,
+                Style::new().fg(palette.syntax.attribute),
+                "{theme:?} tag.attribute"
+            );
+            assert_eq!(
+                tag_delim,
+                Style::new().fg(palette.syntax.punctuation),
+                "{theme:?} tag.delimiter"
+            );
+
+            assert_ne!(tag, default, "{theme:?} tag must be non-default");
+            assert_ne!(
+                tag_attr, default,
+                "{theme:?} tag.attribute must be non-default"
+            );
+            assert_ne!(
+                tag_delim, default,
+                "{theme:?} tag.delimiter must be non-default"
+            );
+            assert_ne!(tag, tag_attr, "{theme:?} tag vs tag.attribute");
+            assert_ne!(tag, tag_delim, "{theme:?} tag vs tag.delimiter");
+            assert_ne!(
+                tag_attr, tag_delim,
+                "{theme:?} tag.attribute vs tag.delimiter"
+            );
+
+            assert_eq!(
+                palette.style_for_capture("tag.builtin"),
+                tag,
+                "{theme:?} dotted fallback tag.builtin -> tag"
+            );
+        }
     }
 }

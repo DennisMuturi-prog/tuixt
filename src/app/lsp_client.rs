@@ -85,6 +85,9 @@ impl App {
         let Some(language) = Language::from_path(&doc.file_path) else {
             return;
         };
+        let Some(language_id) = language.lsp_id() else {
+            return;
+        };
         if !self.lsp.matches_server_command(language) {
             return;
         }
@@ -100,7 +103,7 @@ impl App {
         let params = DidOpenTextDocumentParams {
             text_document: TextDocumentItem {
                 uri,
-                language_id: language.lsp_id().into(),
+                language_id: language_id.into(),
                 version,
                 text,
             },

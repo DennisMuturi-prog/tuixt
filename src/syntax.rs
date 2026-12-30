@@ -159,6 +159,8 @@ fn compiled_highlights(language: Language) -> Option<&'static CompiledHighlights
         Language::C => &C,
         Language::Go => &GO,
         Language::Cpp => return None,
+        #[cfg(test)]
+        Language::SyntaxOnlyTest => return None,
     };
     cell.get_or_init(|| {
         let (ts_lang, highlights_query_source) = language.tree_sitter_grammar()?;

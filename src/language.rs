@@ -200,6 +200,9 @@ pub enum Language {
     C,
     Cpp,
     Go,
+    /// Test-only syntax-only language without an LSP server.
+    #[cfg(test)]
+    SyntaxOnlyTest,
 }
 
 impl Language {
@@ -207,6 +210,10 @@ impl Language {
     #[must_use]
     pub fn from_path(path: impl AsRef<Path>) -> Option<Self> {
         let ext = path.as_ref().extension()?.to_str()?;
+        #[cfg(test)]
+        if ext.eq_ignore_ascii_case("syntaxonly") {
+            return Some(Self::SyntaxOnlyTest);
+        }
         if ext.eq_ignore_ascii_case("rs") {
             Some(Self::Rust)
         } else if ext.eq_ignore_ascii_case("c") || ext.eq_ignore_ascii_case("h") {
@@ -238,25 +245,35 @@ impl Language {
         }
     }
 
-    /// Returns the LSP `languageId` string for this language.
+    /// Returns the LSP `languageId` string for this language, if it is backed by an LSP server.
     #[must_use]
-    pub const fn lsp_id(self) -> &'static str {
+    pub const fn lsp_id(self) -> Option<&'static str> {
         match self {
-            Self::Rust => "rust",
-            Self::C => "c",
-            Self::Cpp => "cpp",
-            Self::Go => "go",
+            Self::Rust => Some("rust"),
+            Self::C => Some("c"),
+            Self::Cpp => Some("cpp"),
+            Self::Go => Some("go"),
+            #[cfg(test)]
+            Self::SyntaxOnlyTest => None,
         }
     }
 
-    /// Returns the default language server executable name for this language.
+    /// Returns the default language server executable name for this language, if any.
     #[must_use]
-    pub const fn server_command(self) -> &'static str {
+    pub const fn server_command(self) -> Option<&'static str> {
         match self {
-            Self::Rust => "rust-analyzer",
-            Self::C | Self::Cpp => "clangd",
-            Self::Go => "gopls",
+            Self::Rust => Some("rust-analyzer"),
+            Self::C | Self::Cpp => Some("clangd"),
+            Self::Go => Some("gopls"),
+            #[cfg(test)]
+            Self::SyntaxOnlyTest => None,
         }
+    }
+
+    /// Returns `true` if this language is backed by a configured LSP server.
+    #[must_use]
+    pub const fn has_lsp(self) -> bool {
+        self.server_command().is_some() && self.lsp_id().is_some()
     }
 
     /// Returns default command-line arguments for this language's server.
@@ -265,6 +282,8 @@ impl Language {
         match self {
             Self::C | Self::Cpp => &["--function-arg-placeholders=0"],
             Self::Rust | Self::Go => &[],
+            #[cfg(test)]
+            Self::SyntaxOnlyTest => &[],
         }
     }
 
@@ -276,6 +295,8 @@ impl Language {
             Self::C => "C",
             Self::Cpp => "C++",
             Self::Go => "GO",
+            #[cfg(test)]
+            Self::SyntaxOnlyTest => "SYNTAX_ONLY",
         }
     }
 
@@ -325,6 +346,8 @@ impl Language {
             Self::Rust => find_rust_project_root(start_path, fs),
             Self::C | Self::Cpp => find_c_project_root(start_path, fs),
             Self::Go => find_go_project_root(start_path, fs),
+            #[cfg(test)]
+            Self::SyntaxOnlyTest => None,
         }
     }
 
@@ -343,6 +366,8 @@ impl Language {
             Self::Go => Some((tree_sitter_go::LANGUAGE.into(), GO_HIGHLIGHTS_QUERY)),
             // No tree-sitter-cpp grammar is bundled yet.
             Self::Cpp => None,
+            #[cfg(test)]
+            Self::SyntaxOnlyTest => None,
         }
     }
 
@@ -353,6 +378,8 @@ impl Language {
             Self::Rust => RUST_COMMENT_AND_STRING_KINDS,
             Self::C | Self::Cpp => C_COMMENT_AND_STRING_KINDS,
             Self::Go => GO_COMMENT_AND_STRING_KINDS,
+            #[cfg(test)]
+            Self::SyntaxOnlyTest => &[],
         }
     }
 }
@@ -550,8 +577,13 @@ mod tests {
         ] {
             let lang = Language::from_id(id).expect("known language id");
             assert_eq!(lang, expected_lang, "id {id:?}");
-            assert_eq!(lang.lsp_id(), id, "lsp_id for {lang:?}");
-            assert_eq!(lang.server_command(), expected_cmd, "server for {lang:?}");
+            assert!(lang.has_lsp(), "has_lsp for {lang:?}");
+            assert_eq!(lang.lsp_id(), Some(id), "lsp_id for {lang:?}");
+            assert_eq!(
+                lang.server_command(),
+                Some(expected_cmd),
+                "server for {lang:?}"
+            );
         }
         assert_eq!(Language::from_id("python"), None);
         assert_eq!(Language::from_id(""), None);
@@ -565,6 +597,17 @@ mod tests {
             Language::Cpp.server_args(),
             &["--function-arg-placeholders=0"]
         );
+    }
+
+    #[test]
+    fn syntax_only_language_has_no_lsp_metadata() {
+        assert_eq!(
+            Language::from_path("index.syntaxonly"),
+            Some(Language::SyntaxOnlyTest)
+        );
+        assert!(!Language::SyntaxOnlyTest.has_lsp());
+        assert_eq!(Language::SyntaxOnlyTest.lsp_id(), None);
+        assert_eq!(Language::SyntaxOnlyTest.server_command(), None);
     }
 
     #[test]
