@@ -148,6 +148,16 @@ pub(in crate::app) struct ByteEdit {
     pub(in crate::app) new_text: String,
 }
 
+/// Clamped, validated replacement edit retaining its original batch index for
+/// stable same-position ordering and `EditOffset` lookup.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct NormalizedEdit {
+    pub(super) start: usize,
+    pub(super) end: usize,
+    pub(super) new_text: String,
+    pub(super) orig_idx: usize,
+}
+
 /// How to reposition the cursor after applying a batch of edits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::app) enum CursorPlacement {
@@ -155,6 +165,10 @@ pub(in crate::app) enum CursorPlacement {
     PreserveLineCol,
     /// Shift the cursor byte offset along with preceding edits.
     TrackByteOffset,
+    /// Minimize noisy multi-line LSP edit batches, shift the cursor across
+    /// preceding edits, and preserve relative line/column when the cursor lies
+    /// inside a replacement edit (used for LSP `WorkspaceEdit` code actions).
+    WorkspaceEdit,
     /// Place the cursor at `byte_offset` bytes inside the replacement text of `edits[edit_index]`.
     EditOffset {
         edit_index: usize,

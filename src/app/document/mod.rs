@@ -18,6 +18,7 @@ use super::{
     completion::CompletionSession, diagnostics::DiagnosticsStore, lsp_coordinator::LspRootPolicy,
 };
 
+mod diff;
 mod edits;
 mod lsp;
 
@@ -33,7 +34,7 @@ pub(super) use lsp::DocumentLspState;
 pub(super) use lsp::file_path_to_uri;
 
 use edits::{
-    byte_offset_to_ts_point, lsp_position_on_line, post_transition_lsp_delta,
+    NormalizedEdit, byte_offset_to_ts_point, lsp_position_on_line, post_transition_lsp_delta,
     pre_transition_lsp_range,
 };
 
@@ -509,28 +510,34 @@ impl EditorDocument {
             return ApplyByteEditsResult::NoOp;
         }
         let tree_len = self.buffer.tree().get_tree_len();
-        let mut normalized: Vec<(usize, usize, String, usize)> = edits
+        let mut normalized: Vec<NormalizedEdit> = edits
             .into_iter()
             .enumerate()
-            .map(|(idx, e)| {
+            .map(|(orig_idx, e)| {
                 let mut start = e.start.min(tree_len);
                 let mut end = e.end.min(tree_len);
                 if end < start {
                     std::mem::swap(&mut start, &mut end);
                 }
-                (start, end, e.new_text, idx)
+                NormalizedEdit {
+                    start,
+                    end,
+                    new_text: e.new_text,
+                    orig_idx,
+                }
             })
             .collect();
 
         normalized.sort_by(|a, b| {
-            b.0.cmp(&a.0)
-                .then_with(|| b.1.cmp(&a.1))
-                .then_with(|| b.3.cmp(&a.3))
+            b.start
+                .cmp(&a.start)
+                .then_with(|| b.end.cmp(&a.end))
+                .then_with(|| b.orig_idx.cmp(&a.orig_idx))
         });
 
         // Reject overlapping edits rather than corrupting the buffer.
         for pair in normalized.windows(2) {
-            if pair[1].1 > pair[0].0 {
+            if pair[1].end > pair[0].start {
                 return ApplyByteEditsResult::OverlappingRejected;
             }
         }
@@ -541,29 +548,40 @@ impl EditorDocument {
                 byte_offset,
             } => normalized
                 .iter()
-                .find(|(_, _, _, idx)| *idx == edit_index)
-                .map(|(start, end, new_text, idx)| {
-                    (*start, *end, *idx, byte_offset.min(new_text.len()))
+                .find(|edit| edit.orig_idx == edit_index)
+                .map(|edit| {
+                    (
+                        edit.start,
+                        edit.end,
+                        edit.orig_idx,
+                        byte_offset.min(edit.new_text.len()),
+                    )
                 }),
-            CursorPlacement::PreserveLineCol | CursorPlacement::TrackByteOffset => None,
+            CursorPlacement::PreserveLineCol
+            | CursorPlacement::TrackByteOffset
+            | CursorPlacement::WorkspaceEdit => None,
         };
 
         let mut existing = String::new();
-        normalized.retain(|(start, end, new_text, _)| {
-            if start == end && new_text.is_empty() {
+        normalized.retain(|edit| {
+            if edit.start == edit.end && edit.new_text.is_empty() {
                 return false;
             }
-            if end - start == new_text.len() {
+            if edit.end - edit.start == edit.new_text.len() {
                 existing.clear();
                 self.buffer
                     .tree()
-                    .get_sub_text(&mut existing, *start, end - start);
-                if existing == *new_text {
+                    .get_sub_text(&mut existing, edit.start, edit.end - edit.start);
+                if existing == edit.new_text {
                     return false;
                 }
             }
             true
         });
+
+        if matches!(placement, CursorPlacement::WorkspaceEdit) {
+            normalized = diff::minimize_normalized_edits(self.buffer.tree(), normalized);
+        }
 
         if normalized.is_empty() {
             return ApplyByteEditsResult::NoOp;
@@ -573,18 +591,28 @@ impl EditorDocument {
         let orig_line = self.current_hard_line();
         let orig_col = self.viewport.line_column();
         let orig_top_line = self.viewport.top_visible_line().hard_line_info.hard_line_no;
+        let containing_edit_start_line = match placement {
+            CursorPlacement::WorkspaceEdit => normalized
+                .iter()
+                .rev()
+                .find(|edit| edit.start < orig_cursor && orig_cursor < edit.end)
+                .map(|edit| self.buffer.tree().get_line_and_offset_at(edit.start).0),
+            CursorPlacement::PreserveLineCol
+            | CursorPlacement::TrackByteOffset
+            | CursorPlacement::EditOffset { .. } => None,
+        };
 
         let (Some(min_start), Some(max_old_end)) = (
-            normalized.iter().map(|(s, _, _, _)| *s).min(),
-            normalized.iter().map(|(_, e, _, _)| *e).max(),
+            normalized.iter().map(|e| e.start).min(),
+            normalized.iter().map(|e| e.end).max(),
         ) else {
             return ApplyByteEditsResult::NoOp;
         };
         let total_delta: i128 = normalized
             .iter()
-            .map(|(s, e, t, _)| {
-                let inserted = i128::try_from(t.len()).unwrap_or(i128::MAX);
-                let removed = i128::try_from(e.saturating_sub(*s)).unwrap_or(i128::MAX);
+            .map(|e| {
+                let inserted = i128::try_from(e.new_text.len()).unwrap_or(i128::MAX);
+                let removed = i128::try_from(e.end.saturating_sub(e.start)).unwrap_or(i128::MAX);
                 inserted - removed
             })
             .fold(0i128, i128::saturating_add);
@@ -609,17 +637,17 @@ impl EditorDocument {
             let tree = self.buffer.tree();
             normalized
                 .iter()
-                .map(|(start, end, new_text, _)| {
-                    let (start_line, start_line_off) = tree.get_line_and_offset_at(*start);
-                    let (old_end_line, old_end_line_off) = tree.get_line_and_offset_at(*end);
-                    let start_col = start.saturating_sub(start_line_off);
-                    let old_end_col = end.saturating_sub(old_end_line_off);
-                    let added_lines = new_text.bytes().filter(|&b| b == b'\n').count();
+                .map(|edit| {
+                    let (start_line, start_line_off) = tree.get_line_and_offset_at(edit.start);
+                    let (old_end_line, old_end_line_off) = tree.get_line_and_offset_at(edit.end);
+                    let start_col = edit.start.saturating_sub(start_line_off);
+                    let old_end_col = edit.end.saturating_sub(old_end_line_off);
+                    let added_lines = edit.new_text.bytes().filter(|&b| b == b'\n').count();
                     let new_end_line = start_line.saturating_add(added_lines);
-                    let new_end_col = if let Some(last_nl) = new_text.rfind('\n') {
-                        new_text.len() - last_nl - 1
+                    let new_end_col = if let Some(last_nl) = edit.new_text.rfind('\n') {
+                        edit.new_text.len() - last_nl - 1
                     } else {
-                        start_col.saturating_add(new_text.len())
+                        start_col.saturating_add(edit.new_text.len())
                     };
                     LineEdit::new(
                         start_line,
@@ -636,12 +664,12 @@ impl EditorDocument {
         let LspTransition::Committed(lsp_delta) =
             self.capture_lsp_transition(batch_byte_edit, |buffer| {
                 buffer.batch_edit(|tree| {
-                    for (start, end, new_text, _) in &normalized {
-                        if end > start {
-                            tree.delete(*start, end - start);
+                    for edit in &normalized {
+                        if edit.end > edit.start {
+                            tree.delete(edit.start, edit.end - edit.start);
                         }
-                        if !new_text.is_empty() {
-                            tree.insert(new_text, *start);
+                        if !edit.new_text.is_empty() {
+                            tree.insert(&edit.new_text, edit.start);
                         }
                     }
                 });
@@ -660,36 +688,25 @@ impl EditorDocument {
         let (new_cursor, target_line) = match placement {
             CursorPlacement::PreserveLineCol => {
                 let line = orig_line.min(new_total_lines.saturating_sub(1));
-                let line_start = self.buffer.tree().get_start_offset_of_a_line(line);
-                let mut line_text = String::new();
-                self.buffer.tree().get_line_text(line, &mut line_text);
-                let trimmed = line_text.trim_end_matches(&['\r', '\n'][..]);
-                let (prefix, _) = trimmed.unicode_truncate(orig_col);
-                let mut cursor = line_start + prefix.len();
-                if !matches!(self.mode, Mode::Insert)
-                    && cursor == line_start + trimmed.len()
-                    && !trimmed.is_empty()
-                {
-                    cursor =
-                        line_start + trimmed.floor_char_boundary(trimmed.len().saturating_sub(1));
-                }
-                (cursor.min(new_tree_len), line)
+                let cursor = self.cursor_at_line_and_visual_col(line, orig_col, new_tree_len);
+                (cursor, line)
             }
             CursorPlacement::TrackByteOffset => {
                 let mut shift: i128 = 0;
                 let orig_cursor_i128 = i128::try_from(orig_cursor).unwrap_or(i128::MAX);
                 let mut cursor = orig_cursor;
-                for (start, end, new_text, _) in normalized.iter().rev() {
-                    if *end <= orig_cursor {
-                        let inserted = i128::try_from(new_text.len()).unwrap_or(i128::MAX);
-                        let removed =
-                            i128::try_from(end.saturating_sub(*start)).unwrap_or(i128::MAX);
+                for edit in normalized.iter().rev() {
+                    if edit.end <= orig_cursor {
+                        let inserted = i128::try_from(edit.new_text.len()).unwrap_or(i128::MAX);
+                        let removed = i128::try_from(edit.end.saturating_sub(edit.start))
+                            .unwrap_or(i128::MAX);
                         shift = shift.saturating_add(inserted - removed);
                         cursor = usize::try_from(orig_cursor_i128.saturating_add(shift).max(0))
                             .unwrap_or(usize::MAX);
-                    } else if *start < orig_cursor {
-                        let after_insert = i128::try_from(start.saturating_add(new_text.len()))
-                            .unwrap_or(i128::MAX);
+                    } else if edit.start < orig_cursor {
+                        let after_insert =
+                            i128::try_from(edit.start.saturating_add(edit.new_text.len()))
+                                .unwrap_or(i128::MAX);
                         cursor = usize::try_from(after_insert.saturating_add(shift).max(0))
                             .unwrap_or(usize::MAX);
                         break;
@@ -701,16 +718,74 @@ impl EditorDocument {
                 let (line, _) = self.buffer.tree().get_line_and_offset_at(cursor);
                 (cursor, line)
             }
+            CursorPlacement::WorkspaceEdit => {
+                let mut shift: i128 = 0;
+                let orig_cursor_i128 = i128::try_from(orig_cursor).unwrap_or(i128::MAX);
+                let mut inside_edit: Option<(usize, usize, bool)> = None;
+                for edit in normalized.iter().rev() {
+                    if edit.end <= orig_cursor {
+                        let inserted = i128::try_from(edit.new_text.len()).unwrap_or(i128::MAX);
+                        let removed = i128::try_from(edit.end.saturating_sub(edit.start))
+                            .unwrap_or(i128::MAX);
+                        shift = shift.saturating_add(inserted - removed);
+                    } else if edit.start < orig_cursor {
+                        let new_start = usize::try_from(
+                            i128::try_from(edit.start)
+                                .unwrap_or(i128::MAX)
+                                .saturating_add(shift)
+                                .max(0),
+                        )
+                        .unwrap_or(usize::MAX)
+                        .min(new_tree_len);
+                        let new_end = new_start
+                            .saturating_add(edit.new_text.len())
+                            .min(new_tree_len);
+                        inside_edit = Some((new_start, new_end, edit.new_text.is_empty()));
+                        break;
+                    } else {
+                        break;
+                    }
+                }
+                if let Some((new_start, new_end, is_pure_deletion)) = inside_edit {
+                    if is_pure_deletion {
+                        let cursor = self.buffer.tree().floor_char_boundary(new_start);
+                        let (line, _) = self.buffer.tree().get_line_and_offset_at(cursor);
+                        (cursor, line)
+                    } else {
+                        let (new_start_line, _) =
+                            self.buffer.tree().get_line_and_offset_at(new_start);
+                        let (new_end_line, _) = self.buffer.tree().get_line_and_offset_at(new_end);
+                        let rel_line = orig_line
+                            .saturating_sub(containing_edit_start_line.unwrap_or(orig_line));
+                        let line = new_start_line
+                            .saturating_add(rel_line)
+                            .min(new_end_line)
+                            .min(new_total_lines.saturating_sub(1));
+                        let cursor =
+                            self.cursor_at_line_and_visual_col(line, orig_col, new_tree_len);
+                        (cursor, line)
+                    }
+                } else {
+                    let raw_cursor = usize::try_from(orig_cursor_i128.saturating_add(shift).max(0))
+                        .unwrap_or(usize::MAX)
+                        .min(new_tree_len);
+                    let cursor = self.buffer.tree().floor_char_boundary(raw_cursor);
+                    let (line, _) = self.buffer.tree().get_line_and_offset_at(cursor);
+                    (cursor, line)
+                }
+            }
             CursorPlacement::EditOffset { .. } => {
                 let raw_cursor = if let Some((target_start, target_end, target_idx, byte_offset)) =
                     edit_cursor_target
                 {
                     let mut shift: i128 = 0;
-                    for (start, end, new_text, idx) in normalized.iter().rev() {
-                        if (*start, *end, *idx) < (target_start, target_end, target_idx) {
-                            let inserted = i128::try_from(new_text.len()).unwrap_or(i128::MAX);
-                            let removed =
-                                i128::try_from(end.saturating_sub(*start)).unwrap_or(i128::MAX);
+                    for edit in normalized.iter().rev() {
+                        if (edit.start, edit.end, edit.orig_idx)
+                            < (target_start, target_end, target_idx)
+                        {
+                            let inserted = i128::try_from(edit.new_text.len()).unwrap_or(i128::MAX);
+                            let removed = i128::try_from(edit.end.saturating_sub(edit.start))
+                                .unwrap_or(i128::MAX);
                             shift = shift.saturating_add(inserted - removed);
                         } else {
                             break;
@@ -748,6 +823,27 @@ impl EditorDocument {
             lsp_delta,
             line_edits,
         })
+    }
+
+    fn cursor_at_line_and_visual_col(
+        &self,
+        line: usize,
+        visual_col: usize,
+        tree_len: usize,
+    ) -> usize {
+        let line_start = self.buffer.tree().get_start_offset_of_a_line(line);
+        let mut line_text = String::new();
+        self.buffer.tree().get_line_text(line, &mut line_text);
+        let trimmed = line_text.trim_end_matches(&['\r', '\n'][..]);
+        let (prefix, _) = trimmed.unicode_truncate(visual_col);
+        let mut cursor = line_start + prefix.len();
+        if !matches!(self.mode, Mode::Insert)
+            && cursor == line_start + trimmed.len()
+            && !trimmed.is_empty()
+        {
+            cursor = line_start + trimmed.floor_char_boundary(trimmed.len().saturating_sub(1));
+        }
+        cursor.min(tree_len)
     }
 
     fn apply_history_step(&mut self, direction: HistoryDirection) -> Option<DocumentMutation> {

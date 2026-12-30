@@ -6038,3 +6038,254 @@ fn closing_last_tab_stops_lsp_and_resets_jumplist_root_affinities() {
         "no-op Ctrl-o/Ctrl-i should not restart LSP"
     );
 }
+
+#[test]
+fn remove_unused_imports_code_action_keeps_cursor_and_viewport_stable() {
+    let mut lines = vec![
+        "use std::collections::HashMap;".to_string(),
+        "use std::io::Write;".to_string(),
+        "use std::fmt::Display;".to_string(),
+        "".to_string(),
+        "fn main() {".to_string(),
+    ];
+    for i in 0..40 {
+        lines.push(format!("    let _x{i} = {i};"));
+    }
+    lines.push("}".to_string());
+    let initial = lines.join("\n") + "\n";
+
+    // Exact multi-edit payload shape emitted by rust-analyzer's "Remove all unused imports"
+    // assist when removing `use std::io::Write;`: it rewrites line 1 into `use std::fmt::Display;`,
+    // inserts the entire file tail at the end of line 1, and deletes lines 2..46.
+    let mut body_insert = String::from("\n\nfn main() {\n");
+    for i in 0..40 {
+        use std::fmt::Write;
+        let _ = writeln!(body_insert, "    let _x{i} = {i};");
+    }
+    body_insert.push('}');
+    let ra_edits = vec![
+        TextEdit::new(
+            LspRange::new(LspPosition::new(1, 9), LspPosition::new(1, 11)),
+            "fmt".to_string(),
+        ),
+        TextEdit::new(
+            LspRange::new(LspPosition::new(1, 13), LspPosition::new(1, 18)),
+            "Display".to_string(),
+        ),
+        TextEdit::new(
+            LspRange::new(LspPosition::new(1, 19), LspPosition::new(1, 19)),
+            body_insert,
+        ),
+        TextEdit::new(
+            LspRange::new(LspPosition::new(2, 0), LspPosition::new(46, 0)),
+            String::new(),
+        ),
+    ];
+
+    let expected_text = {
+        let mut expected_lines = lines.clone();
+        expected_lines.remove(1);
+        expected_lines.join("\n") + "\n"
+    };
+
+    let cases = [
+        ("line0_col4", LspPosition::new(0, 4), LspPosition::new(0, 4)),
+        (
+            "line1_col10",
+            LspPosition::new(1, 10),
+            LspPosition::new(1, 0),
+        ),
+        ("line2_col4", LspPosition::new(2, 4), LspPosition::new(1, 4)),
+        ("line4_col0", LspPosition::new(4, 0), LspPosition::new(3, 0)),
+    ];
+
+    for (name, cursor_pos, expected_pos) in cases {
+        let mem = MemoryFs::with_cwd("/ws");
+        let file_path = "/ws/main.rs";
+        mem.add_file(file_path, &initial);
+        let (_ui_tx, ui_rx) = mpsc::channel();
+        let (lsp_tx, lsp_rx) = mpsc::channel();
+        let mut app = App::with_viewport(&initial, 80, 20, false, file_path.to_string(), ui_rx);
+        app.set_fs(mem);
+        app.active_document_mut().compute_line_starts_with_no_wrap();
+        app.lsp.attach_channel_for_test(lsp_tx);
+        app.lsp_did_open();
+        let _ = lsp_rx.try_recv().unwrap();
+        let doc_uri = app.active_document().lsp.uri().cloned().unwrap();
+
+        let off = app.lsp_position_to_byte_offset(cursor_pos);
+        app.jump_to_byte_offset(off);
+        let _ = app.render_to_buffer();
+
+        let mut changes = HashMap::new();
+        changes.insert(doc_uri, ra_edits.clone());
+        let action = CodeActionResponse::CodeAction(CodeAction {
+            title: "Remove all unused imports".to_string(),
+            kind: Some(gen_lsp_types::CodeActionKind::QuickFix),
+            edit: Some(WorkspaceEdit {
+                changes: Some(changes),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let version = app.active_document().lsp.version();
+        app.active_document_mut().code_actions.begin_fetch(version);
+        app.handle_lsp_code_actions(vec![action]);
+        press_key(&mut app, KeyCode::Enter);
+        let _ = app.render_to_buffer();
+
+        let mut actual_text = String::new();
+        app.active_document().tree().get_text(&mut actual_text);
+        assert_eq!(actual_text, expected_text, "[{name}] buffer text mismatch");
+
+        let after_pos = app.byte_offset_to_lsp_position(app.active_viewport().cursor_index());
+        assert_eq!(
+            after_pos, expected_pos,
+            "[{name}] cursor jumped unexpectedly"
+        );
+        assert_eq!(
+            app.active_viewport()
+                .top_visible_line()
+                .hard_line_info
+                .hard_line_no,
+            0,
+            "[{name}] viewport should stay anchored at top"
+        );
+        assert_eq!(
+            app.active_viewport().row_number(),
+            expected_pos.line as usize,
+            "[{name}] visible row should match expected line"
+        );
+    }
+}
+
+#[test]
+fn remove_unused_imports_preserves_diagnostics_jumplist_and_multiline_replacement_cursor() {
+    // 1. Noisy whole-file rewrite removing two distant unused imports must preserve
+    //    diagnostics and jump-list marks on unchanged middle lines.
+    let mut lines = vec!["use std::collections::HashMap;".to_string()];
+    for i in 0..30 {
+        lines.push(format!("fn f_{i}() -> usize {{ {i} }}"));
+    }
+    lines.push("mod tests {".to_string());
+    lines.push("    use std::fmt::Display;".to_string());
+    lines.push("    fn t() {}".to_string());
+    lines.push("}".to_string());
+    let initial = lines.join("\n") + "\n";
+
+    let mut target_lines = lines.clone();
+    target_lines.remove(32);
+    target_lines.remove(0);
+    let target = target_lines.join("\n") + "\n";
+
+    let mem = MemoryFs::with_cwd("/ws");
+    let file_path = "/ws/distant.rs";
+    mem.add_file(file_path, &initial);
+    let (_ui_tx, ui_rx) = mpsc::channel();
+    let (lsp_tx, lsp_rx) = mpsc::channel();
+    let mut app = App::with_viewport(&initial, 80, 20, false, file_path.to_string(), ui_rx);
+    app.set_fs(mem);
+    app.active_document_mut().compute_line_starts_with_no_wrap();
+    app.lsp.attach_channel_for_test(lsp_tx);
+    app.lsp_did_open();
+    let _ = lsp_rx.try_recv().unwrap();
+    let doc_uri = app.active_document().lsp.uri().cloned().unwrap();
+
+    // Place a diagnostic on line 15 (`fn f_14`) and jump-list mark on line 10 (`fn f_9`),
+    // then move cursor to line 15.
+    app.handle_lsp_diagnostics(
+        &doc_uri,
+        Some(0),
+        vec![make_diag(
+            15,
+            3,
+            7,
+            DiagnosticSeverity::Warning,
+            "middle warning",
+        )],
+    );
+    let line10_off = app.lsp_position_to_byte_offset(LspPosition::new(10, 3));
+    let line15_off = app.lsp_position_to_byte_offset(LspPosition::new(15, 3));
+    app.jump_to_byte_offset(line10_off);
+    app.jump_to_byte_offset_recording_origin(line15_off);
+
+    let mut changes = HashMap::new();
+    changes.insert(
+        doc_uri,
+        vec![TextEdit::new(
+            LspRange::new(LspPosition::new(0, 0), LspPosition::new(35, 0)),
+            target,
+        )],
+    );
+    app.apply_workspace_edit(&WorkspaceEdit {
+        changes: Some(changes),
+        ..Default::default()
+    });
+
+    // Cursor stayed on `fn f_14` (now line 14, col 3), diagnostic shifted to line 14,
+    // and Ctrl-o jumps back to `fn f_9` (now line 9).
+    assert_eq!(
+        app.byte_offset_to_lsp_position(app.active_viewport().cursor_index()),
+        LspPosition::new(14, 3)
+    );
+    assert_eq!(
+        app.active_document().diagnostics.line_severity(14),
+        Some(DiagnosticSeverity::Warning)
+    );
+    press_ctrl_o(&mut app);
+    assert_eq!(app.active_document().current_hard_line(), 9);
+
+    // 2. Even when a WorkspaceEdit genuinely rewrites every line of a 25-line block
+    //    containing the cursor, cursor stays at its relative line instead of jumping
+    //    to the end of the replacement (bottom of the visible window).
+    let mut block_lines = vec!["fn main() {".to_string()];
+    for i in 0..25 {
+        block_lines.push(format!("    let x_{i} = {i};"));
+    }
+    block_lines.push("}".to_string());
+    let block_initial = block_lines.join("\n") + "\n";
+    let mut block_reindented = vec!["fn main() {".to_string()];
+    for i in 0..25 {
+        block_reindented.push(format!("        let x_{i} = {i};"));
+    }
+    block_reindented.push("}".to_string());
+    let block_after = block_reindented.join("\n") + "\n";
+
+    let mem2 = MemoryFs::with_cwd("/ws");
+    let file2 = "/ws/reindent.rs";
+    mem2.add_file(file2, &block_initial);
+    let (_ui_tx2, ui_rx2) = mpsc::channel();
+    let (lsp_tx2, lsp_rx2) = mpsc::channel();
+    let mut app2 = App::with_viewport(&block_initial, 80, 15, false, file2.to_string(), ui_rx2);
+    app2.set_fs(mem2);
+    app2.active_document_mut()
+        .compute_line_starts_with_no_wrap();
+    app2.lsp.attach_channel_for_test(lsp_tx2);
+    app2.lsp_did_open();
+    let _ = lsp_rx2.try_recv().unwrap();
+    let doc_uri2 = app2.active_document().lsp.uri().cloned().unwrap();
+
+    let cursor_line3 = app2.lsp_position_to_byte_offset(LspPosition::new(3, 4));
+    app2.jump_to_byte_offset(cursor_line3);
+    let mut changes2 = HashMap::new();
+    changes2.insert(
+        doc_uri2,
+        vec![TextEdit::new(
+            LspRange::new(LspPosition::new(0, 0), LspPosition::new(27, 0)),
+            block_after,
+        )],
+    );
+    app2.apply_workspace_edit(&WorkspaceEdit {
+        changes: Some(changes2),
+        ..Default::default()
+    });
+    assert_eq!(app2.active_document().current_hard_line(), 3);
+    assert_eq!(app2.active_viewport().row_number(), 3);
+    assert_eq!(
+        app2.active_viewport()
+            .top_visible_line()
+            .hard_line_info
+            .hard_line_no,
+        0
+    );
+}

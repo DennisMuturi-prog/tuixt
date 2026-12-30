@@ -919,7 +919,7 @@ impl App {
         }
         let mut any_applied = false;
         for group in &edit_groups {
-            match self.apply_text_edits_inner(group, CursorPlacement::TrackByteOffset) {
+            match self.apply_text_edits_inner(group, CursorPlacement::WorkspaceEdit) {
                 ApplyEditsOutcome::Applied => any_applied = true,
                 ApplyEditsOutcome::NoOp => {}
                 ApplyEditsOutcome::OverlappingRejected => return false,
