@@ -1074,11 +1074,7 @@ impl App {
         doc.viewport.selection_range(doc.tree(), doc.cursor_mode())
     }
 
-    pub(super) fn apply_jumplist_line_edits(
-        &mut self,
-        buffer_id: BufferId,
-        line_edits: &LineEdits,
-    ) {
+    fn apply_jumplist_line_edits(&mut self, buffer_id: BufferId, line_edits: &LineEdits) {
         let Some(jumplist) = self.jumplist_mut() else {
             return;
         };
@@ -1094,7 +1090,7 @@ impl App {
 
     /// Propagates a committed document mutation's line edits to the workspace
     /// jump list and forwards any LSP sync delta to the language server.
-    fn dispatch_document_mutation(
+    pub(super) fn dispatch_document_mutation(
         &mut self,
         buffer_id: BufferId,
         mutation: Option<DocumentMutation>,

@@ -767,7 +767,7 @@ fn undo_redo_document_mutations_emit_exact_incremental_deltas_and_line_edits() {
     let line0_end = "one".len();
     let line2_start = "one\ntwo\n".len();
     let line2_end = "one\ntwo\nthree".len();
-    let ApplyByteEditsResult::Applied(applied_batch_lines) = batch.apply_byte_edits(
+    let ApplyByteEditsResult::Applied(applied_batch) = batch.apply_byte_edits(
         vec![
             ByteEdit {
                 start: 0,
@@ -785,6 +785,17 @@ fn undo_redo_document_mutations_emit_exact_incremental_deltas_and_line_edits() {
         panic!("expected batch edits to apply");
     };
     assert_eq!(doc_text(&batch), "ONE\nextra\ntwo\nTHREE\n");
+    assert_eq!(
+        applied_batch.lsp_delta,
+        Some(DocumentEditDelta::Incremental {
+            start: LspPosition::new(0, 0),
+            end: LspPosition::new(2, 5),
+            text: "ONE\nextra\ntwo\nTHREE".to_string(),
+        })
+    );
+    let LineEdits::Batch(applied_batch_lines) = applied_batch.line_edits.clone() else {
+        panic!("expected batch line edits");
+    };
 
     let undone_batch = batch.undo().expect("undo batch");
     assert_eq!(
@@ -807,17 +818,182 @@ fn undo_redo_document_mutations_emit_exact_incremental_deltas_and_line_edits() {
     assert_eq!(doc_text(&batch), "one\ntwo\nthree\n");
 
     let redone_batch = batch.redo().expect("redo batch");
+    assert_eq!(redone_batch, applied_batch);
+    assert_eq!(doc_text(&batch), "ONE\nextra\ntwo\nTHREE\n");
+}
+
+#[test]
+fn apply_byte_edits_emits_document_mutation_for_closed_utf16_and_undo_redo_symmetry() {
+    // 1. When LSP is closed, apply_byte_edits emits lsp_delta: None with exact batch line edits.
+    let mut closed = make_doc("closed_batch.rs", "alpha\nbeta\n");
+    let ApplyByteEditsResult::Applied(closed_mutation) = closed.apply_byte_edits(
+        vec![ByteEdit {
+            start: 0,
+            end: "alpha".len(),
+            new_text: "ALPHA\nadded".to_string(),
+        }],
+        CursorPlacement::TrackByteOffset,
+    ) else {
+        panic!("expected closed batch edit to apply");
+    };
+    assert_eq!(closed_mutation.lsp_delta, None);
     assert_eq!(
-        redone_batch.lsp_delta,
+        closed_mutation.line_edits,
+        LineEdits::Batch(vec![LineEdit::new(
+            0,
+            0,
+            1,
+            EndLineBoundary::WithinLine,
+            EndLineBoundary::WithinLine,
+        )])
+    );
+    assert_eq!(doc_text(&closed), "ALPHA\nadded\nbeta\n");
+
+    // 2. Multibyte UTF-8 and UTF-16 surrogate pairs: exact bounding-span incremental delta
+    //    and symmetric undo/redo deltas.
+    let initial = "é 🦀 foo\nmid\nbar 🦀!\ntail\n";
+    let mut doc = make_doc("utf16_batch.rs", initial);
+    doc.lsp.mark_opened();
+    let foo_start = initial.find("foo").unwrap();
+    let bar_start = initial.find("bar").unwrap();
+
+    let ApplyByteEditsResult::Applied(applied) = doc.apply_byte_edits(
+        vec![
+            ByteEdit {
+                start: foo_start,
+                end: foo_start + "foo".len(),
+                new_text: "FOO😀\nextra".to_string(),
+            },
+            ByteEdit {
+                start: bar_start,
+                end: bar_start + "bar".len(),
+                new_text: "BAR".to_string(),
+            },
+        ],
+        CursorPlacement::TrackByteOffset,
+    ) else {
+        panic!("expected utf16 batch edits to apply");
+    };
+    assert_eq!(doc_text(&doc), "é 🦀 FOO😀\nextra\nmid\nBAR 🦀!\ntail\n");
+    assert_eq!(
+        applied,
+        DocumentMutation {
+            lsp_delta: Some(DocumentEditDelta::Incremental {
+                start: LspPosition::new(0, 5),
+                end: LspPosition::new(2, 3),
+                text: "FOO😀\nextra\nmid\nBAR".to_string(),
+            }),
+            line_edits: LineEdits::Batch(vec![
+                LineEdit::new(
+                    2,
+                    2,
+                    2,
+                    EndLineBoundary::WithinLine,
+                    EndLineBoundary::WithinLine,
+                ),
+                LineEdit::new(
+                    0,
+                    0,
+                    1,
+                    EndLineBoundary::WithinLine,
+                    EndLineBoundary::WithinLine,
+                ),
+            ]),
+        }
+    );
+
+    let undone = doc.undo().expect("undo utf16 batch");
+    assert_eq!(
+        undone.lsp_delta,
         Some(DocumentEditDelta::Incremental {
-            start: LspPosition::new(0, 0),
-            end: LspPosition::new(2, 5),
-            text: "ONE\nextra\ntwo\nTHREE".to_string(),
+            start: LspPosition::new(0, 5),
+            end: LspPosition::new(3, 3),
+            text: "foo\nmid\nbar".to_string(),
+        })
+    );
+    assert_eq!(doc_text(&doc), initial);
+
+    let redone = doc.redo().expect("redo utf16 batch");
+    assert_eq!(redone, applied);
+    assert_eq!(doc_text(&doc), "é 🦀 FOO😀\nextra\nmid\nBAR 🦀!\ntail\n");
+
+    // 3. Same-position pure inserts preserve order and emit empty pre-range incremental delta.
+    let mut ins = make_doc("same_pos.rs", "é 🦀\n");
+    ins.lsp.mark_opened();
+    let after_e_space = "é ".len();
+    let ApplyByteEditsResult::Applied(ins_applied) = ins.apply_byte_edits(
+        vec![
+            ByteEdit {
+                start: after_e_space,
+                end: after_e_space,
+                new_text: "A".to_string(),
+            },
+            ByteEdit {
+                start: after_e_space,
+                end: after_e_space,
+                new_text: "🦀".to_string(),
+            },
+        ],
+        CursorPlacement::TrackByteOffset,
+    ) else {
+        panic!("expected same-position batch inserts to apply");
+    };
+    assert_eq!(doc_text(&ins), "é A🦀🦀\n");
+    assert_eq!(
+        ins_applied.lsp_delta,
+        Some(DocumentEditDelta::Incremental {
+            start: LspPosition::new(0, 2),
+            end: LspPosition::new(0, 2),
+            text: "A🦀".to_string(),
         })
     );
     assert_eq!(
-        redone_batch.line_edits,
-        LineEdits::Batch(applied_batch_lines)
+        ins.undo().expect("undo same-pos").lsp_delta,
+        Some(DocumentEditDelta::Incremental {
+            start: LspPosition::new(0, 2),
+            end: LspPosition::new(0, 5),
+            text: String::new(),
+        })
     );
-    assert_eq!(doc_text(&batch), "ONE\nextra\ntwo\nTHREE\n");
+    assert_eq!(ins.redo().expect("redo same-pos"), ins_applied);
+
+    // 4. Disjoint pure deletions preserve middle surrogate pair in bounding delta.
+    let mut del = make_doc("disjoint_del.rs", "a🦀c\n");
+    del.lsp.mark_opened();
+    let c_start = "a🦀".len();
+    let ApplyByteEditsResult::Applied(del_applied) = del.apply_byte_edits(
+        vec![
+            ByteEdit {
+                start: 0,
+                end: 1,
+                new_text: String::new(),
+            },
+            ByteEdit {
+                start: c_start,
+                end: c_start + 1,
+                new_text: String::new(),
+            },
+        ],
+        CursorPlacement::TrackByteOffset,
+    ) else {
+        panic!("expected disjoint deletions to apply");
+    };
+    assert_eq!(doc_text(&del), "🦀\n");
+    assert_eq!(
+        del_applied.lsp_delta,
+        Some(DocumentEditDelta::Incremental {
+            start: LspPosition::new(0, 0),
+            end: LspPosition::new(0, 4),
+            text: "🦀".to_string(),
+        })
+    );
+    assert_eq!(
+        del.undo().expect("undo disjoint del").lsp_delta,
+        Some(DocumentEditDelta::Incremental {
+            start: LspPosition::new(0, 0),
+            end: LspPosition::new(0, 2),
+            text: "a🦀c".to_string(),
+        })
+    );
+    assert_eq!(del.redo().expect("redo disjoint del"), del_applied);
 }

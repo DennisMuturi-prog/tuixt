@@ -953,9 +953,8 @@ impl App {
             .active_document_mut()
             .apply_byte_edits(edits, placement)
         {
-            ApplyByteEditsResult::Applied(batch) => {
-                self.apply_jumplist_line_edits(buffer_id, &LineEdits::Batch(batch));
-                self.lsp_did_change_full();
+            ApplyByteEditsResult::Applied(mutation) => {
+                self.dispatch_document_mutation(buffer_id, Some(mutation));
                 ApplyEditsOutcome::Applied
             }
             ApplyByteEditsResult::OverlappingRejected => {
@@ -2004,5 +2003,166 @@ mod tests {
                 .map(|(m, s)| (m.as_str(), *s)),
             Some(("Skipped edits (1 snippet edit(s))", MessageType::Warning))
         );
+    }
+
+    #[test]
+    fn apply_byte_edits_syncs_incremental_range_and_shifts_jumplist() {
+        let content = "// 🦀 alpha\nmiddle\nkeep_me\nomega\ntail\n";
+        let (_ui_tx, ui_rx) = mpsc::channel();
+        let (lsp_tx, lsp_rx) = mpsc::channel();
+        let mut app = App::with_viewport(content, 80, 24, false, "batch.rs".to_string(), ui_rx);
+        app.active_document_mut().compute_line_starts_with_no_wrap();
+        app.lsp.attach_channel_for_test(lsp_tx);
+        app.lsp.set_capabilities_for_test(ServerCapabilities {
+            text_document_sync: Some(TextDocumentSync::Kind(TextDocumentSyncKind::Incremental)),
+            ..Default::default()
+        });
+        let uri = file_path_to_uri("/tmp/batch.rs").unwrap();
+        app.active_document_mut().lsp.set_open_for_test(uri, 1);
+
+        // Record a jump-list mark on line 2 ("keep_me"), then jump to line 4 ("tail").
+        let keep_start = content.find("keep_me").unwrap();
+        let tail_start = content.find("tail").unwrap();
+        app.jump_to_byte_offset(keep_start);
+        app.jump_to_byte_offset_recording_origin(tail_start);
+        assert_eq!(app.active_document().current_hard_line(), 4);
+
+        // Apply a disjoint multi-edit batch spanning line 0 (after surrogate pair) to line 3.
+        let alpha_start = content.find("alpha").unwrap();
+        let omega_start = content.find("omega").unwrap();
+        let outcome = app.apply_byte_edits(
+            vec![
+                ByteEdit {
+                    start: alpha_start,
+                    end: alpha_start + "alpha".len(),
+                    new_text: "ALPHA\nextra".to_string(),
+                },
+                ByteEdit {
+                    start: omega_start,
+                    end: omega_start + "omega".len(),
+                    new_text: "OMEGA".to_string(),
+                },
+            ],
+            CursorPlacement::TrackByteOffset,
+        );
+        assert_eq!(outcome, ApplyEditsOutcome::Applied);
+
+        match lsp_rx.try_recv().unwrap() {
+            ToLspMessage::Notification(n) => {
+                assert_eq!(n.method, "textDocument/didChange");
+                assert_eq!(n.params["textDocument"]["version"], 2);
+                let changes = n.params["contentChanges"].as_array().unwrap();
+                assert_eq!(changes.len(), 1);
+                assert_eq!(
+                    changes[0]["range"],
+                    serde_json::json!({
+                        "start": { "line": 0, "character": 6 },
+                        "end": { "line": 3, "character": 5 },
+                    })
+                );
+                assert_eq!(changes[0]["text"], "ALPHA\nextra\nmiddle\nkeep_me\nOMEGA");
+            }
+            _ => panic!("expected incremental didChange notification"),
+        }
+        assert!(lsp_rx.try_recv().is_err());
+
+        // Jump-list mark on "keep_me" shifted down from line 2 to line 3.
+        app.step_jumplist(JumpDirection::Backward, 1);
+        assert_eq!(app.active_document().current_hard_line(), 3);
+        let mut line_text = String::new();
+        app.active_document()
+            .tree()
+            .get_line_text(3, &mut line_text);
+        assert_eq!(line_text, "keep_me\n");
+
+        // Undo emits the exact inverted incremental didChange and shifts the mark back.
+        app.undo();
+        match lsp_rx.try_recv().unwrap() {
+            ToLspMessage::Notification(n) => {
+                assert_eq!(n.method, "textDocument/didChange");
+                assert_eq!(n.params["textDocument"]["version"], 3);
+                let changes = n.params["contentChanges"].as_array().unwrap();
+                assert_eq!(changes.len(), 1);
+                assert_eq!(
+                    changes[0]["range"],
+                    serde_json::json!({
+                        "start": { "line": 0, "character": 6 },
+                        "end": { "line": 4, "character": 5 },
+                    })
+                );
+                assert_eq!(changes[0]["text"], "alpha\nmiddle\nkeep_me\nomega");
+            }
+            _ => panic!("expected incremental undo didChange notification"),
+        }
+        // Undo shifts both recorded marks back: Forward lands on "tail" (line 4),
+        // Backward lands back on "keep_me" (line 2).
+        app.step_jumplist(JumpDirection::Forward, 1);
+        assert_eq!(app.active_document().current_hard_line(), 4);
+        app.step_jumplist(JumpDirection::Backward, 1);
+        assert_eq!(app.active_document().current_hard_line(), 2);
+    }
+
+    #[test]
+    fn apply_text_edits_respects_full_and_none_sync_kinds() {
+        let (_ui_tx, ui_rx) = mpsc::channel();
+        let (lsp_tx, lsp_rx) = mpsc::channel();
+        let mut app = App::with_viewport(
+            "one\ntwo\nthree\n",
+            80,
+            24,
+            false,
+            "full_sync.rs".to_string(),
+            ui_rx,
+        );
+        app.active_document_mut().compute_line_starts_with_no_wrap();
+        app.lsp.attach_channel_for_test(lsp_tx);
+        app.lsp.set_capabilities_for_test(ServerCapabilities {
+            text_document_sync: Some(TextDocumentSync::Kind(TextDocumentSyncKind::Full)),
+            ..Default::default()
+        });
+        let uri = file_path_to_uri("/tmp/full_sync.rs").unwrap();
+        app.active_document_mut().lsp.set_open_for_test(uri, 1);
+
+        assert!(app.apply_text_edits(
+            &[
+                TextEdit::new(
+                    LspRange::new(LspPosition::new(0, 0), LspPosition::new(0, 3)),
+                    "ONE".to_string(),
+                ),
+                TextEdit::new(
+                    LspRange::new(LspPosition::new(2, 0), LspPosition::new(2, 5)),
+                    "THREE".to_string(),
+                ),
+            ],
+            CursorPlacement::TrackByteOffset,
+        ));
+
+        match lsp_rx.try_recv().unwrap() {
+            ToLspMessage::Notification(n) => {
+                assert_eq!(n.method, "textDocument/didChange");
+                assert_eq!(n.params["textDocument"]["version"], 2);
+                let changes = n.params["contentChanges"].as_array().unwrap();
+                assert_eq!(changes.len(), 1);
+                assert!(changes[0].get("range").is_none());
+                assert_eq!(changes[0]["text"], "ONE\ntwo\nTHREE\n");
+            }
+            _ => panic!("expected full didChange notification"),
+        }
+        assert!(lsp_rx.try_recv().is_err());
+
+        // TextDocumentSyncKind::None suppresses didChange completely.
+        app.lsp.set_capabilities_for_test(ServerCapabilities {
+            text_document_sync: Some(TextDocumentSync::Kind(TextDocumentSyncKind::None)),
+            ..Default::default()
+        });
+        assert!(app.apply_text_edits(
+            &[TextEdit::new(
+                LspRange::new(LspPosition::new(1, 0), LspPosition::new(1, 3)),
+                "TWO".to_string(),
+            )],
+            CursorPlacement::TrackByteOffset,
+        ));
+        assert!(lsp_rx.try_recv().is_err());
+        assert_eq!(app.active_document().lsp.version(), 2);
     }
 }

@@ -605,15 +605,18 @@ impl EditorDocument {
         };
 
         let mut snapshot = self.snapshot(batch_byte_edit);
-        self.buffer.batch_edit(|tree| {
-            for (start, end, new_text, _) in &normalized {
-                if end > start {
-                    tree.delete(*start, end - start);
+        let (_, lsp_delta) = self.capture_lsp_transition(batch_byte_edit, |buffer| {
+            buffer.batch_edit(|tree| {
+                for (start, end, new_text, _) in &normalized {
+                    if end > start {
+                        tree.delete(*start, end - start);
+                    }
+                    if !new_text.is_empty() {
+                        tree.insert(new_text, *start);
+                    }
                 }
-                if !new_text.is_empty() {
-                    tree.insert(new_text, *start);
-                }
-            }
+            });
+            true
         });
         batch_byte_edit.new_end_position = byte_offset_to_ts_point(self.buffer.tree(), max_new_end);
         snapshot.edit.new_end_position = batch_byte_edit.new_end_position;
@@ -675,14 +678,14 @@ impl EditorDocument {
             new_cursor,
         );
         self.reparse_syntax(batch_byte_edit);
+        snapshot.batch_line_edits = batch_line_edits.clone();
         let line_edits = LineEdits::Batch(batch_line_edits);
         snapshot.removed_diagnostics = self.apply_diagnostics_line_edits(&line_edits);
-        let LineEdits::Batch(batch_line_edits) = line_edits else {
-            unreachable!("just constructed LineEdits::Batch");
-        };
-        snapshot.batch_line_edits.clone_from(&batch_line_edits);
         self.push_history(HistoryDirection::Undo, snapshot);
-        ApplyByteEditsResult::Applied(batch_line_edits)
+        ApplyByteEditsResult::Applied(DocumentMutation {
+            lsp_delta,
+            line_edits,
+        })
     }
 
     fn apply_history_step(&mut self, direction: HistoryDirection) -> Option<DocumentMutation> {

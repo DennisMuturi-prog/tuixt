@@ -108,7 +108,7 @@ pub(in crate::app) struct DocumentMutation {
 /// Result of attempting to apply a batch of [`ByteEdit`]s.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::app) enum ApplyByteEditsResult {
-    Applied(Vec<LineEdit>),
+    Applied(DocumentMutation),
     NoOp,
     OverlappingRejected,
 }
