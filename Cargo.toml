@@ -19,6 +19,7 @@ lsp-server = "0.10.0"
 serde_json = "1.0.154"
 url = "2.5.9"
 tree-sitter-c = "0.24.2"
+tree-sitter-go = "0.25.0"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -35,6 +36,9 @@ strip = true
 [profile.mutants]
 inherits = "test"
 debug = "none"
+
+[profile.mutants.package."*"]
+opt-level = 2
 
 [profile.profiling]
 inherits = "release"

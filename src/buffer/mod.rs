@@ -400,4 +400,77 @@ mod tests {
         assert!(!buf.redo());
         assert!(!buf.is_dirty());
     }
+
+    #[test]
+    fn buffer_edge_cases_styles_dirty_flags_and_exact_range_boundaries() {
+        // Non-empty styles on ReadOnlyBuffer are exposed via `styles()`.
+        let span = TextStyleSpan::new(0..2, ratatui::style::Style::default());
+        let styled = Buffer::read_only(
+            "Styled",
+            ReadOnlyText::new("hello").with_styles(vec![span.clone()]),
+        );
+        assert_eq!(styled.styles(), &[span]);
+
+        // `tree()` exposes the actual backing PieceTree, and `mark_dirty()` sets dirty.
+        let mut buf = Buffer::editable("edge.rs", "abcdef");
+        assert_eq!(buf.tree().to_text(), "abcdef");
+        assert!(!buf.is_dirty());
+        buf.mark_dirty();
+        assert!(buf.is_dirty());
+        buf.mark_clean();
+        assert!(!buf.is_dirty());
+
+        // `insert_text` with empty string keeps buffer clean; inserting at exact `offset == len` succeeds.
+        buf.insert_text(0, "").unwrap();
+        assert!(!buf.is_dirty());
+        buf.insert_text(6, "!").unwrap();
+        assert!(buf.is_dirty());
+        assert_eq!(buf.tree().to_text(), "abcdef!");
+
+        // `delete_range` with empty range (`start == end`) succeeds and does not mark dirty.
+        buf.mark_clean();
+        buf.delete_range(2, 2).unwrap();
+        assert!(!buf.is_dirty());
+        assert_eq!(buf.tree().to_text(), "abcdef!");
+
+        // `delete_range` up to exact `end == len` with `end - start != end / start` (7 - 4 = 3 vs 7 / 4 = 1).
+        buf.delete_range(4, 7).unwrap();
+        assert!(buf.is_dirty());
+        assert_eq!(buf.tree().to_text(), "abcd");
+
+        // `replace_range` rejects `start > end` (with `end <= len`) and `end > len` (with `start <= end`).
+        assert!(matches!(
+            buf.replace_range(3, 1, "x"),
+            Err(BufferError::InvalidRange {
+                start: 3,
+                end: 1,
+                len: 4
+            })
+        ));
+        assert!(matches!(
+            buf.replace_range(0, 5, "x"),
+            Err(BufferError::InvalidRange {
+                start: 0,
+                end: 5,
+                len: 4
+            })
+        ));
+
+        // No-op `replace_range(2, 2, "")` keeps buffer clean and unchanged.
+        buf.mark_clean();
+        buf.replace_range(2, 2, "").unwrap();
+        assert!(!buf.is_dirty());
+        assert_eq!(buf.tree().to_text(), "abcd");
+
+        // Pure insertion via `replace_range(1, 1, "Z")` marks dirty and deletes nothing.
+        buf.replace_range(1, 1, "Z").unwrap();
+        assert!(buf.is_dirty());
+        assert_eq!(buf.tree().to_text(), "aZbcd");
+
+        // Pure deletion via `replace_range(1, 4, "")` (4 - 1 = 3 vs 4 + 1 = 5) marks dirty and deletes 3 bytes.
+        buf.mark_clean();
+        buf.replace_range(1, 4, "").unwrap();
+        assert!(buf.is_dirty());
+        assert_eq!(buf.tree().to_text(), "ad");
+    }
 }

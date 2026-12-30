@@ -35,12 +35,171 @@ const C_COMMENT_AND_STRING_KINDS: &[&str] = &[
     "char_literal",
 ];
 
+const GO_COMMENT_AND_STRING_KINDS: &[&str] = &[
+    "comment",
+    "interpreted_string_literal",
+    "raw_string_literal",
+    "rune_literal",
+];
+
+/// Go tree-sitter highlights query ordered for last-capture-wins patching:
+/// generic identifier/field captures appear before function/method/parameter
+/// captures so specific roles take precedence over fallbacks.
+const GO_HIGHLIGHTS_QUERY: &str = r#"
+; Identifiers (general patterns first so more specific captures below win)
+
+(identifier) @variable
+(field_identifier) @property
+(type_identifier) @type
+(label_name) @label
+
+(parameter_declaration
+  name: (identifier) @variable.parameter)
+(variadic_parameter_declaration
+  name: (identifier) @variable.parameter)
+
+; Function and method definitions & calls
+
+(function_declaration
+  name: (identifier) @function)
+(method_declaration
+  name: (field_identifier) @function.method)
+(method_elem
+  name: (field_identifier) @function.method)
+
+(call_expression
+  function: (identifier) @function)
+(call_expression
+  function: (identifier) @function.builtin
+  (#match? @function.builtin "^(append|cap|clear|close|complex|copy|delete|imag|len|make|max|min|new|panic|print|println|real|recover)$"))
+(call_expression
+  function: (selector_expression
+    field: (field_identifier) @function.method))
+
+; Operators
+
+[
+  "--"
+  "-"
+  "-="
+  ":="
+  "!"
+  "!="
+  "..."
+  "*"
+  "*="
+  "/"
+  "/="
+  "&"
+  "&&"
+  "&="
+  "&^"
+  "&^="
+  "%"
+  "%="
+  "^"
+  "^="
+  "+"
+  "++"
+  "+="
+  "<-"
+  "<"
+  "<<"
+  "<<="
+  "<="
+  "="
+  "=="
+  ">"
+  ">="
+  ">>"
+  ">>="
+  "|"
+  "|="
+  "||"
+  "~"
+] @operator
+
+; Punctuation
+
+[
+  "("
+  ")"
+  "["
+  "]"
+  "{"
+  "}"
+] @punctuation.bracket
+
+[
+  ","
+  "."
+  ":"
+  ";"
+] @punctuation.delimiter
+
+; Keywords
+
+[
+  "break"
+  "case"
+  "chan"
+  "const"
+  "continue"
+  "default"
+  "defer"
+  "else"
+  "fallthrough"
+  "for"
+  "func"
+  "go"
+  "goto"
+  "if"
+  "import"
+  "interface"
+  "map"
+  "package"
+  "range"
+  "return"
+  "select"
+  "struct"
+  "switch"
+  "type"
+  "var"
+] @keyword
+
+; Literals
+
+[
+  (interpreted_string_literal)
+  (raw_string_literal)
+  (rune_literal)
+] @string
+
+(escape_sequence) @escape
+
+[
+  (int_literal)
+  (float_literal)
+  (imaginary_literal)
+] @number
+
+[
+  (true)
+  (false)
+  (nil)
+  (iota)
+] @constant.builtin
+
+(comment) @comment
+"#;
+
 /// Supported programming languages for LSP and syntax-highlighting routing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Language {
     Rust,
     C,
     Cpp,
+    Go,
 }
 
 impl Language {
@@ -60,18 +219,21 @@ impl Language {
             || ext.eq_ignore_ascii_case("hxx")
         {
             Some(Self::Cpp)
+        } else if ext.eq_ignore_ascii_case("go") {
+            Some(Self::Go)
         } else {
             None
         }
     }
 
-    /// Parses a language identifier string (e.g. `"rust"`, `"c"`, `"cpp"`).
+    /// Parses a language identifier string (e.g. `"rust"`, `"c"`, `"cpp"`, `"go"`).
     #[must_use]
     pub fn from_id(id: &str) -> Option<Self> {
         match id {
             "rust" => Some(Self::Rust),
             "c" => Some(Self::C),
             "cpp" => Some(Self::Cpp),
+            "go" => Some(Self::Go),
             _ => None,
         }
     }
@@ -83,6 +245,7 @@ impl Language {
             Self::Rust => "rust",
             Self::C => "c",
             Self::Cpp => "cpp",
+            Self::Go => "go",
         }
     }
 
@@ -92,6 +255,7 @@ impl Language {
         match self {
             Self::Rust => "rust-analyzer",
             Self::C | Self::Cpp => "clangd",
+            Self::Go => "gopls",
         }
     }
 
@@ -102,6 +266,7 @@ impl Language {
             Self::Rust => "RUST",
             Self::C => "C",
             Self::Cpp => "C++",
+            Self::Go => "GO",
         }
     }
 
@@ -126,8 +291,6 @@ impl Language {
             "TYPESCRIPT"
         } else if ext.eq_ignore_ascii_case("py") {
             "PYTHON"
-        } else if ext.eq_ignore_ascii_case("go") {
-            "GO"
         } else if ext.eq_ignore_ascii_case("sh")
             || ext.eq_ignore_ascii_case("bash")
             || ext.eq_ignore_ascii_case("zsh")
@@ -152,6 +315,7 @@ impl Language {
         match self {
             Self::Rust => find_rust_project_root(start_path, fs),
             Self::C | Self::Cpp => find_c_project_root(start_path, fs),
+            Self::Go => find_go_project_root(start_path, fs),
         }
     }
 
@@ -167,6 +331,7 @@ impl Language {
                 tree_sitter_c::LANGUAGE.into(),
                 tree_sitter_c::HIGHLIGHT_QUERY,
             )),
+            Self::Go => Some((tree_sitter_go::LANGUAGE.into(), GO_HIGHLIGHTS_QUERY)),
             // No tree-sitter-cpp grammar is bundled yet.
             Self::Cpp => None,
         }
@@ -178,6 +343,7 @@ impl Language {
         match self {
             Self::Rust => RUST_COMMENT_AND_STRING_KINDS,
             Self::C | Self::Cpp => C_COMMENT_AND_STRING_KINDS,
+            Self::Go => GO_COMMENT_AND_STRING_KINDS,
         }
     }
 }
@@ -295,6 +461,47 @@ pub fn find_c_project_root(start_path: &Path, fs: &dyn WorkspaceFs) -> Option<Pa
     None
 }
 
+/// Finds the enclosing Go workspace (`go.work`), module (`go.mod`), or `.git` root directory.
+#[must_use]
+pub fn find_go_project_root(start_path: &Path, fs: &dyn WorkspaceFs) -> Option<PathBuf> {
+    let start = project_search_start(start_path, fs)?;
+    let mut found_mod_dir: Option<PathBuf> = None;
+    let mut found_git_dir: Option<PathBuf> = None;
+    let mut candidate = PathBuf::new();
+
+    for current in start.ancestors() {
+        if current.as_os_str().is_empty() {
+            break;
+        }
+        candidate.clear();
+        candidate.push(current);
+
+        candidate.push("go.work");
+        if fs.is_file(&candidate) {
+            return Some(current.to_path_buf());
+        }
+        candidate.pop();
+
+        if found_mod_dir.is_none() {
+            candidate.push("go.mod");
+            if fs.is_file(&candidate) {
+                found_mod_dir = Some(current.to_path_buf());
+            }
+            candidate.pop();
+        }
+
+        if found_git_dir.is_none() {
+            candidate.push(".git");
+            if fs.exists(&candidate) {
+                found_git_dir = Some(current.to_path_buf());
+            }
+            candidate.pop();
+        }
+    }
+
+    found_mod_dir.or(found_git_dir)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -310,12 +517,15 @@ mod tests {
         assert_eq!(Language::from_path("src/main.hh"), Some(Language::Cpp));
         assert_eq!(Language::from_path("src/main.hxx"), Some(Language::Cpp));
         assert_eq!(Language::from_path("src/main.rs"), Some(Language::Rust));
+        assert_eq!(Language::from_path("cmd/main.go"), Some(Language::Go));
+        assert_eq!(Language::from_path("MAIN.GO"), Some(Language::Go));
         assert_eq!(Language::from_path("notes.txt"), None);
 
         assert_eq!(Language::display_label_for_path("src/main.cxx"), "C++");
         assert_eq!(Language::display_label_for_path("src/main.hh"), "C++");
         assert_eq!(Language::display_label_for_path("src/main.hxx"), "C++");
         assert_eq!(Language::display_label_for_path("src/main.rs"), "RUST");
+        assert_eq!(Language::display_label_for_path("cmd/main.go"), "GO");
         assert_eq!(Language::display_label_for_path("Cargo.toml"), "TOML");
         assert_eq!(Language::display_label_for_path("README.md"), "MARKDOWN");
         assert_eq!(Language::display_label_for_path("data.bin"), "PLAIN");
@@ -327,6 +537,7 @@ mod tests {
             ("rust", Language::Rust, "rust-analyzer"),
             ("c", Language::C, "clangd"),
             ("cpp", Language::Cpp, "clangd"),
+            ("go", Language::Go, "gopls"),
         ] {
             let lang = Language::from_id(id).expect("known language id");
             assert_eq!(lang, expected_lang, "id {id:?}");
@@ -338,9 +549,10 @@ mod tests {
     }
 
     #[test]
-    fn tree_sitter_grammar_covers_rust_and_c() {
+    fn tree_sitter_grammar_covers_rust_c_and_go() {
         assert!(Language::Rust.tree_sitter_grammar().is_some());
         assert!(Language::C.tree_sitter_grammar().is_some());
+        assert!(Language::Go.tree_sitter_grammar().is_some());
         assert!(Language::Cpp.tree_sitter_grammar().is_none());
     }
 
@@ -405,5 +617,60 @@ mod tests {
             .find_project_root(Path::new("/c_git/sub/main.c"), &fs)
             .unwrap();
         assert_eq!(root, PathBuf::from("/c_git"));
+    }
+
+    #[test]
+    fn find_go_project_root_prefers_go_work_over_go_mod_and_git() {
+        let fs = MemoryFs::with_cwd("/repo");
+        fs.add_dir("/repo/.git");
+        fs.add_file("/repo/go.work", "go 1.24\nuse ./svc\n");
+        fs.add_file("/repo/svc/go.mod", "module example.com/svc\n");
+        fs.add_file("/repo/svc/cmd/main.go", "package main\n");
+
+        let root = Language::Go
+            .find_project_root(Path::new("/repo/svc/cmd/main.go"), &fs)
+            .unwrap();
+        assert_eq!(root, PathBuf::from("/repo"));
+    }
+
+    #[test]
+    fn find_go_project_root_prefers_go_mod_over_outer_git_repo() {
+        let fs = MemoryFs::with_cwd("/mono");
+        fs.add_dir("/mono/.git");
+        fs.add_file("/mono/services/api/go.mod", "module example.com/api\n");
+        fs.add_file(
+            "/mono/services/api/internal/server.go",
+            "package internal\n",
+        );
+
+        let root = Language::Go
+            .find_project_root(Path::new("services/api/internal/server.go"), &fs)
+            .unwrap();
+        assert_eq!(root, PathBuf::from("/mono/services/api"));
+    }
+
+    #[test]
+    fn find_go_project_root_ignores_marker_directories_and_falls_back_to_git() {
+        let fs = MemoryFs::with_cwd("/go_git");
+        fs.add_dir("/go_git/.git");
+        fs.add_dir("/go_git/sub/go.work");
+        fs.add_dir("/go_git/sub/go.mod");
+        fs.add_file("/go_git/sub/main.go", "package main\n");
+
+        let root = Language::Go
+            .find_project_root(Path::new("/go_git/sub/main.go"), &fs)
+            .unwrap();
+        assert_eq!(root, PathBuf::from("/go_git"));
+    }
+
+    #[test]
+    fn find_go_project_root_returns_none_without_markers() {
+        let fs = MemoryFs::with_cwd("/scratch");
+        fs.add_file("/scratch/main.go", "package main\n");
+
+        assert_eq!(
+            Language::Go.find_project_root(Path::new("/scratch/main.go"), &fs),
+            None
+        );
     }
 }

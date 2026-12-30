@@ -381,6 +381,38 @@ mod tests {
     }
 
     #[test]
+    fn opening_go_file_starts_gopls_with_go_project_root() {
+        let mem = crate::fs::MemoryFs::with_cwd("/go_app");
+        mem.add_file("/go_app/go.mod", "module example.com/app\n");
+        mem.add_file("/go_app/cmd/main.go", "package main\nfunc main() {}\n");
+
+        let (_tx, rx) = mpsc::channel();
+        let mut app = App::new_init(80, 24, rx);
+        app.set_fs(mem);
+        let started =
+            std::sync::Arc::new(std::sync::Mutex::new(
+                Vec::<(Language, Option<PathBuf>, u64)>::new(),
+            ));
+        let started_for_starter = std::sync::Arc::clone(&started);
+        app.set_lsp_starter(move |language, root_path, session_id| {
+            started_for_starter.lock().unwrap().push((
+                language,
+                root_path.map(Path::to_path_buf),
+                session_id,
+            ));
+            LspHandle::noop(session_id)
+        });
+
+        app.open_file_in_tab("/go_app/cmd/main.go", OpenMode::ExistingOnly)
+            .unwrap();
+        assert_eq!(
+            *started.lock().unwrap(),
+            vec![(Language::Go, Some(PathBuf::from("/go_app")), 1)]
+        );
+        assert_eq!(app.lsp.session_server_command(), Some("gopls"));
+    }
+
+    #[test]
     fn switching_between_c_and_cpp_reuses_clangd_and_closing_rs_switches_to_c() {
         let mem = crate::fs::MemoryFs::with_cwd("/ws");
         let rs_str = "/ws/main.rs";

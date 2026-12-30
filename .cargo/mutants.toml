@@ -1,2 +1,11 @@
 profile = "mutants"
-
+test_tool = "nextest"
+additional_cargo_args = ["--lib"]
+exclude_globs = [
+    "src/main.rs",
+    "src/theme.rs",
+    "src/render/**",
+    "src/app/ui.rs",
+    "src/app/init_screen.rs",
+]
+exclude_re = ["::fmt"]

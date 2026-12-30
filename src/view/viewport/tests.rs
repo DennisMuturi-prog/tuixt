@@ -634,3 +634,302 @@ fn grapheme_before_cursor_metrics_at_offset_one_on_crlf() {
     vp.set_cursor_index(2);
     assert_eq!(vp.grapheme_before_cursor_metrics(&tree), Some((2, 0)));
 }
+
+#[test]
+fn move_up_from_top_of_viewport_loads_preceding_single_and_wrapped_hard_lines() {
+    // Build enough lines that jumping past the initial window reanchors with
+    // `row_number == 0` and `pos_into_render_lines == 0`.
+    let mut content = String::new();
+    for i in 0..20 {
+        let _ = writeln!(content, "row{i:02}");
+    }
+    content.push_str("short\nabcdefghijklmnop\ntail\n");
+    let (tree, mut vp) = viewport_for(&content, 6, 3, true);
+
+    // Reanchor directly to line 22 ("tail") so `row_number == 0` and `pos_into_render_lines == 0`.
+    let line22_off = tree.get_start_offset_of_a_line(22);
+    vp.set_cursor_index(line22_off);
+    vp.reanchor_to_line(&tree, 22);
+    assert_eq!(vp.row_number(), 0);
+    assert_eq!(vp.top_visible_line().pos_into_render_lines, 0);
+    assert_eq!(vp.top_visible_line().hard_line_info.hard_line_no, 22);
+
+    // Moving up loads line 21 (wrapped) and lands on its `LineType::End` row.
+    vp.move_up(&tree, CursorMode::Normal);
+    assert_eq!(vp.top_visible_line().hard_line_info.hard_line_no, 21);
+    assert!(vp.top_visible_line().pos_into_render_lines > 0);
+    assert_eq!(vp.row_number(), 0);
+
+    // Step up through the buffered rows of line 21 back to row 0 of line 21.
+    while vp.top_visible_line().pos_into_render_lines > 0 {
+        vp.move_up(&tree, CursorMode::Normal);
+    }
+    assert_eq!(vp.top_visible_line().hard_line_info.hard_line_no, 21);
+
+    // One more `move_up` loads line 20 (single Independent line).
+    vp.move_up(&tree, CursorMode::Normal);
+    assert_eq!(vp.top_visible_line().hard_line_info.hard_line_no, 20);
+    assert_eq!(vp.top_visible_line().pos_into_render_lines, 0);
+    assert_eq!(vp.cursor_index(), tree.get_start_offset_of_a_line(20));
+}
+
+#[test]
+fn move_up_and_down_steps_cover_unwrapped_and_wrapped_fast_paths() {
+    // 1) Unwrapped paths: 0 steps, in-viewport, out-of-viewport down and up.
+    let mut unwrapped_doc = String::new();
+    for i in 0..30 {
+        let _ = writeln!(unwrapped_doc, "line {i:02} content");
+    }
+    let (tree, mut vp) = viewport_for(&unwrapped_doc, 40, 5, false);
+    vp.move_down_steps(&tree, 0, CursorMode::Normal);
+    vp.move_up_steps(&tree, 0, CursorMode::Normal);
+    assert_eq!(vp.cursor_index(), 0);
+
+    vp.move_down_steps(&tree, 3, CursorMode::Normal);
+    assert_eq!(vp.row_number(), 3);
+    vp.move_down_steps(&tree, 20, CursorMode::Normal);
+    assert_eq!(
+        vp.top_visible_line().hard_line_info.hard_line_no + vp.row_number(),
+        23
+    );
+    vp.move_up_steps(&tree, 2, CursorMode::Normal);
+    assert_eq!(
+        vp.top_visible_line().hard_line_info.hard_line_no + vp.row_number(),
+        21
+    );
+    vp.move_up_steps(&tree, 15, CursorMode::Normal);
+    assert_eq!(
+        vp.top_visible_line().hard_line_info.hard_line_no + vp.row_number(),
+        6
+    );
+
+    // 2) Wrapped paths: moderate down, huge jump-to-EOF down, batch backward up
+    //    landing on both `sub_row > 0` and `sub_row == 0`, and huge up clamping to 0.
+    let mut wrapped_doc = String::new();
+    for i in 0..20 {
+        let _ = writeln!(wrapped_doc, "L{i:02}_abcdefghijklmno");
+    }
+    let (wtree, mut wvp) = viewport_for(&wrapped_doc, 8, 4, true);
+
+    // Moderate wrapped scroll past viewport height.
+    wvp.move_down_steps(&wtree, 10, CursorMode::Normal);
+    assert!(wvp.cursor_index() > 0);
+
+    // Huge wrapped scroll triggers jump-to-EOF fast path.
+    wvp.move_down_steps(&wtree, wtree.get_tree_len() + 50, CursorMode::Normal);
+    assert_eq!(
+        wvp.cursor_index(),
+        wtree.get_start_offset_of_a_line(wtree.get_line_feed_count())
+    );
+
+    // Jump to trailing empty EOF line (line 20) so `move_up_steps` hits the
+    // trailing-empty-EOF pop branch and lands inside a wrapped hard line (`sub_row > 0`).
+    wvp.jump_to_document_line(&wtree, wtree.get_line_feed_count());
+    wvp.move_up_steps(&wtree, 4, CursorMode::Normal);
+    assert!(wvp.top_visible_line().hard_line_info.hard_line_no < wtree.get_line_feed_count());
+    assert!(wvp.cursor_index() < wtree.get_tree_len());
+
+    // Step down a couple rows inside buffered window, then step up across buffered + unbuffered.
+    wvp.move_down_steps(&wtree, 3, CursorMode::Normal);
+    wvp.move_up_steps(&wtree, 8, CursorMode::Normal);
+    assert!(wvp.cursor_index() < wtree.get_tree_len());
+
+    // Huge wrapped `move_up_steps` clamps straight to `(0, 0)`.
+    wvp.move_up_steps(&wtree, wtree.get_tree_len() + 100, CursorMode::Normal);
+    assert_eq!(wvp.top_visible_line().hard_line_info.hard_line_no, 0);
+    assert_eq!(wvp.top_visible_line().pos_into_render_lines, 0);
+    assert_eq!(wvp.row_number(), 0);
+    assert_eq!(wvp.cursor_index(), 0);
+}
+
+#[test]
+fn step_insert_left_and_right_cross_hard_crlf_and_wrapped_boundaries() {
+    let content = "ab\r\ncdefghij\nkl\nmn\nop\n";
+    let (tree, mut vp) = viewport_for(content, 5, 2, true);
+
+    // `step_insert_left` at start of document is a no-op.
+    vp.step_insert_left(&tree);
+    assert_eq!(vp.cursor_index(), 0);
+
+    // Walk all the way to EOF with `step_insert_right`, exercising mid-line,
+    // CRLF line ending, wrapped soft break, and bottom-of-viewport scrolling.
+    for _ in 0..80 {
+        let before = (
+            vp.cursor_index(),
+            vp.top_visible_line().pos_into_render_lines,
+            vp.row_number(),
+            vp.line_column(),
+        );
+        vp.step_insert_right(&tree);
+        let after = (
+            vp.cursor_index(),
+            vp.top_visible_line().pos_into_render_lines,
+            vp.row_number(),
+            vp.line_column(),
+        );
+        if after == before {
+            break;
+        }
+    }
+    assert_eq!(vp.cursor_index(), tree.get_tree_len());
+    // Extra call at EOF is a no-op.
+    vp.step_insert_right(&tree);
+    assert_eq!(vp.cursor_index(), tree.get_tree_len());
+
+    // Walk all the way back to offset 0 with `step_insert_left`, crossing hard
+    // lines, wrapped rows, buffered scroll-up, and CRLF.
+    for _ in 0..80 {
+        let before = (
+            vp.cursor_index(),
+            vp.top_visible_line().pos_into_render_lines,
+            vp.row_number(),
+            vp.line_column(),
+        );
+        vp.step_insert_left(&tree);
+        let after = (
+            vp.cursor_index(),
+            vp.top_visible_line().pos_into_render_lines,
+            vp.row_number(),
+            vp.line_column(),
+        );
+        if after == before {
+            break;
+        }
+    }
+    assert_eq!(vp.cursor_index(), 0);
+
+    // Also test unbuffered `step_insert_left` (`row == 0 && pos == 0 && hard_line > 0`)
+    // onto both a wrapped preceding line and a single preceding line.
+    let mut big = String::new();
+    for i in 0..20 {
+        let _ = writeln!(big, "l{i:02}");
+    }
+    big.push_str("ab\r\ncdefghij\nkl\n");
+    let (btree, mut bvp) = viewport_for(&big, 5, 2, true);
+
+    bvp.set_cursor_index(btree.get_start_offset_of_a_line(22));
+    bvp.reanchor_to_line(&btree, 22);
+    assert_eq!(bvp.top_visible_line().pos_into_render_lines, 0);
+    bvp.step_insert_left(&btree);
+    assert_eq!(bvp.top_visible_line().hard_line_info.hard_line_no, 21);
+
+    bvp.set_cursor_index(btree.get_start_offset_of_a_line(21));
+    bvp.reanchor_to_line(&btree, 21);
+    assert_eq!(bvp.top_visible_line().pos_into_render_lines, 0);
+    bvp.step_insert_left(&btree);
+    assert_eq!(bvp.top_visible_line().hard_line_info.hard_line_no, 20);
+    assert_eq!(bvp.cursor_index(), btree.get_start_offset_of_a_line(20) + 2); // right before "\r\n"
+}
+
+#[test]
+fn insertion_deletion_backward_reposition_and_wide_horizontal_scroll() {
+    // 1) Insertion delegating to deletion path & deletion walking back over wrapped lines.
+    let content = "line0\n0123456789abcdef\nline2\n";
+    let (tree, mut vp) = viewport_for(content, 6, 3, true);
+    // Scroll down into buffered lines so `buffer_start_index == 0` while `hard_line_no == 2`.
+    vp.move_down_steps(&tree, 5, CursorMode::Normal);
+    assert!(vp.top_visible_line().hard_line_info.start_idx_in_global_buf > 0);
+    assert_eq!(vp.buffer_start_index(), 0);
+
+    // Place cursor earlier than `hard_line_info.start_idx_in_global_buf` (>= buffer_start_index)
+    // and call `compute_position_from_index_due_to_insertion` -> delegates to deletion backward walk.
+    vp.set_cursor_index(2);
+    vp.compute_position_from_index_due_to_insertion(&tree);
+    assert_eq!(vp.top_visible_line().hard_line_info.hard_line_no, 0);
+    assert_eq!(vp.cursor_index(), 2);
+
+    // 2) Horizontal scrolling over wide CJK characters in unwrapped mode exercises
+    //    `fast_unicode_truncate_start` column adjustment in `compute_new_horizontal_start_line`
+    //    and `compute_index_from_row_and_col`.
+    let wide = "あいうえおかきくけこ\n";
+    let (wtree, mut wvp) = viewport_for(wide, 5, 3, false);
+    for _ in 0..8 {
+        wvp.move_right_and_sync(&wtree);
+    }
+    assert!(wvp.start_of_line() > 0);
+    assert!(wvp.column_number() < wvp.width());
+    wvp.compute_index_from_row_and_col();
+    assert!(wvp.cursor_index() <= wtree.get_tree_len());
+    for _ in 0..8 {
+        wvp.move_left_and_sync(&wtree);
+    }
+    assert_eq!(wvp.cursor_index(), 0);
+    assert_eq!(wvp.start_of_line(), 0);
+}
+
+#[test]
+fn wrap_crlf_no_wrap_incremental_non_ascii_and_ensure_first_hard_line() {
+    // 1) `scan_no_wrap_from` handles CRLF endings accurately (2-byte ending).
+    let (crlf_tree, crlf_vp) = viewport_for("ab\r\ncd\r\n", 40, 5, false);
+    assert_eq!(crlf_vp.render_lines().len(), 3);
+    assert_eq!(crlf_vp.render_lines()[0].start_in_buffer, 0);
+    assert_eq!(crlf_vp.render_lines()[0].length, 4);
+    assert_eq!(crlf_vp.render_lines()[1].start_in_buffer, 4);
+    assert_eq!(crlf_vp.render_lines()[1].length, 4);
+    assert_eq!(crlf_vp.render_lines()[2].line_type, LineType::Empty);
+    assert_eq!(crlf_tree.get_tree_len(), 8);
+
+    // 2) `ensure_first_hard_line_wrapped` completes wrapping a long first line (> 70 rows)
+    //    when initial viewport height only wrapped a prefix.
+    let long_first = format!("{}\nsecond\n", "word ".repeat(80));
+    let (ltree, mut lvp) = viewport_for(&long_first, 6, 3, true);
+    assert!(lvp.wrap_pending_line.is_some());
+    assert!(
+        !lvp.render_lines()
+            .iter()
+            .any(|l| matches!(l.line_type, LineType::End))
+    );
+    lvp.ensure_first_hard_line_wrapped(ltree.get_tree_len());
+    let end_idx = lvp
+        .render_lines()
+        .iter()
+        .position(|l| matches!(l.line_type, LineType::End))
+        .expect("first hard line should wrap to its End row");
+    assert!(end_idx > 10);
+    // The End row must include the '\n' terminator byte.
+    let first_line_total: usize = lvp.render_lines()[..=end_idx]
+        .iter()
+        .map(|l| l.length)
+        .sum();
+    assert_eq!(first_line_total, long_first.find('\n').unwrap() + 1);
+
+    // 3) Incremental non-ASCII wrapping with CRLF ending and bounded lookahead (> 2500 bytes).
+    let long_unicode = format!("{}終\r\n次\r\n", "日本語テスト ".repeat(140));
+    assert!(long_unicode.len() > 2500);
+    let (utree, mut uvp) = viewport_for(&long_unicode, 10, 2, true);
+    assert!(uvp.wrap_pending_line.is_some());
+    assert_eq!(uvp.render_lines()[0].line_type, LineType::Start);
+    // Advance incrementally to exercise pending non-ASCII continuation + `append_ending_to_last_line`.
+    uvp.process_wrap_until(8, utree.get_tree_len());
+    assert!(uvp.render_lines().len() >= 8);
+    uvp.process_wrap_until(usize::MAX, utree.get_tree_len());
+    assert!(uvp.wrap_pending_line.is_none());
+    let u_end = uvp
+        .render_lines()
+        .iter()
+        .position(|l| matches!(l.line_type, LineType::End))
+        .expect("unicode line should finish with End");
+    let u_first_len: usize = uvp.render_lines()[..=u_end].iter().map(|l| l.length).sum();
+    assert_eq!(u_first_len, long_unicode.find("\r\n").unwrap() + 2);
+    assert_eq!(
+        uvp.render_lines().last().map(|l| l.line_type),
+        Some(LineType::Empty)
+    );
+
+    // 4) Bounded ASCII lookahead (> 2048 bytes) with spaces, tabs, and hyphenation across continuation.
+    let mut long_ascii = String::new();
+    for i in 0..220 {
+        let _ = write!(long_ascii, "alpha-beta{i:03} ");
+    }
+    long_ascii.push('\n');
+    assert!(long_ascii.len() > 2500);
+    let (atree, mut avp) = viewport_for(&long_ascii, 12, 3, true);
+    assert!(avp.wrap_pending_line.is_some());
+    avp.process_wrap_until(usize::MAX, atree.get_tree_len());
+    let expected = textwrap_first_fit_pieces(long_ascii.trim_end_matches('\n'), 12);
+    let got: Vec<&str> = wrapped_pieces(&avp)
+        .into_iter()
+        .map(|s| s.trim_end_matches('\n'))
+        .collect();
+    assert_eq!(got, expected);
+}

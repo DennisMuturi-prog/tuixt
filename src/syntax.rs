@@ -4,7 +4,7 @@
 //! capture styles, query cursor, and highlight cache so callers cannot query a
 //! stale windowed tree on large files.
 
-use std::{cell::RefCell, ops::Range, path::Path, rc::Rc};
+use std::{cell::RefCell, ops::Range, path::Path, rc::Rc, sync::OnceLock};
 
 use ratatui::style::Style;
 use tree_sitter::{
@@ -128,14 +128,43 @@ impl PreparedSyntax<'_> {
     }
 }
 
+struct CompiledHighlights {
+    ts_lang: tree_sitter::Language,
+    query: Query,
+    styles: Box<[Style]>,
+}
+
+fn compiled_highlights(language: Language) -> Option<&'static CompiledHighlights> {
+    static RUST: OnceLock<Option<CompiledHighlights>> = OnceLock::new();
+    static C: OnceLock<Option<CompiledHighlights>> = OnceLock::new();
+    static GO: OnceLock<Option<CompiledHighlights>> = OnceLock::new();
+
+    let cell = match language {
+        Language::Rust => &RUST,
+        Language::C => &C,
+        Language::Go => &GO,
+        Language::Cpp => return None,
+    };
+    cell.get_or_init(|| {
+        let (ts_lang, highlights_query_source) = language.tree_sitter_grammar()?;
+        let query = Query::new(&ts_lang, highlights_query_source).ok()?;
+        let styles = build_capture_styles(query.capture_names()).into_boxed_slice();
+        Some(CompiledHighlights {
+            ts_lang,
+            query,
+            styles,
+        })
+    })
+    .as_ref()
+}
+
 /// Incremental, windowed syntax highlighter owning its parser, tree, and cache.
 pub struct SyntaxHighlighter {
     language: Language,
     parser: Parser,
     tree: Tree,
     window: SyntaxWindow,
-    query: Query,
-    styles: Box<[Style]>,
+    highlights: &'static CompiledHighlights,
     query_cursor: RefCell<QueryCursor>,
     generation: u64,
     cache: RefCell<HighlightCache>,
@@ -147,7 +176,7 @@ impl std::fmt::Debug for SyntaxHighlighter {
             .field("language", &self.language)
             .field("window", &self.window)
             .field("generation", &self.generation)
-            .field("styles_len", &self.styles.len())
+            .field("styles_len", &self.highlights.styles.len())
             .finish_non_exhaustive()
     }
 }
@@ -158,19 +187,16 @@ impl SyntaxHighlighter {
     /// Returns `None` if `language` has no bundled tree-sitter grammar or parsing fails.
     #[must_use]
     pub fn new(language: Language, initial_content: &str) -> Option<Self> {
-        let (ts_lang, highlights_query_source) = language.tree_sitter_grammar()?;
+        let highlights = compiled_highlights(language)?;
         let mut parser = Parser::new();
-        parser.set_language(&ts_lang).ok()?;
-        let query = Query::new(&ts_lang, highlights_query_source).ok()?;
-        let styles = build_capture_styles(query.capture_names()).into_boxed_slice();
+        parser.set_language(&highlights.ts_lang).ok()?;
         let (tree, window) = parse_initial(&mut parser, initial_content)?;
         Some(Self {
             language,
             parser,
             tree,
             window,
-            query,
-            styles,
+            highlights,
             query_cursor: RefCell::new(QueryCursor::new()),
             generation: 1,
             cache: RefCell::new(HighlightCache::default()),
@@ -390,7 +416,11 @@ impl SyntaxHighlighter {
                 end: byte_range.end,
             }
         };
-        let mut captures = cursor.captures(&self.query, self.tree.root_node(), &mut chunk_provider);
+        let mut captures = cursor.captures(
+            &self.highlights.query,
+            self.tree.root_node(),
+            &mut chunk_provider,
+        );
         let capacity = query_range.len() / 5;
         let mut spans = Vec::with_capacity(capacity);
         while let Some((mat, capture_index)) = captures.next() {
@@ -399,7 +429,7 @@ impl SyntaxHighlighter {
             if byte_range.start < byte_range.end {
                 let style = usize::try_from(capture.index)
                     .ok()
-                    .and_then(|idx| self.styles.get(idx))
+                    .and_then(|idx| self.highlights.styles.get(idx))
                     .copied()
                     .unwrap_or(DEFAULT_SYNTAX_STYLE);
                 spans.push(TextStyleSpan::new(byte_range, style));
@@ -641,5 +671,88 @@ mod tests {
         let mut hl = SyntaxHighlighter::for_path("main.c", source).unwrap();
         assert!(hl.is_in_comment_or_string(&text, 12));
         assert!(!hl.is_in_comment_or_string(&text, 22));
+    }
+
+    #[test]
+    fn go_highlighter_styles_tokens_with_specific_capture_precedence() {
+        let source = concat!(
+            "// line comment\n",
+            "package main\n",
+            "func greet(name string) int {\n",
+            "    fmt.Println(\"hi\\n\", `raw`, 'a')\n",
+            "    return len(name)\n",
+            "}\n",
+        );
+        let text = ReadOnlyText::new(source);
+        let mut hl = SyntaxHighlighter::for_path("main.go", source).unwrap();
+        assert!(!hl.has_parse_error());
+        let layer = hl.prepare_window(&text, 0..source.len()).highlight(&text);
+
+        let resolved_style_at = |needle: &str| {
+            let start = source.find(needle).expect("needle present in Go source");
+            let mut resolved: Option<Style> = None;
+            layer.for_each_overlapping(start..start + 1, |span| {
+                resolved = Some(match resolved {
+                    Some(existing) => existing.patch(span.style),
+                    None => span.style,
+                });
+            });
+            resolved.expect("expected syntax style for token")
+        };
+
+        assert_eq!(resolved_style_at("// line"), style_for_capture("comment"));
+        assert_eq!(resolved_style_at("package"), style_for_capture("keyword"));
+        assert_eq!(resolved_style_at("func"), style_for_capture("keyword"));
+        assert_eq!(resolved_style_at("greet"), style_for_capture("function"));
+        assert_eq!(
+            resolved_style_at("name string"),
+            style_for_capture("variable.parameter")
+        );
+        assert_eq!(resolved_style_at("string"), style_for_capture("type"));
+        assert_eq!(
+            resolved_style_at("Println"),
+            style_for_capture("function.method")
+        );
+        assert_eq!(resolved_style_at("\"hi"), style_for_capture("string"));
+        assert_eq!(resolved_style_at("\\n"), style_for_capture("escape"));
+        assert_eq!(resolved_style_at("`raw`"), style_for_capture("string"));
+        assert_eq!(resolved_style_at("'a'"), style_for_capture("string"));
+        assert_eq!(
+            resolved_style_at("len("),
+            style_for_capture("function.builtin")
+        );
+    }
+
+    #[test]
+    fn go_highlighter_detects_comments_strings_raw_strings_and_runes() {
+        let source = concat!(
+            "// line\n",
+            "/* block */\n",
+            "package main\n",
+            "var a = \"hello\"\n",
+            "var b = `raw`\n",
+            "var c = 'x'\n",
+        );
+        let text = ReadOnlyText::new(source);
+        let mut hl = SyntaxHighlighter::for_path("main.go", source).unwrap();
+
+        let probe_inside = |needle: &str| source.find(needle).unwrap() + 2;
+        assert!(hl.is_in_comment_or_string(&text, probe_inside("// line")));
+        assert!(hl.is_in_comment_or_string(&text, probe_inside("/* block */")));
+        assert!(hl.is_in_comment_or_string(&text, probe_inside("\"hello\"")));
+        assert!(hl.is_in_comment_or_string(&text, probe_inside("`raw`")));
+        assert!(hl.is_in_comment_or_string(&text, probe_inside("'x'")));
+        assert!(!hl.is_in_comment_or_string(&text, probe_inside("package main")));
+    }
+
+    #[test]
+    fn highlighters_for_same_language_reuse_compiled_query() {
+        let first = SyntaxHighlighter::new(Language::Rust, "fn a() {}\n").unwrap();
+        let second = SyntaxHighlighter::new(Language::Rust, "fn b() {}\n").unwrap();
+        assert!(std::ptr::eq(first.highlights, second.highlights));
+        let go_first = SyntaxHighlighter::new(Language::Go, "package a\n").unwrap();
+        let go_second = SyntaxHighlighter::new(Language::Go, "package b\n").unwrap();
+        assert!(std::ptr::eq(go_first.highlights, go_second.highlights));
+        assert!(SyntaxHighlighter::new(Language::Cpp, "int main() {}\n").is_none());
     }
 }

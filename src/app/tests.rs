@@ -97,10 +97,12 @@ fn language_ids_recognize_c_and_cpp_files() {
     assert_eq!(Language::from_path("src/main.hh"), Some(Language::Cpp));
     assert_eq!(Language::from_path("src/main.hxx"), Some(Language::Cpp));
     assert_eq!(Language::from_path("src/main.rs"), Some(Language::Rust));
+    assert_eq!(Language::from_path("cmd/main.go"), Some(Language::Go));
     assert_eq!(Language::from_path("notes.txt"), None);
     assert_eq!(App::language_label("src/main.cxx"), "C++");
     assert_eq!(App::language_label("src/main.hh"), "C++");
     assert_eq!(App::language_label("src/main.hxx"), "C++");
+    assert_eq!(App::language_label("cmd/main.go"), "GO");
 }
 
 #[test]

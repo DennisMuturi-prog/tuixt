@@ -234,7 +234,7 @@ fn run() -> Result<(), StartupError> {
     Ok(())
 }
 
-fn main() -> ExitCode { 
+fn main() -> ExitCode {
     if let Err(err) = run() {
         eprintln!("error: {err}");
         let mut source = err.source();

@@ -551,6 +551,26 @@ fn stderr_filter_for_other_servers_surfaces_only_errors_and_warnings() {
             MessageType::Error,
         ))
     );
+
+    let mut go_filter = StderrLogFilter::new(Language::Go);
+    assert_eq!(
+        go_filter.filter_line("2026/12/30 13:14:28 go/packages.Load"),
+        None
+    );
+    assert_eq!(
+        go_filter.filter_line("panic: runtime error: invalid memory address"),
+        Some((
+            "panic: runtime error: invalid memory address".to_string(),
+            MessageType::Error,
+        ))
+    );
+    assert_eq!(
+        go_filter.filter_line("fatal error: concurrent map writes"),
+        Some((
+            "fatal error: concurrent map writes".to_string(),
+            MessageType::Error,
+        ))
+    );
 }
 
 #[test]
@@ -1108,4 +1128,540 @@ fn in_memory_transport_runs_full_handshake_request_and_shutdown() {
 
     handle.shutdown();
     server_thread.join().expect("fake server exited cleanly");
+}
+
+#[test]
+fn handle_request_routes_known_invalid_and_unknown_methods() {
+    let (sink, rx) = event_sink_channel();
+
+    // Valid window/showMessageRequest emits ShowMessageRequest without replying immediately.
+    let mut replied = false;
+    handle_request(
+        11,
+        Request {
+            id: 1.into(),
+            method: "window/showMessageRequest".to_string(),
+            params: json!({
+                "type": 2,
+                "message": "Proceed?",
+                "actions": [{ "title": "Yes" }]
+            }),
+        },
+        &sink,
+        |_| replied = true,
+    );
+    assert!(!replied);
+    match rx.try_recv().unwrap() {
+        LspEvent::ShowMessageRequest {
+            session_id: 11,
+            message,
+            severity: MessageType::Warning,
+            actions: Some(actions),
+            ..
+        } => {
+            assert_eq!(message, "Proceed?");
+            assert_eq!(actions.len(), 1);
+            assert_eq!(actions[0].title, "Yes");
+        }
+        other => panic!("expected ShowMessageRequest, got {other:?}"),
+    }
+
+    // Invalid params for window/showMessageRequest replies JSONRPC_INVALID_PARAMS.
+    let mut resp = None;
+    handle_request(
+        11,
+        Request {
+            id: 2.into(),
+            method: "window/showMessageRequest".to_string(),
+            params: json!({ "bad": true }),
+        },
+        &sink,
+        |r| resp = Some(r),
+    );
+    assert_eq!(
+        resp.unwrap().response_result.unwrap_err().code,
+        JSONRPC_INVALID_PARAMS
+    );
+
+    // Valid window/workDoneProgress/create replies ok(Null).
+    let mut resp = None;
+    handle_request(
+        11,
+        Request {
+            id: 3.into(),
+            method: "window/workDoneProgress/create".to_string(),
+            params: json!({ "token": "tok-1" }),
+        },
+        &sink,
+        |r| resp = Some(r),
+    );
+    assert_eq!(
+        resp.unwrap().response_result.unwrap(),
+        serde_json::Value::Null
+    );
+
+    // Invalid window/workDoneProgress/create replies JSONRPC_INVALID_PARAMS.
+    let mut resp = None;
+    handle_request(
+        11,
+        Request {
+            id: 4.into(),
+            method: "window/workDoneProgress/create".to_string(),
+            params: json!({}),
+        },
+        &sink,
+        |r| resp = Some(r),
+    );
+    assert_eq!(
+        resp.unwrap().response_result.unwrap_err().code,
+        JSONRPC_INVALID_PARAMS
+    );
+
+    // Unknown server request replies JSONRPC_METHOD_NOT_FOUND.
+    let mut resp = None;
+    handle_request(
+        11,
+        Request {
+            id: 5.into(),
+            method: "workspace/applyEdit".to_string(),
+            params: json!({}),
+        },
+        &sink,
+        |r| resp = Some(r),
+    );
+    assert_eq!(
+        resp.unwrap().response_result.unwrap_err().code,
+        JSONRPC_METHOD_NOT_FOUND
+    );
+}
+
+#[test]
+fn handle_pending_response_covers_all_request_kinds_and_errors() {
+    let (sink, rx) = event_sink_channel();
+
+    // Error responses: cancelled vs general failure.
+    handle_pending_response(
+        LspRequestKind::Hover,
+        Response::new_err(1.into(), LSP_REQUEST_CANCELLED, "cancelled".to_string()),
+        1,
+        &sink,
+    );
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        LspEvent::RequestCancelled {
+            token: 1,
+            kind: LspRequestKind::Hover
+        }
+    ));
+
+    handle_pending_response(
+        LspRequestKind::Hover,
+        Response::new_err(2.into(), -32603, "boom".to_string()),
+        2,
+        &sink,
+    );
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        LspEvent::RequestFailed { token: 2, kind: LspRequestKind::Hover, message }
+        if message == "boom"
+    ));
+
+    // Completion: null, list, completion list (is_incomplete), parse error.
+    handle_pending_response(
+        LspRequestKind::Completion,
+        Response::new_ok(3.into(), serde_json::Value::Null),
+        3,
+        &sink,
+    );
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        LspEvent::Completions { token: 3, items, is_incomplete: false } if items.is_empty()
+    ));
+
+    handle_pending_response(
+        LspRequestKind::Completion,
+        Response::new_ok(4.into(), json!([{ "label": "foo" }])),
+        4,
+        &sink,
+    );
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        LspEvent::Completions { token: 4, items, is_incomplete: false }
+        if items.len() == 1 && items[0].label == "foo"
+    ));
+
+    handle_pending_response(
+        LspRequestKind::Completion,
+        Response::new_ok(
+            5.into(),
+            json!({ "isIncomplete": true, "items": [{ "label": "bar" }] }),
+        ),
+        5,
+        &sink,
+    );
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        LspEvent::Completions { token: 5, items, is_incomplete: true }
+        if items.len() == 1 && items[0].label == "bar"
+    ));
+
+    handle_pending_response(
+        LspRequestKind::Completion,
+        Response::new_ok(6.into(), json!("not-completions")),
+        6,
+        &sink,
+    );
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        LspEvent::RequestFailed {
+            token: 6,
+            kind: LspRequestKind::Completion,
+            ..
+        }
+    ));
+
+    // CompletionResolve: null, ok, parse error.
+    handle_pending_response(
+        LspRequestKind::CompletionResolve,
+        Response::new_ok(7.into(), serde_json::Value::Null),
+        7,
+        &sink,
+    );
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        LspEvent::RequestCancelled {
+            token: 7,
+            kind: LspRequestKind::CompletionResolve
+        }
+    ));
+
+    handle_pending_response(
+        LspRequestKind::CompletionResolve,
+        Response::new_ok(8.into(), json!({ "label": "resolved" })),
+        8,
+        &sink,
+    );
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        LspEvent::CompletionItemResolved { token: 8, item } if item.label == "resolved"
+    ));
+
+    handle_pending_response(
+        LspRequestKind::CompletionResolve,
+        Response::new_ok(9.into(), json!(123)),
+        9,
+        &sink,
+    );
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        LspEvent::RequestFailed {
+            token: 9,
+            kind: LspRequestKind::CompletionResolve,
+            ..
+        }
+    ));
+
+    // CodeAction: null, ok, parse error.
+    handle_pending_response(
+        LspRequestKind::CodeAction,
+        Response::new_ok(10.into(), serde_json::Value::Null),
+        10,
+        &sink,
+    );
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        LspEvent::CodeActions { token: 10, actions } if actions.is_empty()
+    ));
+
+    handle_pending_response(
+        LspRequestKind::CodeAction,
+        Response::new_ok(11.into(), json!([{ "title": "Fix it" }])),
+        11,
+        &sink,
+    );
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        LspEvent::CodeActions { token: 11, actions } if actions.len() == 1
+    ));
+
+    handle_pending_response(
+        LspRequestKind::CodeAction,
+        Response::new_ok(12.into(), json!("bad")),
+        12,
+        &sink,
+    );
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        LspEvent::RequestFailed {
+            token: 12,
+            kind: LspRequestKind::CodeAction,
+            ..
+        }
+    ));
+
+    // CodeActionResolve: ok, parse error (null already covered).
+    handle_pending_response(
+        LspRequestKind::CodeActionResolve,
+        Response::new_ok(13.into(), json!({ "title": "Resolved action" })),
+        13,
+        &sink,
+    );
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        LspEvent::CodeActionResolved { token: 13, action } if action.title == "Resolved action"
+    ));
+
+    handle_pending_response(
+        LspRequestKind::CodeActionResolve,
+        Response::new_ok(14.into(), json!(false)),
+        14,
+        &sink,
+    );
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        LspEvent::RequestFailed {
+            token: 14,
+            kind: LspRequestKind::CodeActionResolve,
+            ..
+        }
+    ));
+
+    // Formatting: null, ok, parse error.
+    handle_pending_response(
+        LspRequestKind::Formatting,
+        Response::new_ok(15.into(), serde_json::Value::Null),
+        15,
+        &sink,
+    );
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        LspEvent::FormattingEdits { token: 15, edits } if edits.is_empty()
+    ));
+
+    let edit_json = json!([{
+        "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 1 } },
+        "newText": "X"
+    }]);
+    handle_pending_response(
+        LspRequestKind::Formatting,
+        Response::new_ok(16.into(), edit_json),
+        16,
+        &sink,
+    );
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        LspEvent::FormattingEdits { token: 16, edits } if edits.len() == 1 && edits[0].new_text == "X"
+    ));
+
+    handle_pending_response(
+        LspRequestKind::Formatting,
+        Response::new_ok(17.into(), json!({})),
+        17,
+        &sink,
+    );
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        LspEvent::RequestFailed {
+            token: 17,
+            kind: LspRequestKind::Formatting,
+            ..
+        }
+    ));
+
+    // ExecuteCommand always emits RequestCancelled on completion.
+    handle_pending_response(
+        LspRequestKind::ExecuteCommand,
+        Response::new_ok(18.into(), serde_json::Value::Null),
+        18,
+        &sink,
+    );
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        LspEvent::RequestCancelled {
+            token: 18,
+            kind: LspRequestKind::ExecuteCommand
+        }
+    ));
+
+    // Definition: null, single Location, LocationList, DefinitionLinkList, parse error.
+    let loc_json = json!({
+        "uri": "file:///ws/a.rs",
+        "range": { "start": { "line": 1, "character": 2 }, "end": { "line": 1, "character": 5 } }
+    });
+    handle_pending_response(
+        LspRequestKind::Definition,
+        Response::new_ok(19.into(), serde_json::Value::Null),
+        19,
+        &sink,
+    );
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        LspEvent::Definition { token: 19, locations } if locations.is_empty()
+    ));
+
+    handle_pending_response(
+        LspRequestKind::Definition,
+        Response::new_ok(20.into(), loc_json.clone()),
+        20,
+        &sink,
+    );
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        LspEvent::Definition { token: 20, locations } if locations.len() == 1
+    ));
+
+    handle_pending_response(
+        LspRequestKind::Definition,
+        Response::new_ok(21.into(), json!([loc_json])),
+        21,
+        &sink,
+    );
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        LspEvent::Definition { token: 21, locations } if locations.len() == 1
+    ));
+
+    let link_json = json!([{
+        "targetUri": "file:///ws/b.rs",
+        "targetRange": { "start": { "line": 0, "character": 0 }, "end": { "line": 2, "character": 0 } },
+        "targetSelectionRange": { "start": { "line": 1, "character": 0 }, "end": { "line": 1, "character": 4 } }
+    }]);
+    handle_pending_response(
+        LspRequestKind::Definition,
+        Response::new_ok(22.into(), link_json),
+        22,
+        &sink,
+    );
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        LspEvent::Definition { token: 22, locations }
+        if locations.len() == 1 && locations[0].range.start.line == 1
+    ));
+
+    handle_pending_response(
+        LspRequestKind::Definition,
+        Response::new_ok(23.into(), json!(42)),
+        23,
+        &sink,
+    );
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        LspEvent::RequestFailed {
+            token: 23,
+            kind: LspRequestKind::Definition,
+            ..
+        }
+    ));
+
+    // Hover: null, parse error (valid hover already tested in end-to-end test).
+    handle_pending_response(
+        LspRequestKind::Hover,
+        Response::new_ok(24.into(), serde_json::Value::Null),
+        24,
+        &sink,
+    );
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        LspEvent::Hover {
+            token: 24,
+            hover: None
+        }
+    ));
+
+    handle_pending_response(
+        LspRequestKind::Hover,
+        Response::new_ok(25.into(), json!("bad-hover")),
+        25,
+        &sink,
+    );
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        LspEvent::RequestFailed {
+            token: 25,
+            kind: LspRequestKind::Hover,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn parse_initialize_response_debug_impls_and_setup_failure_paths() {
+    let (sink, rx) = event_sink_channel();
+
+    // Malformed initialize result emits SetupFailed.
+    assert!(
+        parse_initialize_response(
+            3,
+            Response::new_ok(1.into(), json!("not-init-result")),
+            &sink
+        )
+        .is_none()
+    );
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        LspEvent::SetupFailed { session_id: 3, message } if message.contains("parse initialize")
+    ));
+
+    // Error initialize response emits SetupFailed with server error message.
+    assert!(
+        parse_initialize_response(
+            4,
+            Response::new_err(2.into(), -32603, "init denied".to_string()),
+            &sink
+        )
+        .is_none()
+    );
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        LspEvent::SetupFailed { session_id: 4, message } if message == "init denied"
+    ));
+
+    // Debug impls on LspConnectionIo and LspHandle + NoopChildControl::signal_kill_nonblocking.
+    let (w, r) = in_memory_pipe();
+    let io = LspConnectionIo {
+        writer: Box::new(w),
+        reader: Box::new(r),
+        stderr: None,
+        child_control: Arc::new(NoopChildControl),
+    };
+    io.child_control.signal_kill_nonblocking();
+    assert!(format!("{io:?}").contains("LspConnectionIo"));
+    let noop = LspHandle::noop(99);
+    assert!(format!("{noop:?}").contains("99"));
+
+    // Failing transport emits SetupFailed through lsp_setup.
+    struct FailingTransport;
+    impl LspTransport for FailingTransport {
+        fn connect(self, _language: Language) -> Result<LspConnectionIo, String> {
+            Err("spawn failed".to_string())
+        }
+    }
+    let lifecycle = Arc::new(LspLifecycle::with_session(12));
+    lsp_setup(
+        Language::Rust,
+        None,
+        "fail-test".to_string(),
+        FailingTransport,
+        Arc::clone(&sink),
+        Arc::clone(&lifecycle),
+    );
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        LspEvent::SetupFailed { session_id: 12, message } if message == "spawn failed"
+    ));
+
+    // Early shutdown flag before connect exits immediately without calling connect.
+    let lifecycle_early = Arc::new(LspLifecycle::with_session(13));
+    lifecycle_early
+        .shutdown_requested
+        .store(true, Ordering::Relaxed);
+    lsp_setup(
+        Language::Rust,
+        None,
+        "early-shutdown".to_string(),
+        FailingTransport,
+        Arc::clone(&sink),
+        Arc::clone(&lifecycle_early),
+    );
+    assert!(rx.try_recv().is_err());
 }

@@ -957,7 +957,7 @@ impl StderrLogFilter {
         }
         let (raw, severity) = match self.language {
             Language::C | Language::Cpp => self.filter_clangd_line(trimmed)?,
-            Language::Rust => Self::filter_generic_line(trimmed)?,
+            Language::Rust | Language::Go => Self::filter_generic_line(trimmed)?,
         };
         let message = truncate_chars(raw, MAX_STDERR_LINE_CHARS);
         (!message.is_empty()).then_some((message, severity))
@@ -992,6 +992,8 @@ impl StderrLogFilter {
         if line.starts_with("[ERROR")
             || line.starts_with("ERROR ")
             || line.starts_with("error:")
+            || line.starts_with("panic:")
+            || line.starts_with("fatal error:")
             || line.contains("panicked at ")
         {
             return Some((line, MessageType::Error));

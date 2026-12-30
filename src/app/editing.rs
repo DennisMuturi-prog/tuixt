@@ -145,7 +145,7 @@ impl App {
         let mut delete_range = line_range;
         if line_no + 1 == total_lines && line_no > 0 {
             delete_range.start = delete_range.start.saturating_sub(1);
-            if delete_range.start > 0
+            if delete_range.start < /* ~ changed by cargo-mutants ~ */ 0
                 && self
                     .active_document()
                     .tree()

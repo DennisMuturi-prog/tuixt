@@ -934,4 +934,144 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn init_screen_menu_navigation_prompt_editing_and_reset() {
+        let mem = MemoryFs::with_cwd("/ws");
+        let mut init = InitScreenState::default();
+
+        // `set_error` is a no-op outside Prompt mode.
+        init.set_error("ignored".to_string());
+        assert_eq!(init.error(), None);
+
+        // `<Space>` followed by a non-`e` key cancels leader without opening explorer.
+        assert_eq!(
+            init.handle_key(key(KeyCode::Char(' ')), &mem),
+            InitAction::None
+        );
+        assert_eq!(
+            init.handle_key(key(KeyCode::Char('x')), &mem),
+            InitAction::None
+        );
+
+        // Unknown menu keys and Ctrl+C / Esc handling.
+        assert_eq!(init.handle_key(key(KeyCode::F(1)), &mem), InitAction::None);
+        assert_eq!(
+            init.handle_key(
+                KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                &mem
+            ),
+            InitAction::Quit
+        );
+        assert_eq!(init.handle_key(key(KeyCode::Esc), &mem), InitAction::Quit);
+
+        // Down/j and Up/k wrap around menu items and Enter triggers each command.
+        assert_eq!(init.handle_key(key(KeyCode::Up), &mem), InitAction::None);
+        // Wrapped from 0 -> 2 (Quit).
+        assert_eq!(init.handle_key(key(KeyCode::Enter), &mem), InitAction::Quit);
+
+        // Move down wraps from 2 -> 0 (NewFile), then Enter enters NewFile prompt.
+        assert_eq!(init.handle_key(key(KeyCode::Down), &mem), InitAction::None);
+        assert_eq!(init.handle_key(key(KeyCode::Enter), &mem), InitAction::None);
+        assert!(matches!(
+            init.view,
+            InitView::Prompt {
+                mode: InitInputMode::NewFile,
+                ..
+            }
+        ));
+
+        // Submitting empty / whitespace-only path reports validation error.
+        assert_eq!(init.handle_key(key(KeyCode::Enter), &mem), InitAction::None);
+        assert_eq!(init.error(), Some("Please enter a file path"));
+        assert!(!init.handle_paste("\r\n\t"));
+
+        // Typing characters, ignoring Ctrl/Alt chords, Backspace, and Ctrl+U clear.
+        init.handle_key(key(KeyCode::Char('a')), &mem);
+        init.handle_key(key(KeyCode::Char('b')), &mem);
+        assert_eq!(init.input(), "ab");
+        assert_eq!(init.error(), None);
+        init.handle_key(
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL),
+            &mem,
+        );
+        init.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::ALT), &mem);
+        assert_eq!(init.input(), "ab");
+        init.handle_key(key(KeyCode::Backspace), &mem);
+        assert_eq!(init.input(), "a");
+        init.handle_key(
+            KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+            &mem,
+        );
+        assert!(init.input().is_empty());
+
+        // `reset()` returns to the default Menu view.
+        init.reset();
+        assert!(!init.is_input_active());
+        assert_eq!(init.input(), "");
+
+        // `j` moves from 0 -> 1 (OpenFile); Enter opens OpenFile prompt.
+        init.handle_key(key(KeyCode::Char('j')), &mem);
+        init.handle_key(key(KeyCode::Enter), &mem);
+        assert!(matches!(
+            init.view,
+            InitView::Prompt {
+                mode: InitInputMode::OpenFile,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn draw_init_menu_and_input_variants_render_expected_content() {
+        // Exercise both borrowed and owned branches of `divider`.
+        assert_eq!(divider(5).chars().count(), 5);
+        assert_eq!(divider(120).chars().count(), 120);
+
+        // Full 80x24 Menu draw with second item selected.
+        let mut init = InitScreenState::default();
+        init.handle_key(key(KeyCode::Char('j')), &MemoryFs::with_cwd("/ws"));
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|frame| init.draw(frame, frame.area()))
+            .unwrap();
+        let full_text: String = (0..24)
+            .map(|y| row_text(terminal.backend().buffer(), y, 0, 80))
+            .collect();
+        assert!(full_text.contains("tuixt"));
+        assert!(full_text.contains("Open file"));
+        assert!(full_text.contains("START"));
+
+        // Compact height (`inner.height < 14`) and narrow width (`inner_w < used`).
+        for (w, h) in [(80u16, 12u16), (30, 18)] {
+            let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+            term.draw(|frame| init.draw(frame, frame.area())).unwrap();
+            let rendered: String = (0..h)
+                .map(|y| row_text(term.backend().buffer(), y, 0, w))
+                .collect();
+            assert!(rendered.contains("tuixt"));
+        }
+
+        // Prompt with empty input (OpenFile placeholder), short input, and error message.
+        init.start_input_for_test(InitInputMode::OpenFile);
+        terminal
+            .draw(|frame| init.draw(frame, frame.area()))
+            .unwrap();
+        let placeholder_text: String = (0..24)
+            .map(|y| row_text(terminal.backend().buffer(), y, 0, 80))
+            .collect();
+        assert!(placeholder_text.contains("Open file"));
+        assert!(placeholder_text.contains("e.g. src/main.rs"));
+
+        init.handle_paste("src/lib.rs");
+        init.set_error("File not found".to_string());
+        terminal
+            .draw(|frame| init.draw(frame, frame.area()))
+            .unwrap();
+        let err_text: String = (0..24)
+            .map(|y| row_text(terminal.backend().buffer(), y, 0, 80))
+            .collect();
+        assert!(err_text.contains("src/lib.rs"));
+        assert!(err_text.contains("File not found"));
+    }
 }

@@ -1357,4 +1357,176 @@ delta
         let non_blank = SingleByteChunks(ReadOnlyText::new("alpha\n\u{00A0}漢\nbeta\n"));
         assert!(!is_logical_line_blank(&non_blank, 1));
     }
+
+    #[test]
+    fn half_page_horizontal_left_and_index_at_col_edge_cases() {
+        // HalfPageDown / HalfPageUp with normal count use height / 2 (not % or *).
+        let long = (0..20)
+            .map(|i| format!("line{i:02}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (view, text) = apply(&long, 20, 6, false, &[(Motion::HalfPageDown, 1)]);
+        assert_eq!(view.cursor.index, text.line_start(3));
+        let (view, text) = apply(
+            &long,
+            20,
+            6,
+            false,
+            &[(Motion::DocumentStart(Some(10)), 1), (Motion::HalfPageUp, 1)],
+        );
+        assert_eq!(view.cursor.index, text.line_start(6));
+
+        // move_left on a non-first line with prev > 0 exercises line.start + prev.
+        let (view, text) = apply(
+            "first\nabcde\n",
+            20,
+            5,
+            false,
+            &[(Motion::Down, 1), (Motion::Right, 3), (Motion::Left, 1)],
+        );
+        assert_eq!(view.cursor.index, text.line_start(1) + 2);
+
+        // index_at_col with real zero-width graphemes (U+200B) on a non-first line,
+        // plus target_col past line end.
+        let zw = ReadOnlyText::new("first\n\u{200b}foo\na\u{200b}b\nxy");
+        let layout = LineLayout::compute(&zw, 20, false);
+        assert_eq!(index_at_col(&zw, &layout.lines[1], 0), zw.line_start(1));
+        assert_eq!(index_at_col(&zw, &layout.lines[2], 1), zw.line_start(2) + 1);
+        assert_eq!(index_at_col(&zw, &layout.lines[3], 10), zw.line_start(3) + 1);
+    }
+
+    #[test]
+    fn cursors_handle_multibyte_chunks_eof_utf8_and_nonzero_backward_targets() {
+        struct FixedChunks {
+            inner: ReadOnlyText,
+            chunk_size: usize,
+        }
+
+        impl TextSource for FixedChunks {
+            fn len(&self) -> usize {
+                self.inner.len()
+            }
+            fn line_count(&self) -> usize {
+                self.inner.line_count()
+            }
+            fn line_start(&self, line: usize) -> usize {
+                self.inner.line_start(line)
+            }
+            fn line_end(&self, line: usize) -> usize {
+                self.inner.line_end(line)
+            }
+            fn line_content_end(&self, line: usize) -> usize {
+                self.inner.line_content_end(line)
+            }
+            fn copy_range(&self, start: usize, end: usize, out: &mut String) {
+                self.inner.copy_range(start, end, out);
+            }
+            fn chunk_at(&self, offset: usize) -> &[u8] {
+                let bytes = self.inner.text().as_bytes();
+                let start = offset.min(bytes.len());
+                let end = (start + self.chunk_size).min(bytes.len());
+                &bytes[start..end]
+            }
+            fn chunk_ending_at(&self, end_offset: usize) -> &[u8] {
+                let bytes = self.inner.text().as_bytes();
+                let end = end_offset.min(bytes.len());
+                let start = end.saturating_sub(self.chunk_size);
+                &bytes[start..end]
+            }
+        }
+
+        // Contiguous non-zero backward targets across multi-byte UTF-8 chars.
+        let contig = ReadOnlyText::new("xx 漢😀 ok");
+        let han_off = "xx ".len();
+        let ok_off = "xx 漢😀 ".len();
+        assert_eq!(
+            compute_word_motion(&contig, ok_off, true, WordDirection::Backward, 1),
+            han_off
+        );
+        // 2-byte UTF-8 char at exact EOF with rel > 0 (avail < 4).
+        let eof_utf8 = ReadOnlyText::new("ab café");
+        assert_eq!(
+            compute_word_motion(&eof_utf8, 0, false, WordDirection::End, 2),
+            "ab caf".len()
+        );
+
+        // 1-byte chunks with non-zero backward target (kills broken cross-chunk decoding).
+        let one_byte = FixedChunks {
+            inner: ReadOnlyText::new("xx 漢😀 ok"),
+            chunk_size: 1,
+        };
+        assert_eq!(
+            compute_word_motion(&one_byte, ok_off, true, WordDirection::Backward, 1),
+            han_off
+        );
+
+        // 2-byte chunks split 3-byte/4-byte UTF-8 across chunk boundaries and test chunk_start > 1.
+        let two_byte = FixedChunks {
+            inner: ReadOnlyText::new("abcd 漢😀 efgh"),
+            chunk_size: 2,
+        };
+        let two_han = "abcd ".len();
+        let two_efgh = "abcd 漢😀 ".len();
+        assert_eq!(
+            compute_word_motion(&two_byte, two_han, true, WordDirection::Forward, 1),
+            two_efgh
+        );
+        assert_eq!(
+            compute_word_motion(&two_byte, two_efgh, true, WordDirection::Backward, 1),
+            two_han
+        );
+
+        // Rewind cursor.offset < cursor.chunk_start inside word_end_streaming via combining mark.
+        let rewind_src = FixedChunks {
+            inner: ReadOnlyText::new("ab e\u{0301}fg"),
+            chunk_size: 2,
+        };
+        assert_eq!(
+            compute_word_motion(&rewind_src, 3, false, WordDirection::End, 1),
+            "ab e\u{0301}f".len()
+        );
+
+        // Chunk-size=3 followed by chunk-size=3 on 2-byte-split UTF-8 (tests 4 - filled).
+        let three_byte = FixedChunks {
+            inner: ReadOnlyText::new("aa漢bb ok"),
+            chunk_size: 3,
+        };
+        assert_eq!(
+            compute_word_motion(&three_byte, 0, false, WordDirection::Forward, 1),
+            "aa漢bb ".len()
+        );
+
+        // WordBackward combining-mark edge cases (after space and mid-word).
+        let standalone_mark = ReadOnlyText::new("x \u{0301} abc");
+        assert_eq!(
+            compute_word_motion(&standalone_mark, "x \u{0301} ".len(), false, WordDirection::Backward, 1),
+            "x ".len()
+        );
+        let mark_before_word = ReadOnlyText::new("x \u{0301}a z");
+        assert_eq!(
+            compute_word_motion(&mark_before_word, "x \u{0301}a ".len(), false, WordDirection::Backward, 1),
+            "x \u{0301}".len()
+        );
+        let mark_before_punct = ReadOnlyText::new("x \u{0301}! z");
+        assert_eq!(
+            compute_word_motion(&mark_before_punct, "x \u{0301}! ".len(), false, WordDirection::Backward, 1),
+            "x ".len()
+        );
+        let mid_word_mark = ReadOnlyText::new("xx a\u{0301}bc");
+        assert_eq!(
+            compute_word_motion(&mid_word_mark, "xx a\u{0301}b".len(), false, WordDirection::Backward, 1),
+            "xx ".len()
+        );
+
+        // ASCII whitespace-only blank lines (single chunk & multi-chunk).
+        let ascii_blank = ReadOnlyText::new("alpha\n   \nbeta\n");
+        assert!(is_logical_line_blank(&ascii_blank, 1));
+        assert_eq!(compute_paragraph_motion(&ascii_blank, 0, true, 1).0, 1);
+
+        let chunked_ascii = FixedChunks {
+            inner: ReadOnlyText::new("alpha\n    x\nbeta\n"),
+            chunk_size: 2,
+        };
+        assert!(!is_logical_line_blank(&chunked_ascii, 1));
+    }
 }

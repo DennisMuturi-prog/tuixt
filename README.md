@@ -29,7 +29,7 @@ A terminal-first text editor written from scratch in Rust, built on low-level te
 
 ### LSP / IDE features
 
-- **Languages:** Rust via `rust-analyzer`; C and C++ via `clangd`.
+- **Languages:** Rust via `rust-analyzer`; C and C++ via `clangd`; Go via `gopls`.
 - **Completion:** triggered automatically while typing or manually with `Ctrl-Space`. The popup filters locally, supports `Up`/`Down` selection, accepts with `Enter`/`Tab`, and dismisses with `Esc`.
 - **Completion documentation:** `F2` focuses the read-only docs pane for the selected item; navigate with Vim motions/page keys, and press `F2` or `Esc` to return. Completion item details are resolved lazily from the server.
 - **Diagnostics:** published diagnostics are underlined inline and sorted by severity/position; jump between them with `]d` and `[d`, or errors only with `]e` and `[e`.
@@ -38,7 +38,7 @@ A terminal-first text editor written from scratch in Rust, built on low-level te
 - **Code actions:** `Space l a` lists available code actions (including resolve-based actions) and applies the selected one.
 - **Formatting:** `Space l f` requests document formatting using indentation options detected from the file.
 - **Server status:** the footer shows server info, progress, logs, and transient LSP status messages.
-- **Project-root discovery:** Rust roots are found via `Cargo.toml` (including workspace handling); C/C++ roots are found via `compile_commands.json`, `compile_flags.txt`, `CMakeLists.txt`, Makefiles, `meson.build`, `.clangd`, or `.git`.
+- **Project-root discovery:** Rust roots are found via `Cargo.toml` (including workspace handling); C/C++ roots are found via `compile_commands.json`, `compile_flags.txt`, `CMakeLists.txt`, Makefiles, `meson.build`, `.clangd`, or `.git`; Go roots are found via `go.work`, `go.mod`, or `.git`.
 
 ### Workspace, tabs, and explorer
 
@@ -54,7 +54,7 @@ A terminal-first text editor written from scratch in Rust, built on low-level te
 
 ### Syntax highlighting
 
-- Rust highlighting is powered by `tree-sitter-rust` and C highlighting is powered by `tree-sitter-c`, both with query-driven capture styles. (C++ files use `clangd` for LSP features without a bundled tree-sitter grammar.)
+- Rust highlighting is powered by `tree-sitter-rust`, C highlighting by `tree-sitter-c`, and Go highlighting by `tree-sitter-go`, all with query-driven capture styles. (C++ files use `clangd` for LSP features without a bundled tree-sitter grammar.)
 - Highlighting is recomputed incrementally and cached per viewport/generation.
 
 ## Key reference
@@ -132,6 +132,7 @@ Hover docs, `F1` help, and the completion documentation pane share the same read
 - Optional language servers on `PATH`:
   - `rust-analyzer` for Rust files.
   - `clangd` for C/C++ files.
+  - `gopls` for Go files.
 
 Build and run:
 
