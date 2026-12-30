@@ -1342,6 +1342,85 @@ mod tests {
     }
 
     #[test]
+    fn ts_and_tsx_comments_strings_templates_and_regexes_suppress_auto_completion() {
+        let ts_source = concat!(
+            "// line comment\n",
+            "/* block comment */\n",
+            "const a = \"double\";\n",
+            "const b = 'single';\n",
+            "const c = `template`;\n",
+            "const d = /pattern/g;\n",
+            "const ident = 1;\n",
+        );
+        let tsx_source = concat!(
+            "// tsx comment\n",
+            "/* tsx block */\n",
+            "const a = \"double\";\n",
+            "const b = 'single';\n",
+            "const c = `template`;\n",
+            "const d = /pattern/g;\n",
+            "const el = <div className=\"box\">{ident}</div>;\n",
+        );
+
+        for (path, lang, source, code_needle) in [
+            ("src/app.ts", Language::TypeScript, ts_source, "ident = 1"),
+            ("src/App.tsx", Language::Tsx, tsx_source, "ident}</div>"),
+        ] {
+            let (_tx, rx) = mpsc::channel();
+            let mut app = App::with_viewport(source, 80, 24, false, path.to_string(), rx);
+            app.active_document_mut().compute_line_starts_with_no_wrap();
+            let (lsp_tx, lsp_rx) = mpsc::channel();
+            app.lsp.attach_channel_for_test(lsp_tx);
+            app.lsp
+                .set_session_for_test(1, lang, None, LspHandle::noop(1));
+            app.lsp_did_open();
+            assert!(
+                matches!(lsp_rx.try_recv(), Ok(ToLspMessage::Notification(_))),
+                "{path}: expected didOpen"
+            );
+
+            for suppressed_needle in [
+                "// ",
+                "/* ",
+                "\"double\"",
+                "'single'",
+                "`template`",
+                "/pattern/g",
+            ] {
+                let offset = source.find(suppressed_needle).unwrap() + 2;
+                app.active_viewport_mut().set_cursor_index(offset);
+                assert!(
+                    app.is_cursor_in_comment_or_string(),
+                    "{path}: expected comment/string at {suppressed_needle:?}"
+                );
+                app.update_completion_after_char('a', "a");
+                assert!(
+                    matches!(lsp_rx.try_recv(), Err(mpsc::TryRecvError::Empty)),
+                    "{path}: auto-completion must be suppressed inside {suppressed_needle:?}"
+                );
+            }
+
+            let code_offset = source.find(code_needle).unwrap() + 2;
+            app.active_viewport_mut().set_cursor_index(code_offset);
+            assert!(
+                !app.is_cursor_in_comment_or_string(),
+                "{path}: expected normal code at {code_needle:?}"
+            );
+            app.update_completion_after_char('a', "a");
+            assert!(
+                matches!(
+                    lsp_rx.try_recv(),
+                    Ok(ToLspMessage::Request {
+                        kind: LspRequestKind::Completion,
+                        ..
+                    })
+                ),
+                "{path}: expected auto-completion request in normal code"
+            );
+        }
+    }
+
+    #[test]
     fn jump_to_byte_offset_and_apply_edits_wrap_past_long_line() {
         let long_line = "word ".repeat(120);
         let content = format!("{long_line}\ntarget_line\n");

@@ -419,6 +419,69 @@ mod tests {
     }
 
     #[test]
+    fn opening_ts_and_tsx_reuses_single_server_and_restarts_across_workspaces() {
+        let mem = crate::fs::MemoryFs::with_cwd("/ws");
+        mem.add_file("/ws/web_a/tsconfig.json", "{}\n");
+        mem.add_file("/ws/web_a/src/index.ts", "export const x: number = 1;\n");
+        mem.add_file(
+            "/ws/web_a/src/App.tsx",
+            "export const App = () => <div />;\n",
+        );
+        mem.add_file("/ws/web_b/package.json", "{ \"name\": \"web-b\" }\n");
+        mem.add_file("/ws/web_b/src/main.ts", "export const y: string = \"b\";\n");
+
+        let (_tx, rx) = mpsc::channel();
+        let mut app = App::new_init(80, 24, rx);
+        app.set_fs(mem);
+        let started =
+            std::sync::Arc::new(std::sync::Mutex::new(
+                Vec::<(Language, Option<PathBuf>, u64)>::new(),
+            ));
+        let started_for_starter = std::sync::Arc::clone(&started);
+        app.set_lsp_starter(move |language, root_path, session_id| {
+            started_for_starter.lock().unwrap().push((
+                language,
+                root_path.map(Path::to_path_buf),
+                session_id,
+            ));
+            LspHandle::noop(session_id)
+        });
+
+        app.open_file_in_tab("/ws/web_a/src/index.ts", OpenMode::ExistingOnly)
+            .unwrap();
+        assert_eq!(
+            *started.lock().unwrap(),
+            vec![(Language::TypeScript, Some(PathBuf::from("/ws/web_a")), 1)]
+        );
+        assert_eq!(
+            app.lsp.session_server_command(),
+            Some("typescript-language-server")
+        );
+
+        // Opening and switching between `.ts` and `.tsx` in the same workspace reuses one session.
+        app.open_file_in_tab("/ws/web_a/src/App.tsx", OpenMode::ExistingOnly)
+            .unwrap();
+        assert_eq!(started.lock().unwrap().len(), 1);
+        assert_eq!(
+            app.lsp.session_server_command(),
+            Some("typescript-language-server")
+        );
+        app.switch_tab(0);
+        assert_eq!(started.lock().unwrap().len(), 1);
+
+        // Opening a file in a second JS/TS workspace restarts the session with the new root.
+        app.open_file_in_tab("/ws/web_b/src/main.ts", OpenMode::ExistingOnly)
+            .unwrap();
+        assert_eq!(
+            *started.lock().unwrap(),
+            vec![
+                (Language::TypeScript, Some(PathBuf::from("/ws/web_a")), 1),
+                (Language::TypeScript, Some(PathBuf::from("/ws/web_b")), 2),
+            ]
+        );
+    }
+
+    #[test]
     fn switching_between_c_and_cpp_reuses_clangd_and_closing_rs_switches_to_c() {
         let mem = crate::fs::MemoryFs::with_cwd("/ws");
         let rs_str = "/ws/main.rs";

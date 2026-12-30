@@ -584,6 +584,32 @@ fn stderr_filter_for_other_servers_surfaces_only_errors_and_warnings() {
         ))
     );
 
+    for lang in [Language::TypeScript, Language::Tsx] {
+        let mut ts_filter = StderrLogFilter::new(lang);
+        assert_eq!(
+            ts_filter.filter_line("INFO typescript-language-server starting"),
+            None
+        );
+        assert_eq!(
+            ts_filter.filter_line("--> textDocument/publishDiagnostics"),
+            None
+        );
+        assert_eq!(
+            ts_filter.filter_line("WARN tsconfig.json not found"),
+            Some((
+                "WARN tsconfig.json not found".to_string(),
+                MessageType::Warning,
+            ))
+        );
+        assert_eq!(
+            ts_filter.filter_line("ERROR tsserver exited unexpectedly"),
+            Some((
+                "ERROR tsserver exited unexpectedly".to_string(),
+                MessageType::Error,
+            ))
+        );
+    }
+
     for lang in [Language::Html, Language::Css, Language::Dotenv] {
         let mut syntax_only_filter = StderrLogFilter::new(lang);
         assert_eq!(syntax_only_filter.filter_line("INFO idle"), None);
@@ -857,6 +883,8 @@ fn build_client_capabilities_and_initialize_params_advertise_workspace_and_resol
     for lang in [
         Language::C,
         Language::Go,
+        Language::TypeScript,
+        Language::Tsx,
         Language::Html,
         Language::Css,
         Language::Dotenv,
@@ -1746,6 +1774,32 @@ fn parse_initialize_response_debug_impls_and_setup_failure_paths() {
 
 #[test]
 fn process_transport_connect_rejects_language_without_server_command() {
+    for lang in [Language::TypeScript, Language::Tsx] {
+        let mut ts_filter = StderrLogFilter::new(lang);
+        assert_eq!(
+            ts_filter.filter_line("INFO typescript-language-server starting"),
+            None
+        );
+        assert_eq!(
+            ts_filter.filter_line("--> textDocument/publishDiagnostics"),
+            None
+        );
+        assert_eq!(
+            ts_filter.filter_line("WARN tsconfig.json not found"),
+            Some((
+                "WARN tsconfig.json not found".to_string(),
+                MessageType::Warning,
+            ))
+        );
+        assert_eq!(
+            ts_filter.filter_line("ERROR tsserver exited unexpectedly"),
+            Some((
+                "ERROR tsserver exited unexpectedly".to_string(),
+                MessageType::Error,
+            ))
+        );
+    }
+
     for lang in [Language::Html, Language::Css, Language::Dotenv] {
         let err = ProcessTransport
             .connect(lang)

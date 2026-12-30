@@ -5165,6 +5165,116 @@ fn gd_into_c_system_header_reuses_clangd_session() {
 }
 
 #[test]
+fn ts_and_tsx_did_open_language_ids_and_gd_into_node_modules_reuses_session() {
+    let ts_main = "/ws/web/src/index.ts";
+    let tsx_app = "/ws/web/src/App.tsx";
+    let ext_dts = "/ws/web/node_modules/pkg/index.d.ts";
+    let mut harness = LspSessionHarness::new(
+        "/ws/web",
+        &[
+            ("/ws/web/tsconfig.json", "{}\n"),
+            (ts_main, "export const value: number = 1;\n"),
+            (
+                tsx_app,
+                "import { helper } from \"pkg\";\nexport const App = () => <div>{helper()}</div>;\n",
+            ),
+            (
+                "/ws/web/node_modules/pkg/package.json",
+                "{ \"name\": \"pkg\" }\n",
+            ),
+            (ext_dts, "export declare function helper(): string;\n"),
+        ],
+    );
+
+    let assert_did_open_language_id =
+        |msgs: &[ToLspMessage], path: &str, expected_lang_id: &str| {
+            let expected_uri = file_path_to_uri(path).unwrap().to_string();
+            let found = msgs.iter().find_map(|msg| match msg {
+                ToLspMessage::Notification(notif)
+                    if notif.method == "textDocument/didOpen"
+                        && notif.params["textDocument"]["uri"].as_str()
+                            == Some(expected_uri.as_str()) =>
+                {
+                    notif.params["textDocument"]["languageId"]
+                        .as_str()
+                        .map(str::to_string)
+                }
+                _ => None,
+            });
+            assert_eq!(
+                found.as_deref(),
+                Some(expected_lang_id),
+                "expected didOpen languageId {expected_lang_id:?} for {path}, got {msgs:?}"
+            );
+        };
+
+    harness
+        .app
+        .open_file_in_tab(ts_main, OpenMode::ExistingOnly)
+        .unwrap();
+    let session_id = harness.init_latest_session();
+    let ts_msgs = harness.drain_messages(session_id);
+    assert_did_open_language_id(&ts_msgs, ts_main, "typescript");
+    assert_eq!(
+        harness.started_sessions(),
+        vec![StartedSession::new(
+            Language::TypeScript,
+            Some("/ws/web"),
+            session_id
+        )],
+        "typescript-language-server session should start at tsconfig.json root"
+    );
+
+    // Opening a `.tsx` tab in the same workspace reuses the active session and sends `typescriptreact`.
+    harness
+        .app
+        .open_file_in_tab(tsx_app, OpenMode::ExistingOnly)
+        .unwrap();
+    let tsx_msgs = harness.drain_messages(session_id);
+    assert_did_open_language_id(&tsx_msgs, tsx_app, "typescriptreact");
+    assert_eq!(
+        harness.started_sessions().len(),
+        1,
+        "switching between .ts and .tsx in the same workspace must reuse one session"
+    );
+
+    // `gd` into `node_modules/pkg/index.d.ts` (which has its own package.json) must inherit
+    // the active `/ws/web` root via `LspRootPolicy::Inherited` and reuse the session.
+    let gd_msgs = harness.trigger_gd_and_reply(session_id, ext_dts, 0, 24);
+    assert_eq!(
+        harness.app.active_document().file_path,
+        ext_dts,
+        "gd should activate external declaration file tab"
+    );
+    assert_eq!(
+        harness.app.active_document().lsp_root_policy(),
+        &LspRootPolicy::Inherited {
+            server_command: "typescript-language-server",
+            root_path: Some(PathBuf::from("/ws/web")),
+        },
+        "external definition target must inherit active typescript-language-server root"
+    );
+    assert_eq!(
+        harness.started_sessions().len(),
+        1,
+        "gd into node_modules/pkg/index.d.ts must reuse typescript-language-server session"
+    );
+    assert_did_open_language_id(&gd_msgs, ext_dts, "typescript");
+
+    press_key(&mut harness.app, KeyCode::Char('K'));
+    assert_hover_sent(&harness.drain_messages(session_id), ext_dts);
+
+    press_ctrl_o(&mut harness.app);
+    assert_eq!(
+        harness.app.active_document().file_path,
+        tsx_app,
+        "Ctrl-o should return to App.tsx"
+    );
+    assert_eq!(harness.started_sessions().len(), 1);
+    assert_no_did_open(&harness.drain_messages(session_id), tsx_app);
+}
+
+#[test]
 fn tab_switching_and_closing_external_tab_never_restarts_lsp_session() {
     let app_main = "/ws/proj/src/main.rs";
     let dep_lib = "/cargo/registry/dep_a/src/lib.rs";

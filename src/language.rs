@@ -17,6 +17,8 @@ const C_PROJECT_MARKERS: &[&str] = &[
     ".git",
 ];
 
+const JS_TS_PROJECT_MARKERS: &[&str] = &["tsconfig.json", "jsconfig.json", "package.json"];
+
 const RUST_COMMENT_AND_STRING_KINDS: &[&str] = &[
     "comment",
     "line_comment",
@@ -45,6 +47,8 @@ const GO_COMMENT_AND_STRING_KINDS: &[&str] = &[
 const HTML_COMMENT_AND_STRING_KINDS: &[&str] = &["comment", "quoted_attribute_value"];
 
 const CSS_COMMENT_AND_STRING_KINDS: &[&str] = &["comment", "string_value"];
+
+const JS_TS_COMMENT_AND_STRING_KINDS: &[&str] = &["comment", "string", "template_string", "regex"];
 
 /// HTML tree-sitter highlights query ordered for last-capture-wins patching.
 const HTML_HIGHLIGHTS_QUERY: &str = r#"
@@ -341,6 +345,472 @@ const GO_HIGHLIGHTS_QUERY: &str = r#"
 (comment) @comment
 "#;
 
+/// Shared JavaScript/TypeScript base highlight query ordered for last-capture-wins patching:
+/// generic identifier/property/operator captures appear before function, method,
+/// constructor, keyword, literal, and template-interpolation overrides.
+macro_rules! js_common_highlights_query {
+    () => {
+        r#"
+; Identifiers & properties (general patterns first so specific overrides win)
+
+(identifier) @variable
+(shorthand_property_identifier) @property
+(shorthand_property_identifier_pattern) @variable
+(property_identifier) @property
+(private_property_identifier) @property
+(statement_identifier) @label
+
+((identifier) @type
+  (#match? @type "^[A-Z]"))
+((identifier) @constant
+  (#match? @constant "^[A-Z][A-Z0-9_]+$"))
+
+; Builtin variables & literals
+
+[
+  (this)
+  (super)
+] @variable.builtin
+
+[
+  (true)
+  (false)
+  (null)
+  (undefined)
+] @constant.builtin
+
+(number) @number
+
+; Parameters
+
+(arrow_function
+  parameter: (identifier) @variable.parameter)
+
+; Function, method, and constructor definitions & calls
+
+(function_declaration
+  name: (identifier) @function)
+(generator_function_declaration
+  name: (identifier) @function)
+(function_expression
+  name: (identifier) @function)
+(generator_function
+  name: (identifier) @function)
+(method_definition
+  name: [
+    (property_identifier)
+    (private_property_identifier)
+  ] @function.method)
+
+(variable_declarator
+  name: (identifier) @function
+  value: [
+    (function_expression)
+    (arrow_function)
+    (generator_function)
+  ])
+(assignment_expression
+  left: (identifier) @function
+  right: [
+    (function_expression)
+    (arrow_function)
+    (generator_function)
+  ])
+(assignment_expression
+  left: (member_expression
+    property: (property_identifier) @function.method)
+  right: [
+    (function_expression)
+    (arrow_function)
+    (generator_function)
+  ])
+(pair
+  key: (property_identifier) @function.method
+  value: [
+    (function_expression)
+    (arrow_function)
+    (generator_function)
+  ])
+
+(call_expression
+  function: (identifier) @function)
+(call_expression
+  function: (member_expression
+    property: [
+      (property_identifier)
+      (private_property_identifier)
+    ] @function.method))
+
+(new_expression
+  constructor: (identifier) @constructor)
+(new_expression
+  constructor: (member_expression
+    property: (property_identifier) @constructor))
+
+; Keywords
+
+[
+  "as"
+  "async"
+  "await"
+  "break"
+  "case"
+  "catch"
+  "class"
+  "const"
+  "continue"
+  "debugger"
+  "default"
+  "delete"
+  "do"
+  "else"
+  "export"
+  "extends"
+  "finally"
+  "for"
+  "from"
+  "function"
+  "get"
+  "if"
+  "import"
+  "in"
+  "instanceof"
+  "let"
+  "new"
+  "of"
+  "return"
+  "set"
+  "static"
+  "switch"
+  "throw"
+  "try"
+  "typeof"
+  "var"
+  "while"
+  "with"
+  "yield"
+] @keyword
+
+(unary_expression
+  "void" @keyword)
+
+; Operators
+
+[
+  "!"
+  "!="
+  "!=="
+  "%"
+  "%="
+  "&"
+  "&&"
+  "&&="
+  "&="
+  "*"
+  "**"
+  "**="
+  "*="
+  "+"
+  "++"
+  "+="
+  "-"
+  "--"
+  "-="
+  "..."
+  "/"
+  "/="
+  "<"
+  "<<"
+  "<<="
+  "<="
+  "="
+  "=="
+  "==="
+  "=>"
+  ">"
+  ">="
+  ">>"
+  ">>="
+  ">>>"
+  ">>>="
+  "?"
+  "?."
+  "??"
+  "??="
+  "^"
+  "^="
+  "|"
+  "|="
+  "||"
+  "||="
+  "~"
+] @operator
+
+; Punctuation
+
+[
+  "("
+  ")"
+  "["
+  "]"
+  "{"
+  "}"
+] @punctuation.bracket
+
+[
+  ","
+  "."
+  ":"
+  ";"
+] @punctuation.delimiter
+
+; Strings, template literals, escapes, regexes, and comments
+
+[
+  (string)
+  (template_string)
+] @string
+
+(escape_sequence) @escape
+(regex) @escape
+(regex
+  "/" @escape)
+
+(template_substitution
+  ["${" "}"] @punctuation.special)
+
+(comment) @comment
+(html_comment) @comment
+"#
+    };
+}
+
+/// TypeScript-specific highlight extensions layered on top of `js_common_highlights_query!`.
+macro_rules! ts_extension_highlights_query {
+    () => {
+        r#"
+; TypeScript types, enums, and parameters
+
+(type_identifier) @type
+(this_type) @variable.builtin
+
+(enum_declaration
+  name: (identifier) @type)
+(enum_body
+  name: (property_identifier) @constant)
+(enum_assignment
+  name: (property_identifier) @constant)
+
+(required_parameter
+  pattern: (identifier) @variable.parameter)
+(required_parameter
+  name: (identifier) @variable.parameter)
+(required_parameter
+  pattern: (rest_pattern
+    (identifier) @variable.parameter))
+(required_parameter
+  name: (rest_pattern
+    (identifier) @variable.parameter))
+(required_parameter
+  pattern: (object_pattern
+    (shorthand_property_identifier_pattern) @variable.parameter))
+(required_parameter
+  pattern: (array_pattern
+    (identifier) @variable.parameter))
+(optional_parameter
+  pattern: (identifier) @variable.parameter)
+(optional_parameter
+  name: (identifier) @variable.parameter)
+(optional_parameter
+  pattern: (object_pattern
+    (shorthand_property_identifier_pattern) @variable.parameter))
+(optional_parameter
+  pattern: (array_pattern
+    (identifier) @variable.parameter))
+
+; TypeScript signatures and class fields
+
+(function_signature
+  name: (identifier) @function)
+(method_signature
+  name: [
+    (property_identifier)
+    (private_property_identifier)
+  ] @function.method)
+(abstract_method_signature
+  name: [
+    (property_identifier)
+    (private_property_identifier)
+  ] @function.method)
+(public_field_definition
+  name: (property_identifier) @function.method
+  value: [
+    (function_expression)
+    (arrow_function)
+    (generator_function)
+  ])
+
+; Decorators (override function/property captures on decorator targets)
+
+(decorator
+  "@" @attribute)
+(decorator
+  (identifier) @attribute)
+(decorator
+  (call_expression
+    function: (identifier) @attribute))
+(decorator
+  (member_expression
+    object: (identifier) @attribute
+    property: (property_identifier) @attribute))
+(decorator
+  (member_expression
+    property: (property_identifier) @attribute))
+(decorator
+  (call_expression
+    function: (member_expression
+      object: (identifier) @attribute
+      property: (property_identifier) @attribute)))
+(decorator
+  (call_expression
+    function: (member_expression
+      property: (property_identifier) @attribute)))
+
+; TypeScript keywords & predefined types (predefined_type after "void" so `: void` is @type.builtin)
+
+[
+  "abstract"
+  "accessor"
+  "assert"
+  "asserts"
+  "declare"
+  "enum"
+  "global"
+  "implements"
+  "infer"
+  "interface"
+  "is"
+  "keyof"
+  "module"
+  "namespace"
+  "override"
+  "private"
+  "protected"
+  "public"
+  "readonly"
+  "require"
+  "satisfies"
+  "type"
+  "using"
+] @keyword
+
+(predefined_type) @type.builtin
+
+; TypeScript punctuation & template literal types
+
+"?:" @punctuation.delimiter
+
+(type_arguments
+  ["<" ">"] @punctuation.bracket)
+(type_parameters
+  ["<" ">"] @punctuation.bracket)
+
+(template_literal_type) @string
+(template_type
+  ["${" "}"] @punctuation.special)
+"#
+    };
+}
+
+/// JSX/TSX markup highlight rules layered after base JS/TS queries so tag names,
+/// React components, attributes, delimiters, and embedded expression braces win.
+macro_rules! jsx_highlights_query {
+    () => {
+        r#"
+; Intrinsic HTML tags
+
+(jsx_opening_element
+  name: (identifier) @tag)
+(jsx_closing_element
+  name: (identifier) @tag)
+(jsx_self_closing_element
+  name: (identifier) @tag)
+(jsx_namespace_name
+  (identifier) @tag)
+
+; PascalCase React components & member-expression components (override @tag)
+
+((jsx_opening_element
+  name: (identifier) @constructor)
+  (#match? @constructor "^[A-Z]"))
+((jsx_closing_element
+  name: (identifier) @constructor)
+  (#match? @constructor "^[A-Z]"))
+((jsx_self_closing_element
+  name: (identifier) @constructor)
+  (#match? @constructor "^[A-Z]"))
+
+(jsx_opening_element
+  name: (member_expression
+    object: (identifier) @constructor
+    property: (property_identifier) @constructor))
+(jsx_opening_element
+  name: (member_expression
+    property: (property_identifier) @constructor))
+(jsx_closing_element
+  name: (member_expression
+    object: (identifier) @constructor
+    property: (property_identifier) @constructor))
+(jsx_closing_element
+  name: (member_expression
+    property: (property_identifier) @constructor))
+(jsx_self_closing_element
+  name: (member_expression
+    object: (identifier) @constructor
+    property: (property_identifier) @constructor))
+(jsx_self_closing_element
+  name: (member_expression
+    property: (property_identifier) @constructor))
+
+; JSX attributes and character entities
+
+(jsx_attribute
+  (property_identifier) @tag.attribute)
+(jsx_attribute
+  (jsx_namespace_name
+    (identifier) @tag.attribute))
+(html_character_reference) @escape
+
+; JSX tag and fragment delimiters (fragments use nameless opening/closing elements)
+
+(jsx_opening_element
+  ["<" ">"] @tag.delimiter)
+(jsx_closing_element
+  ["</" ">"] @tag.delimiter)
+(jsx_self_closing_element
+  ["<" "/>"] @tag.delimiter)
+
+; JSX embedded expression braces
+
+(jsx_expression
+  ["{" "}"] @punctuation.special)
+"#
+    };
+}
+
+/// Self-contained TypeScript highlights query (`LANGUAGE_TYPESCRIPT`).
+const TYPESCRIPT_HIGHLIGHTS_QUERY: &str = concat!(
+    js_common_highlights_query!(),
+    ts_extension_highlights_query!()
+);
+
+/// Self-contained TSX highlights query (`LANGUAGE_TSX`).
+const TSX_HIGHLIGHTS_QUERY: &str = concat!(
+    js_common_highlights_query!(),
+    ts_extension_highlights_query!(),
+    jsx_highlights_query!()
+);
+
 /// Supported programming languages for LSP and syntax-highlighting routing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Language {
@@ -348,6 +818,8 @@ pub enum Language {
     C,
     Cpp,
     Go,
+    TypeScript,
+    Tsx,
     Html,
     Css,
     Dotenv,
@@ -398,6 +870,13 @@ impl Language {
             Some(Self::Cpp)
         } else if ext.eq_ignore_ascii_case("go") {
             Some(Self::Go)
+        } else if ext.eq_ignore_ascii_case("ts")
+            || ext.eq_ignore_ascii_case("mts")
+            || ext.eq_ignore_ascii_case("cts")
+        {
+            Some(Self::TypeScript)
+        } else if ext.eq_ignore_ascii_case("tsx") {
+            Some(Self::Tsx)
         } else if ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm") {
             Some(Self::Html)
         } else if ext.eq_ignore_ascii_case("css") {
@@ -407,7 +886,7 @@ impl Language {
         }
     }
 
-    /// Parses a language identifier string (e.g. `"rust"`, `"c"`, `"cpp"`, `"go"`, `"html"`, `"css"`, `"dotenv"`).
+    /// Parses a language identifier string (e.g. `"rust"`, `"c"`, `"cpp"`, `"go"`, `"typescript"`, `"typescriptreact"`, `"html"`, `"css"`, `"dotenv"`).
     #[must_use]
     pub fn from_id(id: &str) -> Option<Self> {
         match id {
@@ -415,6 +894,8 @@ impl Language {
             "c" => Some(Self::C),
             "cpp" => Some(Self::Cpp),
             "go" => Some(Self::Go),
+            "typescript" => Some(Self::TypeScript),
+            "typescriptreact" => Some(Self::Tsx),
             "html" => Some(Self::Html),
             "css" => Some(Self::Css),
             "dotenv" | "env" => Some(Self::Dotenv),
@@ -430,6 +911,8 @@ impl Language {
             Self::C => Some("c"),
             Self::Cpp => Some("cpp"),
             Self::Go => Some("go"),
+            Self::TypeScript => Some("typescript"),
+            Self::Tsx => Some("typescriptreact"),
             Self::Html | Self::Css | Self::Dotenv => None,
         }
     }
@@ -441,6 +924,7 @@ impl Language {
             Self::Rust => Some("rust-analyzer"),
             Self::C | Self::Cpp => Some("clangd"),
             Self::Go => Some("gopls"),
+            Self::TypeScript | Self::Tsx => Some("typescript-language-server"),
             Self::Html | Self::Css | Self::Dotenv => None,
         }
     }
@@ -456,6 +940,7 @@ impl Language {
     pub const fn server_args(self) -> &'static [&'static str] {
         match self {
             Self::C | Self::Cpp => &["--function-arg-placeholders=0"],
+            Self::TypeScript | Self::Tsx => &["--stdio"],
             Self::Rust | Self::Go | Self::Html | Self::Css | Self::Dotenv => &[],
         }
     }
@@ -468,6 +953,8 @@ impl Language {
             Self::C => "C",
             Self::Cpp => "C++",
             Self::Go => "GO",
+            Self::TypeScript => "TYPESCRIPT",
+            Self::Tsx => "TSX",
             Self::Html => "HTML",
             Self::Css => "CSS",
             Self::Dotenv => "ENV",
@@ -491,8 +978,6 @@ impl Language {
             "JSON"
         } else if ext.eq_ignore_ascii_case("js") || ext.eq_ignore_ascii_case("jsx") {
             "JAVASCRIPT"
-        } else if ext.eq_ignore_ascii_case("ts") || ext.eq_ignore_ascii_case("tsx") {
-            "TYPESCRIPT"
         } else if ext.eq_ignore_ascii_case("py") {
             "PYTHON"
         } else if ext.eq_ignore_ascii_case("sh")
@@ -516,6 +1001,7 @@ impl Language {
             Self::Rust => find_rust_project_root(start_path, fs),
             Self::C | Self::Cpp => find_c_project_root(start_path, fs),
             Self::Go => find_go_project_root(start_path, fs),
+            Self::TypeScript | Self::Tsx => find_js_ts_project_root(start_path, fs),
             Self::Html | Self::Css | Self::Dotenv => None,
         }
     }
@@ -533,6 +1019,14 @@ impl Language {
                 tree_sitter_c::HIGHLIGHT_QUERY,
             )),
             Self::Go => Some((tree_sitter_go::LANGUAGE.into(), GO_HIGHLIGHTS_QUERY)),
+            Self::TypeScript => Some((
+                tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+                TYPESCRIPT_HIGHLIGHTS_QUERY,
+            )),
+            Self::Tsx => Some((
+                tree_sitter_typescript::LANGUAGE_TSX.into(),
+                TSX_HIGHLIGHTS_QUERY,
+            )),
             Self::Html => Some((tree_sitter_html::LANGUAGE.into(), HTML_HIGHLIGHTS_QUERY)),
             Self::Css => Some((tree_sitter_css::LANGUAGE.into(), CSS_HIGHLIGHTS_QUERY)),
             // C++ has no bundled grammar; Dotenv uses a built-in lightweight scanner.
@@ -547,6 +1041,7 @@ impl Language {
             Self::Rust => RUST_COMMENT_AND_STRING_KINDS,
             Self::C | Self::Cpp => C_COMMENT_AND_STRING_KINDS,
             Self::Go => GO_COMMENT_AND_STRING_KINDS,
+            Self::TypeScript | Self::Tsx => JS_TS_COMMENT_AND_STRING_KINDS,
             Self::Html => HTML_COMMENT_AND_STRING_KINDS,
             Self::Css => CSS_COMMENT_AND_STRING_KINDS,
             Self::Dotenv => &[],
@@ -708,6 +1203,41 @@ pub fn find_go_project_root(start_path: &Path, fs: &dyn WorkspaceFs) -> Option<P
     found_mod_dir.or(found_git_dir)
 }
 
+/// Finds the enclosing JS/TS project root (`tsconfig.json`, `jsconfig.json`, `package.json`, or `.git`).
+#[must_use]
+pub fn find_js_ts_project_root(start_path: &Path, fs: &dyn WorkspaceFs) -> Option<PathBuf> {
+    let start = project_search_start(start_path, fs)?;
+    let mut found_git_dir: Option<PathBuf> = None;
+    let mut candidate = PathBuf::new();
+
+    for current in start.ancestors() {
+        if current.as_os_str().is_empty() {
+            break;
+        }
+        candidate.clear();
+        candidate.push(current);
+
+        if JS_TS_PROJECT_MARKERS.iter().any(|marker| {
+            candidate.push(marker);
+            let found = fs.is_file(&candidate);
+            candidate.pop();
+            found
+        }) {
+            return Some(current.to_path_buf());
+        }
+
+        if found_git_dir.is_none() {
+            candidate.push(".git");
+            if fs.exists(&candidate) {
+                found_git_dir = Some(current.to_path_buf());
+            }
+            candidate.pop();
+        }
+    }
+
+    found_git_dir
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -725,6 +1255,32 @@ mod tests {
         assert_eq!(Language::from_path("src/main.rs"), Some(Language::Rust));
         assert_eq!(Language::from_path("cmd/main.go"), Some(Language::Go));
         assert_eq!(Language::from_path("MAIN.GO"), Some(Language::Go));
+        assert_eq!(
+            Language::from_path("src/app.ts"),
+            Some(Language::TypeScript)
+        );
+        assert_eq!(
+            Language::from_path("src/mod.mts"),
+            Some(Language::TypeScript)
+        );
+        assert_eq!(
+            Language::from_path("src/mod.cts"),
+            Some(Language::TypeScript)
+        );
+        assert_eq!(
+            Language::from_path("SRC/APP.TS"),
+            Some(Language::TypeScript)
+        );
+        assert_eq!(
+            Language::from_path("SRC/MOD.MTS"),
+            Some(Language::TypeScript)
+        );
+        assert_eq!(
+            Language::from_path("SRC/MOD.CTS"),
+            Some(Language::TypeScript)
+        );
+        assert_eq!(Language::from_path("src/App.tsx"), Some(Language::Tsx));
+        assert_eq!(Language::from_path("SRC/APP.TSX"), Some(Language::Tsx));
         assert_eq!(Language::from_path("index.html"), Some(Language::Html));
         assert_eq!(Language::from_path("legacy/page.htm"), Some(Language::Html));
         assert_eq!(Language::from_path("INDEX.HTML"), Some(Language::Html));
@@ -738,6 +1294,24 @@ mod tests {
         assert_eq!(Language::display_label_for_path("src/main.hxx"), "C++");
         assert_eq!(Language::display_label_for_path("src/main.rs"), "RUST");
         assert_eq!(Language::display_label_for_path("cmd/main.go"), "GO");
+        assert_eq!(Language::display_label_for_path("src/app.ts"), "TYPESCRIPT");
+        assert_eq!(
+            Language::display_label_for_path("src/mod.mts"),
+            "TYPESCRIPT"
+        );
+        assert_eq!(
+            Language::display_label_for_path("src/mod.cts"),
+            "TYPESCRIPT"
+        );
+        assert_eq!(Language::display_label_for_path("src/App.tsx"), "TSX");
+        assert_eq!(
+            Language::display_label_for_path("src/index.js"),
+            "JAVASCRIPT"
+        );
+        assert_eq!(
+            Language::display_label_for_path("src/App.jsx"),
+            "JAVASCRIPT"
+        );
         assert_eq!(Language::display_label_for_path("index.html"), "HTML");
         assert_eq!(Language::display_label_for_path("page.htm"), "HTML");
         assert_eq!(Language::display_label_for_path("styles/app.css"), "CSS");
@@ -753,6 +1327,16 @@ mod tests {
             ("c", Language::C, "clangd"),
             ("cpp", Language::Cpp, "clangd"),
             ("go", Language::Go, "gopls"),
+            (
+                "typescript",
+                Language::TypeScript,
+                "typescript-language-server",
+            ),
+            (
+                "typescriptreact",
+                Language::Tsx,
+                "typescript-language-server",
+            ),
         ] {
             let lang = Language::from_id(id).expect("known language id");
             assert_eq!(lang, expected_lang, "id {id:?}");
@@ -772,6 +1356,8 @@ mod tests {
         assert_eq!(Language::from_id(""), None);
         assert_eq!(Language::Rust.server_args(), &[] as &[&str]);
         assert_eq!(Language::Go.server_args(), &[] as &[&str]);
+        assert_eq!(Language::TypeScript.server_args(), &["--stdio"]);
+        assert_eq!(Language::Tsx.server_args(), &["--stdio"]);
         assert_eq!(Language::Html.server_args(), &[] as &[&str]);
         assert_eq!(Language::Css.server_args(), &[] as &[&str]);
         assert_eq!(Language::Dotenv.server_args(), &[] as &[&str]);
@@ -868,6 +1454,8 @@ mod tests {
         assert!(Language::Rust.tree_sitter_grammar().is_some());
         assert!(Language::C.tree_sitter_grammar().is_some());
         assert!(Language::Go.tree_sitter_grammar().is_some());
+        assert!(Language::TypeScript.tree_sitter_grammar().is_some());
+        assert!(Language::Tsx.tree_sitter_grammar().is_some());
         assert!(Language::Html.tree_sitter_grammar().is_some());
         assert!(Language::Css.tree_sitter_grammar().is_some());
         assert!(Language::Cpp.tree_sitter_grammar().is_none());
@@ -988,6 +1576,62 @@ mod tests {
 
         assert_eq!(
             Language::Go.find_project_root(Path::new("/scratch/main.go"), &fs),
+            None
+        );
+    }
+
+    #[test]
+    fn find_js_ts_project_root_prefers_nearest_config_or_package_over_outer_git() {
+        for marker in ["tsconfig.json", "jsconfig.json", "package.json"] {
+            let fs = MemoryFs::with_cwd("/mono");
+            fs.add_dir("/mono/.git");
+            fs.add_file(format!("/mono/packages/web/{marker}"), "{}\n");
+            fs.add_file("/mono/packages/web/src/index.ts", "export const x = 1;\n");
+            fs.add_file(
+                "/mono/packages/web/src/App.tsx",
+                "export const App = () => <div />;\n",
+            );
+
+            assert_eq!(
+                Language::TypeScript.find_project_root(Path::new("packages/web/src/index.ts"), &fs),
+                Some(PathBuf::from("/mono/packages/web")),
+                "marker {marker} for TypeScript"
+            );
+            assert_eq!(
+                Language::Tsx.find_project_root(Path::new("/mono/packages/web/src/App.tsx"), &fs),
+                Some(PathBuf::from("/mono/packages/web")),
+                "marker {marker} for Tsx"
+            );
+        }
+    }
+
+    #[test]
+    fn find_js_ts_project_root_ignores_marker_directories_and_falls_back_to_git() {
+        let fs = MemoryFs::with_cwd("/ts_git");
+        fs.add_dir("/ts_git/.git");
+        fs.add_dir("/ts_git/sub/tsconfig.json");
+        fs.add_dir("/ts_git/sub/jsconfig.json");
+        fs.add_dir("/ts_git/sub/package.json");
+        fs.add_file("/ts_git/sub/main.ts", "export const ok = true;\n");
+
+        assert_eq!(
+            find_js_ts_project_root(Path::new("/ts_git/sub/main.ts"), &fs),
+            Some(PathBuf::from("/ts_git"))
+        );
+    }
+
+    #[test]
+    fn find_js_ts_project_root_returns_none_without_markers() {
+        let fs = MemoryFs::with_cwd("/scratch");
+        fs.add_file("/scratch/index.ts", "export const x = 1;\n");
+        fs.add_file("/scratch/App.tsx", "export const App = () => <div />;\n");
+
+        assert_eq!(
+            Language::TypeScript.find_project_root(Path::new("/scratch/index.ts"), &fs),
+            None
+        );
+        assert_eq!(
+            Language::Tsx.find_project_root(Path::new("/scratch/App.tsx"), &fs),
             None
         );
     }

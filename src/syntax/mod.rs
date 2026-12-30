@@ -155,6 +155,8 @@ fn compiled_highlights(language: Language) -> Option<&'static CompiledHighlights
     static RUST: OnceLock<Option<CompiledHighlights>> = OnceLock::new();
     static C: OnceLock<Option<CompiledHighlights>> = OnceLock::new();
     static GO: OnceLock<Option<CompiledHighlights>> = OnceLock::new();
+    static TYPESCRIPT: OnceLock<Option<CompiledHighlights>> = OnceLock::new();
+    static TSX: OnceLock<Option<CompiledHighlights>> = OnceLock::new();
     static HTML: OnceLock<Option<CompiledHighlights>> = OnceLock::new();
     static CSS: OnceLock<Option<CompiledHighlights>> = OnceLock::new();
 
@@ -162,6 +164,8 @@ fn compiled_highlights(language: Language) -> Option<&'static CompiledHighlights
         Language::Rust => &RUST,
         Language::C => &C,
         Language::Go => &GO,
+        Language::TypeScript => &TYPESCRIPT,
+        Language::Tsx => &TSX,
         Language::Html => &HTML,
         Language::Css => &CSS,
         Language::Cpp | Language::Dotenv => return None,
@@ -1366,8 +1370,369 @@ mod tests {
             compiled_highlights_ptr(&css_first),
             compiled_highlights_ptr(&css_second)
         );
+        let ts_first =
+            SyntaxHighlighter::new(Language::TypeScript, "const a: number = 1;\n").unwrap();
+        let ts_second =
+            SyntaxHighlighter::new(Language::TypeScript, "const b: string = \"x\";\n").unwrap();
+        assert_eq!(
+            compiled_highlights_ptr(&ts_first),
+            compiled_highlights_ptr(&ts_second)
+        );
+        let tsx_first = SyntaxHighlighter::new(Language::Tsx, "const a = <div />;\n").unwrap();
+        let tsx_second = SyntaxHighlighter::new(Language::Tsx, "const b = <span />;\n").unwrap();
+        assert_eq!(
+            compiled_highlights_ptr(&tsx_first),
+            compiled_highlights_ptr(&tsx_second)
+        );
+        assert_ne!(
+            compiled_highlights_ptr(&ts_first),
+            compiled_highlights_ptr(&tsx_first)
+        );
         assert!(SyntaxHighlighter::new(Language::Dotenv, "A=1\n").is_some());
         assert!(SyntaxHighlighter::new(Language::Cpp, "int main() {}\n").is_none());
+    }
+
+    #[test]
+    fn typescript_highlighter_styles_tokens_caches_and_invalidates_on_edit() {
+        let source = concat!(
+            "// line comment\n",
+            "/* block comment */\n",
+            "import type { Config } from \"./config\";\n",
+            "export interface User<T extends object> {\n",
+            "  readonly id: number;\n",
+            "  name?: string;\n",
+            "}\n",
+            "type Unwrap<T> = T extends Promise<infer U> ? U : never;\n",
+            "type Keys = keyof Config;\n",
+            "enum Status { Active = 1 }\n",
+            "namespace Util { export declare const VERSION: string; }\n",
+            "@sealed\n",
+            "@Component({ selector: \"app\" })\n",
+            "export abstract class Service extends Base implements User<Config> {\n",
+            "  public readonly id = 42;\n",
+            "  private flag = true;\n",
+            "  protected empty = null;\n",
+            "  override async fetch(url: string, retries?: number): Promise<void> {\n",
+            "    const greet = (who: string) => `hi ${who.trim()}\\n`;\n",
+            "    const pat = /^abc\\d+$/gi;\n",
+            "    const check = this.flag && void 0 === undefined;\n",
+            "    const cfg = { id: this.id } satisfies Partial<Config>;\n",
+            "    return super.run(greet(url), pat, check, cfg as unknown);\n",
+            "  }\n",
+            "}\n",
+            "function isString(v: unknown): v is string { return typeof v === \"string\"; }\n",
+        );
+        let mut tree = PieceTree::new(source);
+        let mut hl = SyntaxHighlighter::for_path("service.ts", source).unwrap();
+        assert!(!hl.has_parse_error(), "TS sample must parse cleanly");
+
+        let first = hl.prepare_window(&tree, 0..source.len()).highlight(&tree);
+        let second = hl.prepare_window(&tree, 0..source.len()).highlight(&tree);
+        assert!(Rc::ptr_eq(&first, &second));
+
+        let style_at = |needle: &str| {
+            resolved_style_at(&first, source, needle)
+                .unwrap_or_else(|| panic!("expected syntax style for TS token {needle:?}"))
+        };
+
+        assert_eq!(style_at("// line"), style_for_capture("comment"));
+        assert_eq!(style_at("/* block"), style_for_capture("comment"));
+        assert_eq!(style_at("import type"), style_for_capture("keyword"));
+        assert_eq!(style_at("from \"./config\""), style_for_capture("keyword"));
+        assert_eq!(style_at("\"./config\""), style_for_capture("string"));
+        assert_eq!(style_at("export interface"), style_for_capture("keyword"));
+        assert_eq!(style_at("interface User"), style_for_capture("keyword"));
+        assert_eq!(style_at("User<T"), style_for_capture("type"));
+        assert_eq!(
+            style_at("<T extends"),
+            style_for_capture("punctuation.bracket")
+        );
+        assert_eq!(style_at("readonly id"), style_for_capture("keyword"));
+        assert_eq!(style_at("id: number"), style_for_capture("property"));
+        assert_eq!(style_at("number;"), style_for_capture("type.builtin"));
+        assert_eq!(style_at("infer U"), style_for_capture("keyword"));
+        assert_eq!(style_at("keyof Config"), style_for_capture("keyword"));
+        assert_eq!(style_at("enum Status"), style_for_capture("keyword"));
+        assert_eq!(style_at("Status {"), style_for_capture("type"));
+        assert_eq!(style_at("Active = 1"), style_for_capture("constant"));
+        assert_eq!(style_at("namespace Util"), style_for_capture("keyword"));
+        assert_eq!(style_at("declare const"), style_for_capture("keyword"));
+        assert_eq!(style_at("@sealed"), style_for_capture("attribute"));
+        assert_eq!(style_at("sealed\n"), style_for_capture("attribute"));
+        assert_eq!(style_at("@Component"), style_for_capture("attribute"));
+        assert_eq!(style_at("Component({"), style_for_capture("attribute"));
+        assert_eq!(style_at("selector: \"app\""), style_for_capture("property"));
+        assert_eq!(style_at("abstract class"), style_for_capture("keyword"));
+        assert_eq!(style_at("Service extends"), style_for_capture("type"));
+        assert_eq!(style_at("implements User"), style_for_capture("keyword"));
+        assert_eq!(style_at("public readonly"), style_for_capture("keyword"));
+        assert_eq!(style_at("42;"), style_for_capture("number"));
+        assert_eq!(style_at("private flag"), style_for_capture("keyword"));
+        assert_eq!(style_at("true;"), style_for_capture("constant.builtin"));
+        assert_eq!(style_at("protected empty"), style_for_capture("keyword"));
+        assert_eq!(style_at("null;"), style_for_capture("constant.builtin"));
+        assert_eq!(style_at("override async"), style_for_capture("keyword"));
+        assert_eq!(style_at("async fetch"), style_for_capture("keyword"));
+        assert_eq!(style_at("fetch(url"), style_for_capture("function.method"));
+        assert_eq!(
+            style_at("url: string"),
+            style_for_capture("variable.parameter")
+        );
+        assert_eq!(
+            style_at("retries?: number"),
+            style_for_capture("variable.parameter")
+        );
+        assert_eq!(style_at("void>"), style_for_capture("type.builtin"));
+        assert_eq!(style_at("greet = (who"), style_for_capture("function"));
+        assert_eq!(
+            style_at("who: string"),
+            style_for_capture("variable.parameter")
+        );
+        assert_eq!(style_at("`hi "), style_for_capture("string"));
+        assert_eq!(style_at("${who"), style_for_capture("punctuation.special"));
+        assert_eq!(style_at("trim()"), style_for_capture("function.method"));
+        assert_eq!(style_at("}\\n`"), style_for_capture("punctuation.special"));
+        assert_eq!(style_at("\\n`"), style_for_capture("escape"));
+        assert_eq!(style_at("/^abc"), style_for_capture("escape"));
+        assert_eq!(style_at("this.flag"), style_for_capture("variable.builtin"));
+        assert_eq!(style_at("void 0"), style_for_capture("keyword"));
+        assert_eq!(
+            style_at("undefined;"),
+            style_for_capture("constant.builtin")
+        );
+        assert_eq!(style_at("satisfies Partial"), style_for_capture("keyword"));
+        assert_eq!(style_at("super.run"), style_for_capture("variable.builtin"));
+        assert_eq!(style_at("run(greet"), style_for_capture("function.method"));
+        assert_eq!(style_at("greet(url)"), style_for_capture("function"));
+        assert_eq!(style_at("as unknown"), style_for_capture("keyword"));
+        assert_eq!(style_at("isString("), style_for_capture("function"));
+        assert_eq!(style_at("is string"), style_for_capture("keyword"));
+
+        tree.insert("// header\n", 0);
+        hl.apply_edit(
+            &tree,
+            SyntaxEdit {
+                start_byte: 0,
+                old_end_byte: 0,
+                new_end_byte: 10,
+                start_position: Point::new(0, 0),
+                old_end_position: Point::new(0, 0),
+                new_end_position: Point::new(1, 0),
+            },
+        );
+        let after = hl.prepare_window(&tree, 0..tree.len()).highlight(&tree);
+        assert!(!Rc::ptr_eq(&first, &after));
+        assert!(!hl.has_parse_error());
+
+        // Also verify `.mts` and `.cts` paths construct a TypeScript highlighter.
+        for path in ["mod.mts", "mod.cts"] {
+            let mod_hl = SyntaxHighlighter::for_path(path, "export const n: number = 1;\n")
+                .unwrap_or_else(|| panic!("expected highlighter for {path}"));
+            assert!(!mod_hl.has_parse_error(), "{path} must parse cleanly");
+        }
+    }
+
+    #[test]
+    fn tsx_highlighter_styles_jsx_precedence_fragments_and_typescript() {
+        use crate::theme::Theme;
+
+        // Verify component capture (`constructor`) is visually distinct from intrinsic `tag`
+        // in both built-in themes.
+        for theme in [Theme::CatppuccinMocha, Theme::EverforestDark] {
+            let palette = theme.palette();
+            assert_ne!(
+                palette.style_for_capture("constructor"),
+                palette.style_for_capture("tag"),
+                "{theme:?}: React components must be distinct from intrinsic HTML tags"
+            );
+        }
+
+        let source = concat!(
+            "// component file\n",
+            "interface Props { label: string; active: boolean }\n",
+            "export function Card({ label, active }: Props) {\n",
+            "  const onClick = (ev: MouseEvent) => ev.preventDefault();\n",
+            "  return (\n",
+            "    <>\n",
+            "      <div className=\"card\" data-active={active}>\n",
+            "        <Button disabled onClick={onClick}>{label.toUpperCase()}</Button>\n",
+            "        <Icons.Check size={16} />\n",
+            "        <List<Props> items={[]} />\n",
+            "        <input type=\"text\" />\n",
+            "      </div>\n",
+            "    </>\n",
+            "  );\n",
+            "}\n",
+        );
+        let mut tree = PieceTree::new(source);
+        let mut hl = SyntaxHighlighter::for_path("Card.tsx", source).unwrap();
+        assert!(!hl.has_parse_error(), "TSX sample must parse cleanly");
+
+        let first = hl.prepare_window(&tree, 0..source.len()).highlight(&tree);
+        let second = hl.prepare_window(&tree, 0..source.len()).highlight(&tree);
+        assert!(Rc::ptr_eq(&first, &second));
+
+        let style_at = |needle: &str| {
+            resolved_style_at(&first, source, needle)
+                .unwrap_or_else(|| panic!("expected syntax style for TSX token {needle:?}"))
+        };
+
+        // TypeScript portions inside TSX
+        assert_eq!(style_at("// component"), style_for_capture("comment"));
+        assert_eq!(style_at("interface Props"), style_for_capture("keyword"));
+        assert_eq!(style_at("Props {"), style_for_capture("type"));
+        assert_eq!(style_at("string;"), style_for_capture("type.builtin"));
+        assert_eq!(style_at("Card({"), style_for_capture("function"));
+        assert_eq!(
+            style_at("label, active"),
+            style_for_capture("variable.parameter")
+        );
+        assert_eq!(
+            style_at("ev: MouseEvent"),
+            style_for_capture("variable.parameter")
+        );
+
+        // Fragment delimiters `<>` and `</>`
+        assert_eq!(style_at("<>\n"), style_for_capture("tag.delimiter"));
+        assert_eq!(
+            style_at(">\n      <div"),
+            style_for_capture("tag.delimiter")
+        );
+        assert_eq!(style_at("</>\n"), style_for_capture("tag.delimiter"));
+
+        // Intrinsic HTML tags, attributes, strings, and delimiters
+        assert_eq!(
+            style_at("<div className"),
+            style_for_capture("tag.delimiter")
+        );
+        assert_eq!(style_at("div className"), style_for_capture("tag"));
+        assert_eq!(style_at("className="), style_for_capture("tag.attribute"));
+        assert_eq!(style_at("\"card\""), style_for_capture("string"));
+        assert_eq!(style_at("data-active="), style_for_capture("tag.attribute"));
+        assert_eq!(
+            style_at("{active}"),
+            style_for_capture("punctuation.special")
+        );
+        assert_eq!(style_at("}>\n"), style_for_capture("punctuation.special"));
+        assert_eq!(style_at("input type"), style_for_capture("tag"));
+        assert_eq!(style_at("\"text\""), style_for_capture("string"));
+        assert_eq!(
+            style_at("/>\n      </div>"),
+            style_for_capture("tag.delimiter")
+        );
+        assert_eq!(style_at("</div>"), style_for_capture("tag.delimiter"));
+        assert_eq!(style_at("div>\n    </>"), style_for_capture("tag"));
+
+        // PascalCase React components and member-expression components
+        assert_eq!(
+            style_at("Button disabled"),
+            style_for_capture("constructor")
+        );
+        assert_eq!(
+            style_at("disabled onClick"),
+            style_for_capture("tag.attribute")
+        );
+        assert_eq!(
+            style_at("onClick={onClick}"),
+            style_for_capture("tag.attribute")
+        );
+        assert_eq!(
+            style_at("{label.toUpperCase()}"),
+            style_for_capture("punctuation.special")
+        );
+        assert_eq!(
+            style_at("toUpperCase()"),
+            style_for_capture("function.method")
+        );
+        assert_eq!(style_at("Button>\n"), style_for_capture("constructor"));
+        assert_eq!(style_at("Icons.Check"), style_for_capture("constructor"));
+        assert_eq!(style_at("Check size"), style_for_capture("constructor"));
+        assert_eq!(style_at("size={16}"), style_for_capture("tag.attribute"));
+        assert_eq!(style_at("16}"), style_for_capture("number"));
+
+        // Generic TSX component preserves type arguments while keeping component tag distinct
+        assert_eq!(style_at("List<Props>"), style_for_capture("constructor"));
+        assert_eq!(
+            style_at("<Props>"),
+            style_for_capture("punctuation.bracket")
+        );
+        assert_eq!(style_at("Props>"), style_for_capture("type"));
+
+        tree.insert("// top\n", 0);
+        hl.apply_edit(
+            &tree,
+            SyntaxEdit {
+                start_byte: 0,
+                old_end_byte: 0,
+                new_end_byte: 7,
+                start_position: Point::new(0, 0),
+                old_end_position: Point::new(0, 0),
+                new_end_position: Point::new(1, 0),
+            },
+        );
+        let after = hl.prepare_window(&tree, 0..tree.len()).highlight(&tree);
+        assert!(!Rc::ptr_eq(&first, &after));
+        assert!(!hl.has_parse_error());
+    }
+
+    #[test]
+    fn typescript_and_tsx_detect_comments_strings_templates_and_regexes() {
+        let ts_source = concat!(
+            "// line comment\n",
+            "/* block comment */\n",
+            "const a = \"double\";\n",
+            "const b = 'single';\n",
+            "const c = `template`;\n",
+            "const d = /pattern/g;\n",
+            "const code = 123;\n",
+        );
+        let tsx_source = concat!(
+            "// tsx comment\n",
+            "/* tsx block */\n",
+            "const a = \"double\";\n",
+            "const b = 'single';\n",
+            "const c = `template`;\n",
+            "const d = /pattern/g;\n",
+            "const view = <div className=\"box\">{a}</div>;\n",
+        );
+
+        for (path, source, code_needle) in [
+            ("demo.ts", ts_source, "code = 123"),
+            ("Demo.tsx", tsx_source, "div className"),
+        ] {
+            let text = ReadOnlyText::new(source);
+            let mut hl = SyntaxHighlighter::for_path(path, source).unwrap();
+            let probe_inside = |needle: &str| source.find(needle).unwrap() + 2;
+
+            assert!(
+                hl.is_in_comment_or_string(&text, probe_inside("// ")),
+                "{path}: line comment"
+            );
+            assert!(
+                hl.is_in_comment_or_string(&text, probe_inside("/* ")),
+                "{path}: block comment"
+            );
+            assert!(
+                hl.is_in_comment_or_string(&text, probe_inside("\"double\"")),
+                "{path}: double string"
+            );
+            assert!(
+                hl.is_in_comment_or_string(&text, probe_inside("'single'")),
+                "{path}: single string"
+            );
+            assert!(
+                hl.is_in_comment_or_string(&text, probe_inside("`template`")),
+                "{path}: template string"
+            );
+            assert!(
+                hl.is_in_comment_or_string(&text, probe_inside("/pattern/g")),
+                "{path}: regex literal"
+            );
+            assert!(
+                !hl.is_in_comment_or_string(&text, probe_inside(code_needle)),
+                "{path}: normal code must return false"
+            );
+        }
     }
 
     #[test]
