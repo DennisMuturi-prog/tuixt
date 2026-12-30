@@ -30,6 +30,12 @@ lto = "thin"
 codegen-units = 1
 strip = true
 
+
+
+[profile.mutants]
+inherits = "test"
+debug = "none"
+
 [profile.profiling]
 inherits = "release"
 debug = true

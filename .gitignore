@@ -6,3 +6,6 @@ perf.data
 .zed/
 .agents/
 skills-lock.json
+
+mutants.out
+mutants.out.old
