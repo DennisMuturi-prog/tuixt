@@ -52,6 +52,7 @@ use tabs::OpenMode;
 
 use crate::{
     buffer::Buffer,
+    clipboard::{Clipboard, SystemClipboard},
     fs::{RealFs, WorkspaceFs},
     git::{GitHead, detect_head},
     language::Language,
@@ -81,6 +82,18 @@ struct GitBranchCache {
     last_checked: Option<Instant>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum YankStyle {
+    Charwise,
+    Linewise,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct YankRecord {
+    text: String,
+    style: YankStyle,
+}
+
 #[inline]
 fn spaces(count: usize) -> Cow<'static, str> {
     if count <= SPACES_POOL.len() {
@@ -100,6 +113,8 @@ pub struct App {
     ui_event_rx: Receiver<UIEvent>,
     lsp: LspCoordinator,
     fs: Box<dyn WorkspaceFs>,
+    clipboard: Box<dyn Clipboard>,
+    last_yank: Option<YankRecord>,
     explorer: FileExplorer,
     git_branch: GitBranchCache,
     last_cursor_style: Option<SetCursorStyle>,
@@ -451,6 +466,8 @@ impl App {
             ui_event_rx,
             lsp: LspCoordinator::new(),
             fs: Box::new(RealFs),
+            clipboard: Box::new(SystemClipboard),
+            last_yank: None,
             explorer: FileExplorer::default(),
             git_branch: GitBranchCache::default(),
             last_cursor_style: None,
@@ -511,14 +528,16 @@ impl App {
         let terminal_height =
             u16::try_from(viewport_height.saturating_add(usize::from(EDITOR_CHROME_ROWS)))
                 .unwrap_or(u16::MAX);
-        Self::new(
+        let mut app = Self::new(
             initial_content,
             terminal_width,
             terminal_height,
             wrap,
             file_path,
             ui_event_rx,
-        )
+        );
+        app.set_clipboard(crate::clipboard::MemoryClipboard::new());
+        app
     }
 
     /// Creates a new [`App`] starting on the initial launcher screen.
@@ -540,6 +559,11 @@ impl App {
     pub fn set_fs(&mut self, fs: impl WorkspaceFs + 'static) {
         self.fs = Box::new(fs);
         self.refresh_git_branch();
+    }
+
+    /// Replaces the clipboard implementation used for yank and paste operations.
+    pub fn set_clipboard(&mut self, clipboard: impl Clipboard + 'static) {
+        self.clipboard = Box::new(clipboard);
     }
 
     /// Returns the currently detected Git `HEAD` for the active project, if any.

@@ -4,6 +4,7 @@
 
 pub mod app;
 pub mod buffer;
+pub mod clipboard;
 pub mod fs;
 pub mod git;
 pub mod language;

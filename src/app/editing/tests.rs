@@ -1561,3 +1561,201 @@ fn accepting_multiline_snippet_indents_continuation_lines_and_positions_cursor()
         expected.find("        \n").unwrap() + "        ".len()
     );
 }
+
+#[test]
+fn yank_and_delete_operations_write_to_system_clipboard() {
+    let clip = crate::clipboard::MemoryClipboard::new();
+    let mut app = test_app("alpha\nbeta\ngamma\ndelta\nepsilon\n");
+    app.set_clipboard(clip.clone());
+
+    // yy writes linewise yank to the system clipboard.
+    type_chars(&mut app, "yy");
+    assert_eq!(clip.contents().as_deref(), Some("alpha\n"));
+
+    // dd writes the deleted line to the system clipboard.
+    press(&mut app, KeyCode::Char('j'));
+    type_chars(&mut app, "dd");
+    assert_eq!(clip.contents().as_deref(), Some("beta\n"));
+
+    // Visual y writes selection to the system clipboard.
+    press(&mut app, KeyCode::Char('v'));
+    type_chars(&mut app, "2l");
+    press(&mut app, KeyCode::Char('y'));
+    assert_eq!(clip.contents().as_deref(), Some("gam"));
+
+    // Visual d writes deleted selection to the system clipboard.
+    press(&mut app, KeyCode::Char('0'));
+    press(&mut app, KeyCode::Char('v'));
+    press(&mut app, KeyCode::Char('l'));
+    press(&mut app, KeyCode::Char('d'));
+    assert_eq!(clip.contents().as_deref(), Some("ga"));
+
+    // Visual c writes changed selection to the system clipboard.
+    press(&mut app, KeyCode::Char('v'));
+    press(&mut app, KeyCode::Char('l'));
+    press(&mut app, KeyCode::Char('c'));
+    assert_eq!(clip.contents().as_deref(), Some("mm"));
+    press(&mut app, KeyCode::Esc);
+
+    // Visual Backspace writes deleted selection to the system clipboard.
+    press(&mut app, KeyCode::Char('j'));
+    press(&mut app, KeyCode::Char('0'));
+    press(&mut app, KeyCode::Char('v'));
+    press(&mut app, KeyCode::Char('l'));
+    press(&mut app, KeyCode::Backspace);
+    assert_eq!(clip.contents().as_deref(), Some("de"));
+
+    assert_eq!(
+        clip.write_history(),
+        vec!["alpha\n", "beta\n", "gam", "ga", "mm", "de"]
+    );
+}
+
+#[test]
+fn floating_pane_and_completion_docs_yank_write_to_system_clipboard() {
+    let clip = crate::clipboard::MemoryClipboard::new();
+    let mut app = test_app("fn main() {}\n");
+    app.set_clipboard(clip.clone());
+
+    // Hover popup visual yank writes to system clipboard.
+    app.active_document_mut().hover_popup = Some(FloatingPane::new_read_only(
+        "Hover",
+        crate::text::ReadOnlyText::new("hover_token\n"),
+        20,
+        3,
+        true,
+    ));
+    press(&mut app, KeyCode::Char('v'));
+    type_chars(&mut app, "4l");
+    press(&mut app, KeyCode::Char('y'));
+    assert_eq!(clip.contents().as_deref(), Some("hover"));
+    press(&mut app, KeyCode::Esc);
+
+    // Completion docs visual yank writes to system clipboard.
+    app.active_document_mut().mode = Mode::Insert;
+    app.active_document_mut()
+        .completion
+        .open_configured_for_test(
+            vec![CompletionItem {
+                label: "demo".to_string(),
+                documentation: Some(Documentation::String("doc_sample\n".to_string())),
+                ..Default::default()
+            }],
+            0,
+            false,
+            false,
+            FloatingPane::new_read_only(
+                "Docs",
+                crate::text::ReadOnlyText::new("doc_sample\n"),
+                20,
+                3,
+                true,
+            ),
+        );
+    press(&mut app, KeyCode::F(2));
+    press(&mut app, KeyCode::Char('G'));
+    press(&mut app, KeyCode::Char('v'));
+    type_chars(&mut app, "2l");
+    press(&mut app, KeyCode::Char('y'));
+    assert_eq!(clip.contents().as_deref(), Some("doc"));
+}
+
+#[test]
+fn normal_paste_reads_external_clipboard_and_preserves_editor_yank_style() {
+    let clip = crate::clipboard::MemoryClipboard::new();
+    let mut app = test_app("abc\ndef\n");
+    app.set_clipboard(clip.clone());
+
+    // External charwise text (no trailing newline) inserts after cursor.
+    clip.set_contents("XYZ");
+    press(&mut app, KeyCode::Char('p'));
+    assert_eq!(buffer_text(&app), "aXYZbc\ndef\n");
+
+    // External CRLF text ending with newline normalizes and pastes linewise.
+    clip.set_contents("inserted\r\n");
+    press(&mut app, KeyCode::Char('p'));
+    assert_eq!(buffer_text(&app), "aXYZbc\ninserted\ndef\n");
+
+    // Charwise visual yank that ends with a newline stays charwise on paste.
+    let mut char_nl = test_app("hi\n\nxy");
+    let clip2 = crate::clipboard::MemoryClipboard::new();
+    char_nl.set_clipboard(clip2.clone());
+    press(&mut char_nl, KeyCode::Char('v'));
+    press(&mut char_nl, KeyCode::Char('j'));
+    press(&mut char_nl, KeyCode::Char('y'));
+    assert_eq!(clip2.contents().as_deref(), Some("hi\n\n"));
+    press(&mut char_nl, KeyCode::Char('j'));
+    press(&mut char_nl, KeyCode::Char('p'));
+    assert_eq!(buffer_text(&char_nl), "hi\n\nxhi\n\ny");
+}
+
+#[test]
+fn clipboard_failure_falls_back_to_internal_yank_and_warns_user() {
+    let clip = crate::clipboard::MemoryClipboard::new();
+    clip.fail_writes("no display");
+    clip.fail_reads("no display");
+
+    let mut app = test_app("first\nsecond\n");
+    app.set_clipboard(clip);
+
+    // Failed clipboard write warns but still populates the internal yank buffer.
+    type_chars(&mut app, "yy");
+    assert_eq!(app.active_document().yank_buffer, "first\n");
+    assert!(matches!(
+        app.active_document().lsp_status_message,
+        Some((ref msg, MessageType::Warning)) if msg.contains("Clipboard unavailable")
+    ));
+
+    // Failed clipboard read still pastes cleanly from the internal yank buffer.
+    press(&mut app, KeyCode::Char('p'));
+    assert_eq!(buffer_text(&app), "first\nfirst\nsecond\n");
+
+    // Failed clipboard read with no internal yank surfaces a warning.
+    let failing_empty = crate::clipboard::MemoryClipboard::new();
+    failing_empty.fail_reads("no display");
+    let mut empty_app = test_app("only\n");
+    empty_app.set_clipboard(failing_empty);
+    press(&mut empty_app, KeyCode::Char('p'));
+    assert_eq!(buffer_text(&empty_app), "only\n");
+    assert!(matches!(
+        empty_app.active_document().lsp_status_message,
+        Some((ref msg, MessageType::Warning)) if msg.contains("Clipboard unavailable")
+    ));
+}
+
+#[test]
+fn yank_in_one_tab_pastes_linewise_in_another_tab() {
+    let mem = crate::fs::MemoryFs::with_cwd("/ws");
+    mem.add_file("/ws/a.txt", "from_a\nother\n");
+    mem.add_file("/ws/b.txt", "in_b\n");
+    let clip = crate::clipboard::MemoryClipboard::new();
+
+    let (_tx, rx) = mpsc::channel();
+    let mut app = App::with_viewport(
+        "from_a\nother\n",
+        80,
+        24,
+        false,
+        "/ws/a.txt".to_string(),
+        rx,
+    );
+    app.set_fs(mem);
+    app.set_clipboard(clip.clone());
+    app.active_document_mut().compute_line_starts_with_no_wrap();
+
+    app.open_file_in_tab("/ws/b.txt", OpenMode::ExistingOnly)
+        .expect("open second tab");
+    app.switch_tab(0);
+
+    type_chars(&mut app, "yy");
+    assert_eq!(clip.contents().as_deref(), Some("from_a\n"));
+
+    app.switch_tab(1);
+    press(&mut app, KeyCode::Char('p'));
+    assert_eq!(buffer_text(&app), "in_b\nfrom_a\n");
+
+    // Even if clipboard reads fail (e.g. write-only OSC 52), cross-tab paste falls back to last_yank.
+    clip.fail_reads("write-only");
+    press(&mut app, KeyCode::Char('p'));
+    assert_eq!(buffer_text(&app), "in_b\nfrom_a\nfrom_a\n");
+}

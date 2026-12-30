@@ -111,6 +111,23 @@ impl App {
         line_start..line_end
     }
 
+    fn record_yank(&mut self, text: String, style: YankStyle) {
+        let is_linewise = style == YankStyle::Linewise;
+        if let Err(err) = self.clipboard.write_text(&text) {
+            self.set_lsp_status(
+                format!("Clipboard unavailable: {err}"),
+                MessageType::Warning,
+            );
+        }
+        self.last_yank = Some(YankRecord {
+            text: text.clone(),
+            style,
+        });
+        let doc = self.active_document_mut();
+        doc.yank_buffer = text;
+        doc.yank_is_linewise = is_linewise;
+    }
+
     fn yank_line_range(&mut self, range: Range<usize>) {
         let len = range.end.saturating_sub(range.start);
         let mut yanked = String::with_capacity(len.saturating_add(1));
@@ -122,9 +139,7 @@ impl App {
         if !yanked.ends_with('\n') {
             yanked.push('\n');
         }
-        let doc = self.active_document_mut();
-        doc.yank_buffer = yanked;
-        doc.yank_is_linewise = true;
+        self.record_yank(yanked, YankStyle::Linewise);
     }
 
     pub(super) fn yank_current_line(&mut self) {
@@ -167,46 +182,119 @@ impl App {
         viewport.clamp_normal_cursor(tree);
     }
 
+    fn resolve_clipboard_paste(&self, raw: String) -> Option<(String, YankStyle)> {
+        if raw.is_empty() {
+            return None;
+        }
+        if let Some(last) = &self.last_yank
+            && raw == last.text
+        {
+            return Some((raw, last.style));
+        }
+        let doc = self.active_document();
+        if raw == doc.yank_buffer {
+            let style = if doc.yank_is_linewise {
+                YankStyle::Linewise
+            } else {
+                YankStyle::Charwise
+            };
+            return Some((raw, style));
+        }
+        let normalized = normalize_pasted_multiline(&raw);
+        if normalized.is_empty() {
+            return None;
+        }
+        if let Some(last) = &self.last_yank
+            && normalized == last.text
+        {
+            return Some((normalized, last.style));
+        }
+        let style = if normalized.ends_with('\n') {
+            YankStyle::Linewise
+        } else {
+            YankStyle::Charwise
+        };
+        Some((normalized, style))
+    }
+
+    fn insert_pasted_text(&mut self, yanked: &str, style: YankStyle) {
+        match style {
+            YankStyle::Linewise => {
+                let line_range = self.current_line_byte_range();
+                let line_no = self.active_document().current_hard_line();
+                let total_lines = self.active_document().tree().get_line_feed_count() + 1;
+                let target_cursor = if line_no + 1 < total_lines {
+                    self.insert(line_range.end, yanked);
+                    line_range.end
+                } else {
+                    let payload = format!("\n{}", yanked.trim_end_matches('\n'));
+                    self.insert(line_range.end, &payload);
+                    line_range.end.saturating_add(1)
+                };
+                let target_cursor = target_cursor.min(self.active_document().tree().get_tree_len());
+                self.jump_to_byte_offset(target_cursor);
+            }
+            YankStyle::Charwise => {
+                let cursor = self.active_viewport().cursor_index();
+                let at_line_ending = self
+                    .active_document()
+                    .tree()
+                    .get_bytes_starting_at(cursor)
+                    .first()
+                    .is_some_and(|&b| b == b'\n' || b == b'\r');
+                let insert_offset = if at_line_ending {
+                    cursor
+                } else {
+                    let doc = self.active_document();
+                    doc.viewport
+                        .grapheme_at_cursor_metrics(doc.tree())
+                        .map(|(len, _)| cursor.saturating_add(len).min(doc.tree().get_tree_len()))
+                        .unwrap_or(cursor)
+                };
+                self.insert(insert_offset, yanked);
+                self.fix_normal_cursor_after_mutation();
+            }
+        }
+    }
+
     pub(super) fn paste_yank(&mut self) {
-        if self.active_document().yank_buffer.is_empty() {
+        let read_err = match self.clipboard.read_text() {
+            Ok(Some(raw)) => {
+                if let Some((yanked, style)) = self.resolve_clipboard_paste(raw) {
+                    self.insert_pasted_text(&yanked, style);
+                    return;
+                }
+                None
+            }
+            Ok(None) => None,
+            Err(err) => Some(err),
+        };
+
+        if !self.active_document().yank_buffer.is_empty() {
+            let yanked = std::mem::take(&mut self.active_document_mut().yank_buffer);
+            let style = if self.active_document().yank_is_linewise {
+                YankStyle::Linewise
+            } else {
+                YankStyle::Charwise
+            };
+            self.insert_pasted_text(&yanked, style);
+            self.active_document_mut().yank_buffer = yanked;
             return;
         }
-        let yanked = std::mem::take(&mut self.active_document_mut().yank_buffer);
-        if self.active_document().yank_is_linewise {
-            let line_range = self.current_line_byte_range();
-            let line_no = self.active_document().current_hard_line();
-            let total_lines = self.active_document().tree().get_line_feed_count() + 1;
-            let target_cursor = if line_no + 1 < total_lines {
-                self.insert(line_range.end, &yanked);
-                line_range.end
-            } else {
-                let payload = format!("\n{}", yanked.trim_end_matches('\n'));
-                self.insert(line_range.end, &payload);
-                line_range.end.saturating_add(1)
-            };
-            self.active_document_mut().yank_buffer = yanked;
-            let target_cursor = target_cursor.min(self.active_document().tree().get_tree_len());
-            self.jump_to_byte_offset(target_cursor);
-        } else {
-            let cursor = self.active_viewport().cursor_index();
-            let at_line_ending = self
-                .active_document()
-                .tree()
-                .get_bytes_starting_at(cursor)
-                .first()
-                .is_some_and(|&b| b == b'\n' || b == b'\r');
-            let insert_offset = if at_line_ending {
-                cursor
-            } else {
-                let doc = self.active_document();
-                doc.viewport
-                    .grapheme_at_cursor_metrics(doc.tree())
-                    .map(|(len, _)| cursor.saturating_add(len).min(doc.tree().get_tree_len()))
-                    .unwrap_or(cursor)
-            };
-            self.insert(insert_offset, &yanked);
-            self.active_document_mut().yank_buffer = yanked;
-            self.fix_normal_cursor_after_mutation();
+
+        if let Some(last) = self.last_yank.take() {
+            if !last.text.is_empty() {
+                self.insert_pasted_text(&last.text, last.style);
+            }
+            self.last_yank = Some(last);
+            return;
+        }
+
+        if let Some(err) = read_err {
+            self.set_lsp_status(
+                format!("Clipboard unavailable: {err}"),
+                MessageType::Warning,
+            );
         }
     }
 
@@ -551,8 +639,7 @@ impl App {
                 FloatingPaneKind::Hover => self.active_document_mut().hover_popup = None,
             },
             PaneKeyOutcome::Yank(text) => {
-                self.active_document_mut().yank_buffer = text;
-                self.active_document_mut().yank_is_linewise = false;
+                self.record_yank(text, YankStyle::Charwise);
             }
             PaneKeyOutcome::Handled | PaneKeyOutcome::Unhandled => {}
         }
@@ -607,8 +694,7 @@ impl App {
         self.active_document()
             .tree()
             .get_sub_text(&mut yanked, range.start, range.len());
-        self.active_document_mut().yank_buffer = yanked;
-        self.active_document_mut().yank_is_linewise = false;
+        self.record_yank(yanked, YankStyle::Charwise);
         Some(range)
     }
 
@@ -1013,8 +1099,7 @@ impl App {
             CompletionDocsKeyOutcome::Handled => {}
             CompletionDocsKeyOutcome::Accept => self.accept_selected_completion(),
             CompletionDocsKeyOutcome::Yank(text) => {
-                self.active_document_mut().yank_buffer = text;
-                self.active_document_mut().yank_is_linewise = false;
+                self.record_yank(text, YankStyle::Charwise);
             }
             CompletionDocsKeyOutcome::FallbackToInsert(key) => self.handle_insert_mode_key(key),
         }
