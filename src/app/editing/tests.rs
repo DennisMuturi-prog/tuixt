@@ -1759,3 +1759,78 @@ fn yank_in_one_tab_pastes_linewise_in_another_tab() {
     press(&mut app, KeyCode::Char('p'));
     assert_eq!(buffer_text(&app), "in_b\nfrom_a\nfrom_a\n");
 }
+
+#[test]
+fn visual_paste_replaces_selection_from_system_clipboard_without_clobbering_it() {
+    let clip = crate::clipboard::MemoryClipboard::new();
+    let mut app = test_app("hello world and earth!\n");
+    app.set_clipboard(clip.clone());
+    clip.set_contents("Mars");
+
+    // Highlight "world" forward and press `p`.
+    press(&mut app, KeyCode::Char('w'));
+    press(&mut app, KeyCode::Char('v'));
+    press(&mut app, KeyCode::Char('e'));
+    press(&mut app, KeyCode::Char('p'));
+    assert!(matches!(app.active_document().mode, Mode::Normal));
+    assert_eq!(app.active_viewport().visual_anchor(), None);
+    assert_eq!(buffer_text(&app), "hello Mars and earth!\n");
+    assert_eq!(
+        clip.contents().as_deref(),
+        Some("Mars"),
+        "visual paste must not clobber the system clipboard"
+    );
+
+    // Highlight "earth" in reverse and press `P` to reuse the same clipboard content.
+    press(&mut app, KeyCode::Char('$'));
+    press(&mut app, KeyCode::Char('h'));
+    press(&mut app, KeyCode::Char('v'));
+    press(&mut app, KeyCode::Char('b'));
+    press(&mut app, KeyCode::Char('P'));
+    assert!(matches!(app.active_document().mode, Mode::Normal));
+    assert_eq!(buffer_text(&app), "hello Mars and Mars!\n");
+
+    // Single undo reverts the visual paste atomically.
+    press(&mut app, KeyCode::Char('u'));
+    assert_eq!(buffer_text(&app), "hello Mars and earth!\n");
+
+    // External CRLF multiline clipboard content normalizes cleanly when replacing a selection.
+    clip.set_contents("alpha\r\nbeta");
+    press(&mut app, KeyCode::Char('0'));
+    press(&mut app, KeyCode::Char('v'));
+    press(&mut app, KeyCode::Char('e'));
+    press(&mut app, KeyCode::Char('p'));
+    assert_eq!(buffer_text(&app), "alpha\nbeta Mars and earth!\n");
+}
+
+#[test]
+fn visual_paste_handles_clipboard_failure_and_empty_clipboard_gracefully() {
+    let clip = crate::clipboard::MemoryClipboard::new();
+    clip.fail_reads("no display");
+
+    // When clipboard fails and there is no internal yank, selection is preserved and warning shown.
+    let mut app = test_app("keep me\n");
+    app.set_clipboard(clip);
+    press(&mut app, KeyCode::Char('v'));
+    press(&mut app, KeyCode::Char('e'));
+    press(&mut app, KeyCode::Char('p'));
+    assert_eq!(buffer_text(&app), "keep me\n");
+    assert!(matches!(app.active_document().mode, Mode::Visual));
+    assert!(matches!(
+        app.active_document().lsp_status_message,
+        Some((ref msg, MessageType::Warning)) if msg.contains("Clipboard unavailable")
+    ));
+
+    // When an internal yank exists, visual paste falls back to it cleanly.
+    press(&mut app, KeyCode::Esc);
+    press(&mut app, KeyCode::Char('0'));
+    press(&mut app, KeyCode::Char('v'));
+    press(&mut app, KeyCode::Char('e'));
+    press(&mut app, KeyCode::Char('y'));
+    press(&mut app, KeyCode::Char('w'));
+    press(&mut app, KeyCode::Char('v'));
+    press(&mut app, KeyCode::Char('e'));
+    press(&mut app, KeyCode::Char('p'));
+    assert_eq!(buffer_text(&app), "keep keep\n");
+    assert!(matches!(app.active_document().mode, Mode::Normal));
+}

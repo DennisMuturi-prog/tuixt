@@ -748,6 +748,17 @@ impl App {
                     self.close_completion();
                     self.insert(self.active_viewport().cursor_index(), &normalized);
                 }
+                FocusTarget::Editor
+                    if self
+                        .editor()
+                        .is_some_and(|ws| matches!(ws.active().mode, Mode::Visual)) =>
+                {
+                    let normalized = normalize_pasted_multiline(&pasted_string);
+                    if normalized.is_empty() {
+                        return Ok(EventRedrawKind::None);
+                    }
+                    self.replace_visual_selection_with_paste(&normalized);
+                }
                 FocusTarget::HelpPopup => {
                     let changed = self
                         .active_document_mut()
@@ -1437,6 +1448,30 @@ mod event_routing_tests {
             .unwrap();
         assert_eq!(init_app.init_screen().unwrap().input(), "/tmp/hello.rs");
         assert!(init_app.init_screen().unwrap().error().is_none());
+        // 5. Visual mode bracketed paste replaces the highlighted selection and exits to Normal
+        let mut visual_app = test_editor_app("hello world!\n", "visual_paste.rs");
+        visual_app.set_fs(crate::fs::MemoryFs::new());
+        visual_app.handle_key_event(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE));
+        visual_app.handle_key_event(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE));
+        visual_app.handle_key_event(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE));
+        assert!(matches!(visual_app.active_document().mode, Mode::Visual));
+        let redraw = visual_app
+            .process_ui_event(UIEvent::PasteEvent("line1\r\nline2".to_string()))
+            .unwrap();
+        assert_eq!(redraw, EventRedrawKind::Immediate);
+        assert!(matches!(visual_app.active_document().mode, Mode::Normal));
+        assert_eq!(visual_app.active_viewport().visual_anchor(), None);
+        buf.clear();
+        visual_app.active_document().tree().get_text(&mut buf);
+        assert_eq!(buf, "hello line1\nline2!\n");
+
+        // Empty bracketed paste in Visual mode is a no-op and preserves selection.
+        visual_app.handle_key_event(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE));
+        let empty_redraw = visual_app
+            .process_ui_event(UIEvent::PasteEvent(String::new()))
+            .unwrap();
+        assert_eq!(empty_redraw, EventRedrawKind::None);
+        assert!(matches!(visual_app.active_document().mode, Mode::Visual));
     }
 
     #[test]

@@ -257,11 +257,14 @@ impl App {
         }
     }
 
-    pub(super) fn paste_yank(&mut self) {
+    /// Resolves the next paste payload (preferring the system clipboard, then
+    /// the active document's yank buffer, then the workspace's `last_yank`) and
+    /// passes it to `apply`.
+    fn with_paste_payload(&mut self, apply: impl FnOnce(&mut Self, &str, YankStyle)) {
         let read_err = match self.clipboard.read_text() {
             Ok(Some(raw)) => {
                 if let Some((yanked, style)) = self.resolve_clipboard_paste(raw) {
-                    self.insert_pasted_text(&yanked, style);
+                    apply(self, &yanked, style);
                     return;
                 }
                 None
@@ -277,14 +280,14 @@ impl App {
             } else {
                 YankStyle::Charwise
             };
-            self.insert_pasted_text(&yanked, style);
+            apply(self, &yanked, style);
             self.active_document_mut().yank_buffer = yanked;
             return;
         }
 
         if let Some(last) = self.last_yank.take() {
             if !last.text.is_empty() {
-                self.insert_pasted_text(&last.text, last.style);
+                apply(self, &last.text, last.style);
             }
             self.last_yank = Some(last);
             return;
@@ -296,6 +299,37 @@ impl App {
                 MessageType::Warning,
             );
         }
+    }
+
+    pub(super) fn paste_yank(&mut self) {
+        self.with_paste_payload(Self::insert_pasted_text);
+    }
+
+    pub(super) fn replace_visual_selection_with_paste(&mut self, replacement: &str) {
+        let range = self.visual_selection_range().unwrap_or_else(|| {
+            let cursor = self.active_viewport().cursor_index();
+            cursor..cursor
+        });
+        let end_offset = replacement.len();
+        self.apply_byte_edits(
+            vec![ByteEdit {
+                start: range.start,
+                end: range.end,
+                new_text: replacement.to_string(),
+            }],
+            CursorPlacement::EditOffset {
+                edit_index: 0,
+                byte_offset: end_offset,
+            },
+        );
+        self.fix_normal_cursor_after_mutation();
+        self.exit_visual_mode();
+    }
+
+    pub(super) fn paste_over_visual_selection(&mut self) {
+        self.with_paste_payload(|app, yanked, _style| {
+            app.replace_visual_selection_with_paste(yanked);
+        });
     }
 
     pub(super) fn current_jump_entry(&self) -> JumpEntry {
@@ -1045,6 +1079,9 @@ impl App {
                         self.fix_normal_cursor_after_mutation();
                     }
                     self.exit_visual_mode();
+                }
+                KeyCode::Char('p' | 'P') => {
+                    self.paste_over_visual_selection();
                 }
                 KeyCode::Char('o') => {
                     self.swap_visual_selection_ends();

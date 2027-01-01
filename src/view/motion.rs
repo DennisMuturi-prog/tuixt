@@ -1372,7 +1372,10 @@ delta
             20,
             6,
             false,
-            &[(Motion::DocumentStart(Some(10)), 1), (Motion::HalfPageUp, 1)],
+            &[
+                (Motion::DocumentStart(Some(10)), 1),
+                (Motion::HalfPageUp, 1),
+            ],
         );
         assert_eq!(view.cursor.index, text.line_start(6));
 
@@ -1392,7 +1395,10 @@ delta
         let layout = LineLayout::compute(&zw, 20, false);
         assert_eq!(index_at_col(&zw, &layout.lines[1], 0), zw.line_start(1));
         assert_eq!(index_at_col(&zw, &layout.lines[2], 1), zw.line_start(2) + 1);
-        assert_eq!(index_at_col(&zw, &layout.lines[3], 10), zw.line_start(3) + 1);
+        assert_eq!(
+            index_at_col(&zw, &layout.lines[3], 10),
+            zw.line_start(3) + 1
+        );
     }
 
     #[test]
@@ -1499,22 +1505,46 @@ delta
         // WordBackward combining-mark edge cases (after space and mid-word).
         let standalone_mark = ReadOnlyText::new("x \u{0301} abc");
         assert_eq!(
-            compute_word_motion(&standalone_mark, "x \u{0301} ".len(), false, WordDirection::Backward, 1),
+            compute_word_motion(
+                &standalone_mark,
+                "x \u{0301} ".len(),
+                false,
+                WordDirection::Backward,
+                1
+            ),
             "x ".len()
         );
         let mark_before_word = ReadOnlyText::new("x \u{0301}a z");
         assert_eq!(
-            compute_word_motion(&mark_before_word, "x \u{0301}a ".len(), false, WordDirection::Backward, 1),
+            compute_word_motion(
+                &mark_before_word,
+                "x \u{0301}a ".len(),
+                false,
+                WordDirection::Backward,
+                1
+            ),
             "x \u{0301}".len()
         );
         let mark_before_punct = ReadOnlyText::new("x \u{0301}! z");
         assert_eq!(
-            compute_word_motion(&mark_before_punct, "x \u{0301}! ".len(), false, WordDirection::Backward, 1),
+            compute_word_motion(
+                &mark_before_punct,
+                "x \u{0301}! ".len(),
+                false,
+                WordDirection::Backward,
+                1
+            ),
             "x ".len()
         );
         let mid_word_mark = ReadOnlyText::new("xx a\u{0301}bc");
         assert_eq!(
-            compute_word_motion(&mid_word_mark, "xx a\u{0301}b".len(), false, WordDirection::Backward, 1),
+            compute_word_motion(
+                &mid_word_mark,
+                "xx a\u{0301}b".len(),
+                false,
+                WordDirection::Backward,
+                1
+            ),
             "xx ".len()
         );
 

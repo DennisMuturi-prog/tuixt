@@ -554,6 +554,13 @@ impl App {
         }
         self.refresh_git_branch_if_stale(Instant::now());
         if matches!(self.screen, AppScreen::Init(_)) {
+            if self.explorer.open {
+                let explorer_width = explorer_width_for(area.width, INIT_MIN_CONTENT_WIDTH);
+                if explorer_width > 0 {
+                    let exp_rect = Rect::new(area.x, area.y, explorer_width, area.height);
+                    self.explorer.prepare_frame(exp_rect);
+                }
+            }
             let plan = match &self.screen {
                 AppScreen::Init(init) => FramePlan::Init(init),
                 AppScreen::Editor(_) => FramePlan::TooSmall,
@@ -570,6 +577,9 @@ impl App {
         let decorations = self.editor_decoration_layers_mut();
 
         let layout = self.editor_layout(area);
+        if let Some(exp_area) = layout.explorer {
+            self.explorer.prepare_frame(exp_area);
+        }
         if let Some(ref mut pane) = self.active_document_mut().hover_popup {
             let rect =
                 Self::floating_pane_rect(area, pane, HOVER_MAX_INNER_WIDTH, HOVER_MAX_HEIGHT);
@@ -1036,7 +1046,7 @@ impl App {
                 Mode::Insert => ("(Esc) normal / (Ctrl+Space) complete", theme::GREEN),
                 Mode::Exiting => ("(y) save & quit / (n/q) quit", theme::RED),
                 Mode::Visual => self.active_document().input.pending_hint().unwrap_or((
-                    "(d) delete / (y) yank / (c) change / (<Space>l) lsp / (Esc) normal",
+                    "(d) delete / (y) yank / (p) paste / (c) change / (<Space>l) lsp / (Esc) normal",
                     theme::PURPLE,
                 )),
             },

@@ -61,9 +61,53 @@ pub(super) struct FileExplorer {
     pub(super) root: PathBuf,
     pub(super) rows: Vec<ExplorerRow>,
     selected: usize,
+    scroll_offset: usize,
     expanded: HashSet<PathBuf>,
     error: Option<String>,
     leader: LeaderToggle,
+}
+
+fn explorer_rects(area: Rect) -> Option<(Rect, Rect)> {
+    if area.width < 6 || area.height < 4 {
+        return None;
+    }
+    let card = Rect::new(
+        area.x + 1,
+        area.y + 1,
+        area.width.saturating_sub(2),
+        area.height.saturating_sub(2),
+    );
+    if card.width < 4 || card.height < 3 {
+        return None;
+    }
+    let inner = Rect::new(
+        card.x + 1,
+        card.y + 1,
+        card.width.saturating_sub(2),
+        card.height.saturating_sub(2),
+    );
+    if inner.width == 0 || inner.height == 0 {
+        return None;
+    }
+    Some((card, inner))
+}
+
+fn clamped_scroll_offset(
+    selected: usize,
+    scroll_offset: usize,
+    row_count: usize,
+    list_height: usize,
+) -> usize {
+    if list_height == 0 || row_count == 0 {
+        return 0;
+    }
+    let mut start = scroll_offset;
+    if selected < start {
+        start = selected;
+    } else if selected >= start.saturating_add(list_height) {
+        start = selected.saturating_sub(list_height - 1);
+    }
+    start.min(row_count.saturating_sub(list_height))
 }
 
 struct ExplorerScan {
@@ -167,6 +211,8 @@ impl FileExplorer {
         if self.root.as_os_str().is_empty() || !fs.is_dir(&self.root) {
             self.root = fs.current_dir().unwrap_or_else(|_| PathBuf::from("."));
             self.expanded.clear();
+            self.selected = 0;
+            self.scroll_offset = 0;
         }
         self.open = true;
         self.leader.clear();
@@ -182,6 +228,8 @@ impl FileExplorer {
     pub(super) fn reset(&mut self) {
         self.close();
         self.rows.clear();
+        self.selected = 0;
+        self.scroll_offset = 0;
     }
 
     pub(super) fn set_error(&mut self, msg: String) {
@@ -212,6 +260,7 @@ impl FileExplorer {
         }
         if self.rows.is_empty() {
             self.selected = 0;
+            self.scroll_offset = 0;
         } else {
             self.selected = self.selected.min(self.rows.len() - 1);
         }
@@ -225,8 +274,8 @@ impl FileExplorer {
             return;
         }
         self.selected = match direction {
-            ExplorerMove::Next => (self.selected + 1) % len,
-            ExplorerMove::Prev => (self.selected + len - 1) % len,
+            ExplorerMove::Next => self.selected.saturating_add(1).min(len - 1),
+            ExplorerMove::Prev => self.selected.saturating_sub(1),
         };
     }
 
@@ -327,21 +376,32 @@ impl FileExplorer {
         }
     }
 
+    fn list_height_for(&self, inner: Rect) -> u16 {
+        if self.error.is_some() {
+            inner.height.saturating_sub(1)
+        } else {
+            inner.height
+        }
+    }
+
+    pub(super) fn prepare_frame(&mut self, area: Rect) {
+        let Some((_, inner)) = explorer_rects(area) else {
+            return;
+        };
+        let list_height = usize::from(self.list_height_for(inner));
+        self.scroll_offset = clamped_scroll_offset(
+            self.selected,
+            self.scroll_offset,
+            self.rows.len(),
+            list_height,
+        );
+    }
+
     pub(super) fn draw(&self, frame: &mut Frame, area: Rect) {
         frame.render_widget(Block::default().style(Style::default().bg(theme::BG)), area);
-        if area.width < 6 || area.height < 4 {
+        let Some((card, inner)) = explorer_rects(area) else {
             return;
-        }
-
-        let card = Rect::new(
-            area.x + 1,
-            area.y + 1,
-            area.width.saturating_sub(2),
-            area.height.saturating_sub(2),
-        );
-        if card.width < 4 || card.height < 3 {
-            return;
-        }
+        };
 
         let root_name = self
             .root
@@ -378,31 +438,12 @@ impl FileExplorer {
             .style(Style::default().bg(theme::SURFACE));
         frame.render_widget(block, card);
 
-        let inner = Rect::new(
-            card.x + 1,
-            card.y + 1,
-            card.width.saturating_sub(2),
-            card.height.saturating_sub(2),
-        );
-        if inner.width == 0 || inner.height == 0 {
-            return;
-        }
         let inner_width = usize::from(inner.width);
-        let has_error = self.error.is_some();
-        let list_height_u16 = if has_error {
-            inner.height.saturating_sub(1)
-        } else {
-            inner.height
-        };
+        let list_height_u16 = self.list_height_for(inner);
         let list_height = usize::from(list_height_u16);
         let selected = self.selected;
-        let start = if list_height == 0 || self.rows.is_empty() {
-            0
-        } else if selected >= list_height {
-            selected + 1 - list_height
-        } else {
-            0
-        };
+        let start =
+            clamped_scroll_offset(selected, self.scroll_offset, self.rows.len(), list_height);
 
         if list_height > 0 {
             let mut lines: Vec<Line> = Vec::with_capacity(list_height);
@@ -972,6 +1013,247 @@ mod tests {
         assert_eq!(
             app.explorer.error.as_deref(),
             Some("Open failed: path contains invalid UTF-8")
+        );
+    }
+
+    fn selected_visual_row(buf: &ratatui::buffer::Buffer, inner: Rect) -> Option<(usize, String)> {
+        (0..inner.height).find_map(|offset| {
+            let text = buffer_row_text(buf, inner.y + offset, inner.x, inner.width);
+            text.starts_with("▌ ")
+                .then_some((usize::from(offset), text))
+        })
+    }
+
+    #[test]
+    fn moving_up_at_top_and_down_at_bottom_does_not_teleport_cursor() {
+        let mem = MemoryFs::with_cwd("/ws");
+        for i in 0..14 {
+            mem.add_file(format!("/ws/file_{i:02}.txt"), "x\n");
+        }
+
+        let (_tx, rx) = mpsc::channel();
+        let mut app = App::new_init(60, 11, rx);
+        app.set_fs(mem);
+        app.explorer.root = PathBuf::from("/ws");
+        app.open_file_explorer();
+
+        // Init screen explorer at height 11 -> card height 9 -> inner height 7 (y=2..9, x=2..).
+        let explorer_width =
+            crate::app::layout::explorer_width_for(60, crate::app::layout::INIT_MIN_CONTENT_WIDTH);
+        let inner = Rect::new(2, 2, explorer_width - 4, 7);
+
+        // At top (file_00.txt), moving up must stay on the first visible line instead of
+        // teleporting to the last visible line.
+        app.handle_explorer_key(key(KeyCode::Up));
+        let buf = app.render_to_buffer();
+        let (vis_row, text) = selected_visual_row(&buf, inner).expect("selected row visible");
+        assert_eq!(
+            vis_row, 0,
+            "up at top must stay on first visible row: {text:?}"
+        );
+        assert!(
+            text.contains("file_00.txt"),
+            "expected file_00.txt, got {text:?}"
+        );
+
+        app.handle_explorer_key(key(KeyCode::Char('k')));
+        let buf = app.render_to_buffer();
+        let (vis_row, text) = selected_visual_row(&buf, inner).expect("selected row visible");
+        assert_eq!(
+            vis_row, 0,
+            "k at top must stay on first visible row: {text:?}"
+        );
+        assert!(
+            text.contains("file_00.txt"),
+            "expected file_00.txt, got {text:?}"
+        );
+
+        // Inverse: jump to bottom (file_13.txt); moving down must stay on the last visible line
+        // instead of teleporting to the first visible line.
+        app.handle_explorer_key(key(KeyCode::Char('G')));
+        let _ = app.render_to_buffer();
+        app.handle_explorer_key(key(KeyCode::Down));
+        let buf = app.render_to_buffer();
+        let (vis_row, text) = selected_visual_row(&buf, inner).expect("selected row visible");
+        assert_eq!(
+            vis_row, 6,
+            "down at bottom must stay on last visible row: {text:?}"
+        );
+        assert!(
+            text.contains("file_13.txt"),
+            "expected file_13.txt, got {text:?}"
+        );
+
+        app.handle_explorer_key(key(KeyCode::Char('j')));
+        let buf = app.render_to_buffer();
+        let (vis_row, text) = selected_visual_row(&buf, inner).expect("selected row visible");
+        assert_eq!(
+            vis_row, 6,
+            "j at bottom must stay on last visible row: {text:?}"
+        );
+        assert!(
+            text.contains("file_13.txt"),
+            "expected file_13.txt, got {text:?}"
+        );
+    }
+
+    #[test]
+    fn scrolling_up_and_down_moves_cursor_within_visible_page_before_scrolling() {
+        let mem = MemoryFs::with_cwd("/ws");
+        for i in 0..14 {
+            mem.add_file(format!("/ws/file_{i:02}.txt"), "x\n");
+        }
+
+        let (_tx, rx) = mpsc::channel();
+        let mut app = App::new_init(60, 11, rx);
+        app.set_fs(mem);
+        app.explorer.root = PathBuf::from("/ws");
+        app.open_file_explorer();
+
+        let explorer_width =
+            crate::app::layout::explorer_width_for(60, crate::app::layout::INIT_MIN_CONTENT_WIDTH);
+        let inner = Rect::new(2, 2, explorer_width - 4, 7);
+
+        // Jump to bottom: visible page is file_07..=file_13, cursor on row 6 (file_13).
+        app.handle_explorer_key(key(KeyCode::Char('G')));
+        let buf = app.render_to_buffer();
+        let (vis_row, text) = selected_visual_row(&buf, inner).expect("selected row visible");
+        assert_eq!(vis_row, 6);
+        assert!(text.contains("file_13.txt"));
+
+        // Moving up 6 times walks the cursor up from visual row 6 -> 5 -> 4 -> 3 -> 2 -> 1 -> 0
+        // without scrolling the viewport yet.
+        for (expected_vis, expected_file) in [
+            (5, "file_12.txt"),
+            (4, "file_11.txt"),
+            (3, "file_10.txt"),
+            (2, "file_09.txt"),
+            (1, "file_08.txt"),
+            (0, "file_07.txt"),
+        ] {
+            app.handle_explorer_key(key(KeyCode::Up));
+            let buf = app.render_to_buffer();
+            let (vis_row, text) = selected_visual_row(&buf, inner).expect("selected row visible");
+            assert_eq!(
+                vis_row, expected_vis,
+                "moving up inside visible page should land on row {expected_vis}, got {vis_row}: {text:?}"
+            );
+            assert!(
+                text.contains(expected_file),
+                "expected {expected_file}, got {text:?}"
+            );
+        }
+
+        // Now at top of visible page (file_07 at visual row 0): moving up scrolls the viewport
+        // up by one row and keeps the cursor on visual row 0 (file_06), NOT the last visible line.
+        app.handle_explorer_key(key(KeyCode::Up));
+        let buf = app.render_to_buffer();
+        let (vis_row, text) = selected_visual_row(&buf, inner).expect("selected row visible");
+        assert_eq!(
+            vis_row, 0,
+            "scrolling up past top of visible page must keep cursor on row 0: {text:?}"
+        );
+        assert!(
+            text.contains("file_06.txt"),
+            "expected file_06.txt, got {text:?}"
+        );
+
+        // Inverse: moving down 6 times walks the cursor down visual row 0 -> 1 -> 2 -> 3 -> 4 -> 5 -> 6
+        // (file_07..=file_12) without scrolling, then scrolls down by one on file_13.
+        for (expected_vis, expected_file) in [
+            (1, "file_07.txt"),
+            (2, "file_08.txt"),
+            (3, "file_09.txt"),
+            (4, "file_10.txt"),
+            (5, "file_11.txt"),
+            (6, "file_12.txt"),
+        ] {
+            app.handle_explorer_key(key(KeyCode::Down));
+            let buf = app.render_to_buffer();
+            let (vis_row, text) = selected_visual_row(&buf, inner).expect("selected row visible");
+            assert_eq!(
+                vis_row, expected_vis,
+                "moving down inside visible page should land on row {expected_vis}, got {vis_row}: {text:?}"
+            );
+            assert!(
+                text.contains(expected_file),
+                "expected {expected_file}, got {text:?}"
+            );
+        }
+
+        app.handle_explorer_key(key(KeyCode::Down));
+        let buf = app.render_to_buffer();
+        let (vis_row, text) = selected_visual_row(&buf, inner).expect("selected row visible");
+        assert_eq!(
+            vis_row, 6,
+            "scrolling down past bottom of visible page must keep cursor on last visible row: {text:?}"
+        );
+        assert!(
+            text.contains("file_13.txt"),
+            "expected file_13.txt, got {text:?}"
+        );
+    }
+
+    #[test]
+    fn editor_explorer_scrolls_smoothly_and_clamps_after_collapse() {
+        let mem = MemoryFs::with_cwd("/ws");
+        for i in 0..6 {
+            mem.add_file(format!("/ws/dir_a/child_{i:02}.txt"), "a\n");
+        }
+        for i in 0..6 {
+            mem.add_file(format!("/ws/dir_b/child_{i:02}.txt"), "b\n");
+        }
+        for i in 0..5 {
+            mem.add_file(format!("/ws/root_{i:02}.txt"), "r\n");
+        }
+
+        let (_tx, rx) = mpsc::channel();
+        let mut app =
+            App::with_viewport("hello\n", 80, 9, false, "/ws/root_00.txt".to_string(), rx);
+        app.set_fs(mem);
+        app.explorer.root = PathBuf::from("/ws");
+        app.open_file_explorer();
+
+        // Viewport height 9 -> explorer height 9 -> card 7 -> inner height 5.
+        let exp_area = app
+            .current_editor_layout()
+            .explorer
+            .expect("explorer should be visible in editor layout");
+        let (_, inner) = explorer_rects(exp_area).expect("explorer inner rect");
+        assert_eq!(inner.height, 5);
+
+        // Expand `dir_a` (row 0) and `dir_b` (now row 7): total 2 + 6 + 6 + 5 = 19 rows.
+        app.handle_explorer_key(key(KeyCode::Enter));
+        app.explorer.selected = 7;
+        app.handle_explorer_key(key(KeyCode::Enter));
+        assert_eq!(app.explorer.rows.len(), 19);
+
+        // Jump to bottom (`root_04.txt`), then move up into the visible page.
+        app.handle_explorer_key(key(KeyCode::Char('G')));
+        let buf = app.render_to_buffer();
+        let (vis_row, text) = selected_visual_row(&buf, inner).expect("selected row visible");
+        assert_eq!(vis_row, 4);
+        assert!(text.contains("root_04.txt"));
+
+        app.handle_explorer_key(key(KeyCode::Char('k')));
+        let buf = app.render_to_buffer();
+        let (vis_row, text) = selected_visual_row(&buf, inner).expect("selected row visible");
+        assert_eq!(vis_row, 3);
+        assert!(text.contains("root_03.txt"));
+
+        // Collapse `dir_b` while scrolled down so row count shrinks below previous scroll_offset + height.
+        app.explorer.selected = 7; // dir_b
+        let _ = app.render_to_buffer();
+        app.handle_explorer_key(key(KeyCode::Char('h')));
+        assert_eq!(app.explorer.rows.len(), 13);
+        let buf = app.render_to_buffer();
+        let (vis_row, text) = selected_visual_row(&buf, inner).expect("selected row visible");
+        assert_eq!(vis_row, 0);
+        assert!(text.contains("dir_b"));
+        let last_visible = buffer_row_text(&buf, inner.y + 4, inner.x, inner.width);
+        assert!(
+            last_visible.contains("root_03.txt"),
+            "expected no blank trailing rows after collapse, got {last_visible:?}"
         );
     }
 }
